@@ -1,0 +1,10 @@
+SiON Node (FLOSS) is a zero-tracking civic accountability client and optional citizen micro-relay built without proprietary Google Play Services, Firebase, or Crashlytics SDKs.
+
+Key capabilities:
+- Offline-resilient Nostr feed and encrypted group chat that stay usable during poor connectivity or network outages.
+- Peer-to-peer mesh sync over Bluetooth, Wi-Fi, and optional LoRa radio gateways.
+- Hardware-backed duress storage designed to protect sensitive civic records on shared or compromised devices.
+- Cryptographic evidence signing for verifiable public-interest reporting.
+- Optional user-controlled micro-relay connecting to open Nostr relays and open-source bootstrap cache relays.
+
+All client, protocol, relay, firmware, and circuit code in SiON Core is dual-licensed under MIT OR Apache-2.0.

@@ -1,0 +1,1 @@
+Zero-tracking civic accountability client and offline-resilient Nostr node

@@ -1,0 +1,4 @@
+v2.1.1:
+- Added Gradle 9.4.1 wrapper properties for F-Droid buildserver compatibility.
+- Added scoped -PsionAllowUnsignedFdroid=true flag restricted strictly to assembleCivicFlossRelease.
+- Published verified v2.1.1 release with SLSA Level 3 attestations and Sigstore Cosign bundles.
