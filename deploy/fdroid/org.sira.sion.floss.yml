@@ -1,30 +1,51 @@
 Categories:
   - Connectivity
-  - Civic
-License: MIT
-AuthorName: Sira
+  - Internet
+License: MIT OR Apache-2.0
+AuthorName: Sira Maintainers
+AuthorEmail: delhitechies@gmail.com
 SourceCode: https://github.com/Sira-Network/sion-core
 IssueTracker: https://github.com/Sira-Network/sion-core/issues
 AutoName: SiON Node (FLOSS)
+Summary: Zero-tracking civic accountability client and micro-relay
 Description: |
   Zero-tracking civic accountability and optional citizen micro-relay built without
-  proprietary Google Play Services, Firebase, or Crashlytics SDKs.
-AntiFeatures:
-  - NonFreeNet: Connects to user-configured relay endpoints over TLS/WebSocket.
+  proprietary Google Play Services, Firebase, or Crashlytics SDKs. Connects to
+  user-configured open Nostr relays and open-source bootstrap cache relays.
+RepoType: git
+Repo: https://github.com/Sira-Network/sion-core.git
 Builds:
-  - versionName: 2.1.0
-    versionCode: 210
-    commit: v2.1.0
-    subdir: apps/mobile-client/android
+  - versionName: 2.1.1
+    versionCode: 211
+    commit: v2.1.1
+    subdir: apps/mobile-client/android/app
+    ndk: 28.0.13004108
+    sudo:
+      - echo "deb https://deb.debian.org/debian trixie main" > /etc/apt/sources.list.d/trixie.list
+      - apt-get update
+      - apt-get install -y -t trixie openjdk-21-jdk-headless
+      - update-alternatives --auto java
+      - apt-get install -y build-essential clang cmake pkg-config rustup
     gradle:
       - civicFloss
+    output: build/outputs/apk/civicFloss/release/app-civicFloss-release-unsigned.apk
     prebuild:
-      - ../../../scripts/verify-apk-flavour.sh
-      - rustup target add aarch64-linux-android
-      - cd ../../.. && cargo build -p civic-ffi-core --release --features uniffi-bindings --target aarch64-linux-android
-      - mkdir -p app/src/main/jniLibs/arm64-v8a && cp ../../../target/aarch64-linux-android/release/libcivic_ffi_core.so app/src/main/jniLibs/arm64-v8a/libcivic_ffi_core.so
-      - cd ../../.. && cargo build -p civic-ffi-core --features uniffi-bindings --lib && cargo run -p civic-ffi-core --features bindgen-cli --bin uniffi-bindgen -- generate --library target/debug/libcivic_ffi_core.so --language kotlin --out-dir apps/mobile-client/android/app/src/main/java --no-format
+      - ../../../../scripts/verify-apk-flavour.sh
+      - echo "sionAllowUnsignedFdroid=true" >> ../gradle.properties
+      - rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android
+      - rustup default 1.100.1
+      - (cd ../../../.. && cargo fetch --locked)
+    build:
+      - export NDK_BIN="$$NDK$$/toolchains/llvm/prebuilt/linux-x86_64/bin"
+      - export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+      - export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+      - export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang++"
+      - export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+      - export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+      - (cd ../../../.. && cargo build --offline --locked -p civic-ffi-core --release --features uniffi-bindings --target aarch64-linux-android)
+      - mkdir -p src/main/jniLibs/arm64-v8a && cp ../../../../target/aarch64-linux-android/release/libcivic_ffi_core.so src/main/jniLibs/arm64-v8a/libcivic_ffi_core.so
+      - (cd ../../../.. && cargo build --offline --locked -p civic-ffi-core --features uniffi-bindings --lib && cargo run --offline --locked -p civic-ffi-core --features bindgen-cli --bin uniffi-bindgen -- generate --library target/debug/libcivic_ffi_core.so --language kotlin --out-dir apps/mobile-client/android/app/src/main/java --no-format)
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
-CurrentVersion: 2.1.0
-CurrentVersionCode: 210
+CurrentVersion: 2.1.1
+CurrentVersionCode: 211

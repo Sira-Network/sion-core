@@ -11,6 +11,8 @@ val hasReleaseSigning = !envKeystorePath.isNullOrBlank() &&
     !envKeystorePassword.isNullOrBlank() &&
     !envKeyAlias.isNullOrBlank() &&
     !envKeyPassword.isNullOrBlank()
+val allowUnsignedFdroid: Boolean =
+    (project.findProperty("sionAllowUnsignedFdroid") as String?)?.equals("true", ignoreCase = true) == true
 
 android {
     namespace = "org.nostrcivic.mobile"
@@ -27,8 +29,8 @@ android {
         // API 26 supports Android Go (1-2 GB RAM) through modern flagships
         minSdk = 26
         targetSdk = 37
-        versionCode = 210
-        versionName = "2.1.0"
+        versionCode = 211
+        versionName = "2.1.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -95,11 +97,14 @@ android {
 }
 
 // Fail closed: never silently emit an unsigned release APK or AAB without explicit keystore env vars.
+// Exception: F-Droid's buildserver compiles an unsigned civicFloss APK (signed later by F-Droid's key)
+// when explicitly opted in via -PsionAllowUnsignedFdroid=true (strictly restricted to assembleCivicFlossRelease).
 tasks.matching {
     (it.name.startsWith("assemble") || it.name.startsWith("bundle")) && it.name.endsWith("Release")
 }.configureEach {
     doFirst {
-        if (!hasReleaseSigning) {
+        val isFdroidUnsigned = allowUnsignedFdroid && name == "assembleCivicFlossRelease"
+        if (!hasReleaseSigning && !isFdroidUnsigned) {
             throw GradleException(
                 "Missing Android release signing env vars (SION_ANDROID_KEYSTORE_PATH, " +
                     "SION_ANDROID_KEYSTORE_PASSWORD, SION_ANDROID_KEY_ALIAS, SION_ANDROID_KEY_PASSWORD)"
