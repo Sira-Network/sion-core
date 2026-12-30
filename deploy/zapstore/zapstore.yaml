@@ -1,22 +1,8 @@
-identifier: org.sira.sion.node
-name: SiON Node
-summary: Dedicated citizen mobile node (CDN cache, NPU worker, thermal/battery sliders, INR payout ledger) — separated from SiON Horizon for Play Store policy compliance.
 repository: https://github.com/Sira-Network/sion-core
-license: MIT
-homepage: https://sion.sira.org
-categories:
-  - civic
-  - nostr
-  - mesh
-  - india
-blossom_server: https://cdn.zapstore.dev
-relays:
-  - wss://relay.zapstore.dev
-nip_c1_cert_link: required_before_publish
-flavour: civicFullOpen
-companion_consumer_app:
-  identifier: org.sira.sion.horizon
-  name: SiON Horizon
-  flavour: civicPlay
-assets:
-  - apps/mobile-client/android/app/build/outputs/apk/civicFullOpen/release/app-civicFullOpen-release.apk
+release_filter: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+match: '^app-civicFullOpen-release\.apk$'
+name: SiON Node
+summary: Zero-tracking civic accountability client and optional citizen micro-relay
+license: MIT OR Apache-2.0
+tags: [civic, nostr, mesh, india]
+metadata_sources: [fastlane, github]
