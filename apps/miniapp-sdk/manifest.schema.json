@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sion.sira.org/schemas/miniapp-manifest-33888.schema.json",
+  "title": "SiON Mini-App Manifest (kind:33888)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "app_id",
+    "version",
+    "name",
+    "bundle_sha256_hex",
+    "bundle_size_bytes",
+    "permissions",
+    "developer_pubkey_hex",
+    "issued_at_utc",
+    "expires_at_utc",
+    "sig_hex"
+  ],
+  "properties": {
+    "kind": { "const": 33888 },
+    "app_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{0,63}$" },
+    "version": { "type": "string", "pattern": "^[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "bundle_sha256_hex": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+    "bundle_size_bytes": { "type": "integer", "minimum": 1, "maximum": 2097152 },
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "read_public_feed",
+          "read_ward_geo",
+          "request_civic_report_draft",
+          "request_signed_event_prompt",
+          "local_app_storage"
+        ]
+      }
+    },
+    "developer_pubkey_hex": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+    "issued_at_utc": { "type": "integer" },
+    "expires_at_utc": { "type": "integer" },
+    "sig_hex": { "type": "string", "pattern": "^[0-9a-fA-F]{128}$" }
+  }
+}

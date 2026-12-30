@@ -1,0 +1,17 @@
+[package]
+name = "civic-wuffs-decode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Isolated zero-capability google/wuffs v0.4 memory-safe decoder boundary for untrusted PNG, JPEG, WebP, and GIF images (no malloc, no syscalls)."
+
+# Intentionally omits [lints] workspace = true ONLY inside this minimal FFI boundary crate
+# so unsafe_code = "forbid" remains enforced across every other crate in the workspace.
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+cc = "1.2"
+sha2 = "0.11"

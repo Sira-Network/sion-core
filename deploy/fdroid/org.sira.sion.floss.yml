@@ -1,0 +1,26 @@
+Categories:
+  - Connectivity
+  - Civic
+License: MIT
+AuthorName: Sira
+SourceCode: https://github.com/Sira-Network/sion-core
+IssueTracker: https://github.com/Sira-Network/sion-core/issues
+AutoName: SiON Node (FLOSS)
+Description: |
+  Zero-tracking civic accountability and optional citizen micro-relay built without
+  proprietary Google Play Services, Firebase, or Crashlytics SDKs.
+AntiFeatures:
+  - NonFreeNet: Connects to user-configured relay endpoints over TLS/WebSocket.
+Builds:
+  - versionName: 2.0.0
+    versionCode: 200
+    commit: main
+    subdir: apps/mobile-client/android
+    gradle:
+      - civicFloss
+    prebuild:
+      - ../../../scripts/verify-apk-flavour.sh
+AutoUpdateMode: Version
+UpdateCheckMode: Tags
+CurrentVersion: 2.0.0
+CurrentVersionCode: 200

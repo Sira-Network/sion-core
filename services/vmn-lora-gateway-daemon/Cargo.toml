@@ -1,0 +1,30 @@
+[package]
+name = "vmn-lora-gateway-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Solar Raspberry Pi Zero 2 W Village Mesh Node daemon bridging WPC IN865 LoRa, JioBharat/KaiOS captive Wi-Fi HTTP, and SMS/RCS-to-Nostr store-and-forward sync."
+
+[lints]
+workspace = true
+
+[dependencies]
+civic-async-http.workspace = true
+civic-types.workspace = true
+civic-router-transport.workspace = true
+civic-crypto-frostr.workspace = true
+civic-ffi-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+k256.workspace = true
+rand_core.workspace = true
+getrandom.workspace = true

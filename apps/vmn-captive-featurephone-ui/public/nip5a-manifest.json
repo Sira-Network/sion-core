@@ -1,0 +1,55 @@
+{
+  "totalBytes": 26471,
+  "unsignedEvent": {
+    "kind": 35128,
+    "created_at": 1766041200,
+    "tags": [
+      [
+        "d",
+        "vmn"
+      ],
+      [
+        "path",
+        "/captive.css",
+        "dbaf1af4cff707bf9bc3e307b3cedb457dc4b2af9c251c29e5f21edf9584f6cb"
+      ],
+      [
+        "path",
+        "/dpad_app.js",
+        "bf84bd2b9cc686a7fcc631cfb37241346d26961624ca0ecfd147c955567442cb"
+      ],
+      [
+        "path",
+        "/index.html",
+        "06201090681b66bc821695a2a60b7a2851758ca58aa86344e02efdc0d58cb59b"
+      ],
+      [
+        "path",
+        "/manifest.json",
+        "dfd3d9fa2e028e8a30503669883838cf4dc9087d7e8a9b36a9b2730237e0cad3"
+      ],
+      [
+        "x",
+        "53efb61ee0c2934cf0b106573417c259d138ee2275dba1253553743c9bf1d5fa",
+        "aggregate"
+      ],
+      [
+        "title",
+        "Village Mesh Node Feature-Phone Captive Portal"
+      ],
+      [
+        "description",
+        "Sub-30KB keypad & D-Pad civic portal for JioBharat and KaiOS."
+      ],
+      [
+        "server",
+        "https://blossom.civic-swarm.example"
+      ],
+      [
+        "server",
+        "https://nostr.download"
+      ]
+    ],
+    "content": ""
+  }
+}

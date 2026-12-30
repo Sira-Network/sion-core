@@ -1,0 +1,44 @@
+{
+  "name": "@nostr-civic/mobile-client",
+  "version": "2.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=26.15.1"
+  },
+  "description": "Nostr Civic V2 React Native client with UniFFI Rust core, 22-language voice intake, 3-slider mobile micro-relay governor, and <2s QR App Clips.",
+  "scripts": {
+    "android": "react-native run-android",
+    "android:go-release": "cd android && ./gradlew assembleRelease -PabiSplits=armeabi-v7a,arm64-v8a",
+    "ios": "react-native run-ios",
+    "typecheck": "tsc --noEmit",
+    "test": "jest --runInBand"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-native": "0.89.1"
+  },
+  "devDependencies": {
+    "@react-native/babel-preset": "0.89.1",
+    "@react-native/metro-config": "0.89.1",
+    "@types/jest": "30.0.0",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "jest": "30.5.2",
+    "ts-jest": "29.4.15",
+    "typescript": "6.0.3"
+  },
+  "overrides": {
+    "glob": "14.0.9",
+    "minimatch": "11.0.23"
+  },
+  "jest": {
+    "preset": "ts-jest",
+    "testEnvironment": "node",
+    "moduleNameMapper": {
+      "^@civic/(.*)$": "<rootDir>/src/$1"
+    },
+    "testMatch": [
+      "**/__tests__/**/*.test.ts"
+    ]
+  }
+}

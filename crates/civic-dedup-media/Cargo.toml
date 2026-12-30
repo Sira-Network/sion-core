@@ -1,0 +1,20 @@
+[package]
+name = "civic-dedup-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "64-bit integer dHash perceptual deduplication across 9-cell geohash rings, lossless JPEG/WebP/AVIF EXIF GPS scrubber, <=40KB proof budget gate, and BIP-340 C2PA/OpenTimestamps capture claims."
+
+[lints]
+workspace = true
+
+[dependencies]
+civic-types.workspace = true
+civic-wuffs-decode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+k256.workspace = true
+hex.workspace = true
+thiserror.workspace = true

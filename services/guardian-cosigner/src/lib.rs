@@ -1,0 +1,1417 @@
+//! # `guardian-cosigner`
+//!
+//! Holds FROSTR Share #2 (and optional 3-of-5 recovery guardian sub-shares) off the citizen's
+//! phone/browser so a stolen phone or copied browser storage cannot sign alone. Enforces:
+//! - Encrypted-at-rest share storage (`ChaCha20-Poly1305`, unique `0o600` temp-write + `sync_all`
+//!   + `rename` + dir `fsync`, persist-before-commit so I/O failures never mutate RAM).
+//! - BIP-340 proof-of-possession signature verification on `/enroll` and `/recovery-enroll`.
+//! - Coordinated `/refresh` verifying `next_scalar != 0` and `G * next_scalar == expected_sec1`.
+//! - `zkLogin`-verified `/recovery-sign` enforcing 4-party hierarchical quorum (`3` guardians + `1` top-level).
+//! - Constant-time bearer token check (only `SHA-256(auth_token)` stored).
+//! - Single-use Round-1 nonces held strictly in RAM with TTL and active-session cap.
+//! - Instant permanent revocation (`/revoke`) triggered automatically on Duress PIN.
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Key, Nonce,
+};
+use civic_crypto_frostr::prelude::{
+    frost_round1_commit, frost_round2_sign, verify_bip340_raw, verify_zklogin_proof,
+    KeySharePackage, NonceCommitment, OidcProviderConfig, OidcPublicJwkRecord,
+    PartialSignatureShare, ParticipantId, SigningNoncePair, SigningPackage,
+    ZkLoginStatementProof,
+};
+use core::fmt;
+use k256::elliptic_curve::ff::PrimeField;
+use k256::elliptic_curve::sec1::ToSec1Point;
+use k256::{FieldBytes, ProjectivePoint, Scalar};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+const LEGACY_SHARE_STORE_AAD: &[u8] = b"SION-GUARDIAN-SHARE2-v1";
+const SHARE_STORE_AAD: &[u8] = b"SION-GUARDIAN-SHARE2-v2";
+const MASTER_KEY_FILE: &str = "master.key";
+const SHARES_FILE: &str = "shares.enc";
+const MAX_ENROLLED: usize = 10_000;
+const MAX_RECOVERY_ENROLLED: usize = 20_000;
+const MAX_PENDING_SESSIONS: usize = 1_024;
+const MAX_ICE_REPLAY_ENTRIES: usize = 4_096;
+const SESSION_TTL_SECS: i64 = 60;
+const MAX_STORE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum accepted HTTP request body size (64 KiB).
+pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+
+/// HTTP-layer response returned by `GuardianCosignerService::handle_http_request`.
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status_code: u16,
+    pub status_text: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn json<T: Serialize>(code: u16, text: &'static str, value: &T) -> Self {
+        let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            status_code: code,
+            status_text: text,
+            body,
+        }
+    }
+
+    pub fn err(code: u16, text: &'static str, msg: impl Into<String>) -> Self {
+        Self::json(code, text, &serde_json::json!({ "ok": false, "error": msg.into() }))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum GuardianError {
+    #[error("storage I/O error: {0}")]
+    Io(String),
+    #[error("encryption error")]
+    Crypto,
+    #[error("bad data format: {0}")]
+    Format(String),
+    #[error("guardian error: {0}")]
+    Rejected(String),
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct StoredRecord {
+    #[zeroize(skip)]
+    npub_hex: String,
+    cloud_share: KeySharePackage,
+    auth_token_sha256: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct RecoveryRecord {
+    #[zeroize(skip)]
+    npub_hex: String,
+    #[zeroize(skip)]
+    guardian_index: u8,
+    guardian_share: KeySharePackage,
+    zk_identity_commitment: [u8; 32],
+    #[zeroize(skip)]
+    trusted_provider: OidcProviderConfig,
+    #[zeroize(skip)]
+    pinned_jwk: OidcPublicJwkRecord,
+}
+
+/// Enforces trust-domain separation between Share #2 (PersonalCloud) and Share #3 (CitizenGuardian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardianRole {
+    PersonalCloudOnly,
+    RecoveryGuardianOnly,
+    CombinedDev,
+}
+
+impl GuardianRole {
+    pub fn from_env() -> Self {
+        match std::env::var("GUARDIAN_ROLE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "recovery_only" | "recovery_guardian_only" => Self::RecoveryGuardianOnly,
+            "combined_dev" => Self::CombinedDev,
+            _ => Self::PersonalCloudOnly,
+        }
+    }
+
+    pub const fn allows_cloud(self) -> bool {
+        matches!(self, Self::PersonalCloudOnly | Self::CombinedDev)
+    }
+
+    pub const fn allows_recovery(self) -> bool {
+        matches!(self, Self::RecoveryGuardianOnly | Self::CombinedDev)
+    }
+}
+
+const MAX_CONSUMED_RECOVERY_PROOFS: usize = 16_384;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct PersistedStateV2 {
+    enrolled: BTreeMap<String, StoredRecord>,
+    #[serde(default)]
+    recovery: BTreeMap<String, RecoveryRecord>,
+    #[serde(default)]
+    revoked_npubs: BTreeSet<String>,
+    #[serde(default)]
+    consumed_recovery_proofs: BTreeMap<String, i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SealedEnvelope {
+    nonce: [u8; 12],
+    ct: Vec<u8>,
+}
+
+struct PendingSession {
+    npub_hex: String,
+    guardian_index: Option<u8>,
+    nonce_pair: SigningNoncePair,
+    expires_at_utc: i64,
+}
+
+#[derive(Deserialize)]
+struct EnrollReq {
+    npub_hex: String,
+    cloud_share: KeySharePackage,
+    auth_token_sha256: String,
+    enroll_sig_hex: String,
+}
+
+#[derive(Deserialize)]
+struct AuthReq {
+    npub_hex: String,
+    auth_token: String,
+}
+
+#[derive(Deserialize)]
+struct Round2Req {
+    npub_hex: String,
+    auth_token: String,
+    session_id: String,
+    signing_package: SigningPackage,
+}
+
+#[derive(Deserialize)]
+struct RefreshReq {
+    npub_hex: String,
+    auth_token: String,
+    delta_scalar_hex: String,
+    expected_new_verifying_share_sec1_hex: String,
+}
+
+#[derive(Deserialize)]
+struct RecoveryEnrollReq {
+    npub_hex: String,
+    guardian_share: KeySharePackage,
+    zk_identity_commitment_hex: String,
+    trusted_provider: OidcProviderConfig,
+    pinned_jwk: OidcPublicJwkRecord,
+    enroll_sig_hex: String,
+}
+
+#[derive(Deserialize)]
+struct RecoverySignReq {
+    step: String,
+    npub_hex: String,
+    guardian_index: u8,
+    zk_login_proof: ZkLoginStatementProof,
+    expected_ephemeral_pubkey_hex: String,
+    ephemeral_sig_hex: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    signing_package: Option<SigningPackage>,
+}
+
+#[derive(Serialize)]
+struct Round1Resp {
+    ok: bool,
+    session_id: String,
+    commitment: NonceCommitment,
+}
+
+#[derive(Serialize)]
+struct Round2Resp {
+    ok: bool,
+    partial_signature: PartialSignatureShare,
+}
+
+/// Optional TURN relay credential settings (`COTURN_SECRET` + `COTURN_URLS`).
+#[derive(Clone, Default)]
+pub struct TurnConfig {
+    pub secret: Option<String>,
+    pub urls: Vec<String>,
+}
+
+impl fmt::Debug for TurnConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnConfig")
+            .field("secret_configured", &self.secret.is_some())
+            .field("urls", &self.urls)
+            .finish()
+    }
+}
+
+impl TurnConfig {
+    pub fn from_env() -> Self {
+        let secret = std::env::var("COTURN_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let urls = std::env::var("COTURN_URLS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|u| u.trim().to_string())
+            .filter(|u| {
+                !u.is_empty()
+                    && !u.bytes().any(|b| b <= 0x20 || b == 0x7F)
+                    && (u.starts_with("turn:")
+                        || u.starts_with("turns:")
+                        || u.starts_with("stun:")
+                        || u.starts_with("stuns:"))
+            })
+            .collect();
+        Self { secret, urls }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.secret.is_some() && !self.urls.is_empty()
+    }
+}
+
+/// Stateful Guardian Co-Signer holding encrypted Share #2 + recovery records and RAM-only single-use nonces.
+pub struct GuardianCosignerService {
+    data_dir: Option<PathBuf>,
+    master_key: [u8; 32],
+    state: PersistedStateV2,
+    pending: BTreeMap<String, PendingSession>,
+    ice_replay_cache: BTreeMap<String, i64>,
+    turn_config: TurnConfig,
+    role: GuardianRole,
+}
+
+impl fmt::Debug for GuardianCosignerService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardianCosignerService")
+            .field("enrolled_count", &self.state.enrolled.len())
+            .field("recovery_count", &self.state.recovery.len())
+            .field("revoked_count", &self.state.revoked_npubs.len())
+            .field("pending_sessions", &self.pending.len())
+            .field("role", &self.role)
+            .field("turn_configured", &self.turn_config.is_configured())
+            .field("master_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for GuardianCosignerService {
+    fn drop(&mut self) {
+        self.master_key.zeroize();
+    }
+}
+
+impl GuardianCosignerService {
+    /// Creates an ephemeral in-memory instance (used for `--self-check` and tests).
+    pub fn new_in_memory() -> Result<Self, GuardianError> {
+        let mut master_key = [0_u8; 32];
+        getrandom::fill(&mut master_key).map_err(|_| GuardianError::Crypto)?;
+        Ok(Self {
+            data_dir: None,
+            master_key,
+            state: PersistedStateV2::default(),
+            pending: BTreeMap::new(),
+            ice_replay_cache: BTreeMap::new(),
+            turn_config: TurnConfig::default(),
+            role: GuardianRole::CombinedDev,
+        })
+    }
+
+    pub fn set_role(&mut self, role: GuardianRole) {
+        self.role = role;
+    }
+
+    pub fn set_turn_config(&mut self, cfg: TurnConfig) {
+        self.turn_config = cfg;
+    }
+
+    /// Opens or initializes encrypted Share #2 storage in `data_dir`.
+    pub fn open(data_dir: &Path) -> Result<Self, GuardianError> {
+        fs::create_dir_all(data_dir).map_err(|e| GuardianError::Io(e.to_string()))?;
+        let key_path = data_dir.join(MASTER_KEY_FILE);
+        reject_if_symlink(&key_path)?;
+        let master_key = if key_path.exists() {
+            let bytes = read_bounded(&key_path, 64)?;
+            if bytes.len() != 32 {
+                return Err(GuardianError::Format("master.key must be 32 bytes".to_string()));
+            }
+            let mut k = [0_u8; 32];
+            k.copy_from_slice(&bytes);
+            k
+        } else {
+            let mut k = [0_u8; 32];
+            getrandom::fill(&mut k).map_err(|_| GuardianError::Crypto)?;
+            write_secret_key_file(&key_path, &k)?;
+            k
+        };
+
+        let shares_path = data_dir.join(SHARES_FILE);
+        reject_if_symlink(&shares_path)?;
+        let (state, migrated_from_v1) = if shares_path.exists() {
+            let raw = read_bounded(&shares_path, MAX_STORE_BYTES)?;
+            let env: SealedEnvelope =
+                serde_json::from_slice(&raw).map_err(|e| GuardianError::Format(e.to_string()))?;
+            let cipher = ChaCha20Poly1305::new(&Key::from(master_key));
+            if let Ok(mut pt) = cipher.decrypt(
+                &Nonce::from(env.nonce),
+                Payload {
+                    msg: &env.ct,
+                    aad: SHARE_STORE_AAD,
+                },
+            ) {
+                let parsed: PersistedStateV2 = serde_json::from_slice(&pt).map_err(|e| {
+                    pt.zeroize();
+                    GuardianError::Format(e.to_string())
+                })?;
+                pt.zeroize();
+                (parsed, false)
+            } else {
+                // Backward-compatible one-way migration from v1 (`BTreeMap<String, StoredRecord>`)
+                let mut pt = cipher
+                    .decrypt(
+                        &Nonce::from(env.nonce),
+                        Payload {
+                            msg: &env.ct,
+                            aad: LEGACY_SHARE_STORE_AAD,
+                        },
+                    )
+                    .map_err(|_| GuardianError::Crypto)?;
+                let legacy: BTreeMap<String, StoredRecord> =
+                    serde_json::from_slice(&pt).map_err(|e| {
+                        pt.zeroize();
+                        GuardianError::Format(e.to_string())
+                    })?;
+                pt.zeroize();
+                (
+                    PersistedStateV2 {
+                        enrolled: legacy,
+                        recovery: BTreeMap::new(),
+                        revoked_npubs: BTreeSet::new(),
+                        consumed_recovery_proofs: BTreeMap::new(),
+                    },
+                    true,
+                )
+            }
+        } else {
+            (PersistedStateV2::default(), false)
+        };
+
+        let role = GuardianRole::from_env();
+        if role == GuardianRole::CombinedDev {
+            eprintln!("WARN: GUARDIAN_ROLE=combined_dev shares Share #2 and Share #3 trust domains; use separate instances in production");
+        }
+        let svc = Self {
+            data_dir: Some(data_dir.to_path_buf()),
+            master_key,
+            state,
+            pending: BTreeMap::new(),
+            ice_replay_cache: BTreeMap::new(),
+            turn_config: TurnConfig::from_env(),
+            role,
+        };
+        if migrated_from_v1 {
+            svc.persist_state(&svc.state)?;
+        }
+        Ok(svc)
+    }
+
+    pub fn enrolled_count(&self) -> usize {
+        self.state.enrolled.len()
+    }
+
+    pub fn recovery_enrolled_count(&self) -> usize {
+        self.state.recovery.len()
+    }
+
+    fn persist_state(&self, next: &PersistedStateV2) -> Result<(), GuardianError> {
+        let Some(dir) = &self.data_dir else {
+            return Ok(());
+        };
+        let mut pt = serde_json::to_vec(next).map_err(|e| GuardianError::Format(e.to_string()))?;
+        let mut nonce = [0_u8; 12];
+        getrandom::fill(&mut nonce).map_err(|_| {
+            pt.zeroize();
+            GuardianError::Crypto
+        })?;
+        let cipher = ChaCha20Poly1305::new(&Key::from(self.master_key));
+        let ct = cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &pt,
+                    aad: SHARE_STORE_AAD,
+                },
+            )
+            .map_err(|_| {
+                pt.zeroize();
+                GuardianError::Crypto
+            })?;
+        pt.zeroize();
+        let env_bytes = serde_json::to_vec(&SealedEnvelope { nonce, ct })
+            .map_err(|e| GuardianError::Format(e.to_string()))?;
+        atomic_write_file(dir, SHARES_FILE, &env_bytes)
+    }
+
+    fn prune_expired(&mut self, now_utc: i64) {
+        self.pending.retain(|_, s| s.expires_at_utc > now_utc);
+        self.state.consumed_recovery_proofs.retain(|_, exp| *exp >= now_utc);
+    }
+
+    fn authenticate<'a>(
+        &'a self,
+        npub_hex: &str,
+        auth_token: &str,
+    ) -> Result<&'a StoredRecord, HttpResponse> {
+        let key = normalize_hex_32(npub_hex).map_err(|e| HttpResponse::err(400, "Bad Request", e))?;
+        if auth_token.is_empty() || auth_token.len() > 256 {
+            return Err(HttpResponse::err(401, "Unauthorized", "invalid auth token"));
+        }
+        let rec = self
+            .state
+            .enrolled
+            .get(&key)
+            .ok_or_else(|| HttpResponse::err(404, "Not Found", "unknown guardian identity"))?;
+        let candidate_hash = Sha256::digest(auth_token.as_bytes());
+        if !bool::from(candidate_hash.as_slice().ct_eq(&rec.auth_token_sha256)) {
+            return Err(HttpResponse::err(401, "Unauthorized", "authentication failed"));
+        }
+        Ok(rec)
+    }
+
+    /// Dispatches one HTTP request across `/health`, `/enroll`, `/round1`, `/round2`,
+    /// `/refresh`, `/recovery-enroll`, `/recovery-sign`, `/ice-config`, and `/revoke`.
+    pub fn handle_http_request(
+        &mut self,
+        method: &str,
+        raw_path: &str,
+        body: &[u8],
+        now_utc: i64,
+    ) -> HttpResponse {
+        self.handle_http_request_with_headers(method, raw_path, body, &BTreeMap::new(), now_utc)
+    }
+
+    /// Header-aware HTTP dispatcher supporting BIP-340 PoP auth headers on `/ice-config`.
+    pub fn handle_http_request_with_headers(
+        &mut self,
+        method: &str,
+        raw_path: &str,
+        body: &[u8],
+        headers: &BTreeMap<String, String>,
+        now_utc: i64,
+    ) -> HttpResponse {
+        if body.len() > MAX_HTTP_BODY_BYTES {
+            return HttpResponse::err(413, "Payload Too Large", "request body exceeds 64 KiB cap");
+        }
+        let path = raw_path.split('?').next().unwrap_or(raw_path);
+        let path = path.strip_prefix("/api/guardian").unwrap_or(path);
+        self.prune_expired(now_utc);
+
+        match (method, path) {
+            ("GET", "/health") | ("GET", "/") => HttpResponse::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "enrolled": self.state.enrolled.len(),
+                    "recovery_enrolled": self.state.recovery.len(),
+                    "revoked": self.state.revoked_npubs.len(),
+                    "role": format!("{:?}", self.role),
+                    "turn_enabled": self.turn_config.is_configured(),
+                }),
+            ),
+            ("GET", "/ice-config") | ("POST", "/ice-config") => {
+                self.handle_ice_config(headers, now_utc)
+            }
+            ("POST", "/enroll") => self.handle_enroll(body),
+            ("POST", "/round1") => self.handle_round1(body, now_utc),
+            ("POST", "/round2") => self.handle_round2(body),
+            ("POST", "/refresh") => self.handle_refresh(body),
+            ("POST", "/recovery-enroll") => self.handle_recovery_enroll(body),
+            ("POST", "/recovery-sign") => self.handle_recovery_sign(body, now_utc),
+            ("POST", "/revoke") => self.handle_revoke(body),
+            _ => HttpResponse::err(404, "Not Found", "unknown guardian endpoint"),
+        }
+    }
+
+    fn handle_enroll(&mut self, body: &[u8]) -> HttpResponse {
+        if !self.role.allows_cloud() {
+            return HttpResponse::err(403, "Forbidden", "cloud Share #2 disabled on this guardian role");
+        }
+        let req: EnrollReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        if req.cloud_share.participant != ParticipantId::PersonalCloud {
+            return HttpResponse::err(400, "Bad Request", "cloud_share must be PersonalCloud (Share #2)");
+        }
+        let Some(cur_sc) = scalar_nonzero_from_bytes32(&req.cloud_share.secret_share_bytes) else {
+            return HttpResponse::err(400, "Bad Request", "invalid cloud_share scalar");
+        };
+        let _ = cur_sc;
+
+        let npub_key = match normalize_hex_32(&req.npub_hex) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e),
+        };
+        let share_npub = hex::encode(req.cloud_share.group_xonly_pubkey);
+        if share_npub != npub_key {
+            return HttpResponse::err(400, "Bad Request", "cloud_share group key mismatch");
+        }
+        let hash_bytes = match hex::decode(req.auth_token_sha256.trim()) {
+            Ok(b) if b.len() == 32 => b,
+            _ => return HttpResponse::err(400, "Bad Request", "auth_token_sha256 must be 32-byte hex"),
+        };
+        let norm_auth_hash = hex::encode(&hash_bytes);
+        let enroll_msg = enroll_pop_digest(&npub_key, &norm_auth_hash);
+        if !verify_sig_hex(&req.cloud_share.group_xonly_pubkey, &enroll_msg, &req.enroll_sig_hex) {
+            return HttpResponse::err(
+                401,
+                "Unauthorized",
+                "invalid BIP-340 proof-of-possession signature for /enroll",
+            );
+        }
+        if self.state.revoked_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
+        }
+        if self.state.enrolled.contains_key(&npub_key) {
+            return HttpResponse::err(409, "Conflict", "identity already enrolled");
+        }
+        if self.state.enrolled.len() >= MAX_ENROLLED {
+            return HttpResponse::err(503, "Service Unavailable", "enrollment capacity reached");
+        }
+        let mut auth_token_sha256 = [0_u8; 32];
+        auth_token_sha256.copy_from_slice(&hash_bytes);
+
+        let mut next = self.state.clone();
+        next.enrolled.insert(
+            npub_key.clone(),
+            StoredRecord {
+                npub_hex: npub_key,
+                cloud_share: req.cloud_share,
+                auth_token_sha256,
+            },
+        );
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "enrolled": true }))
+    }
+
+    fn handle_round1(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        if !self.role.allows_cloud() {
+            return HttpResponse::err(403, "Forbidden", "cloud Share #2 disabled on this guardian role");
+        }
+        let req: AuthReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        if self.pending.len() >= MAX_PENDING_SESSIONS {
+            return HttpResponse::err(503, "Service Unavailable", "too many pending signing sessions");
+        }
+        let rec = match self.authenticate(&req.npub_hex, &req.auth_token) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let npub_key = rec.npub_hex.clone();
+        let share = rec.cloud_share.clone();
+
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let (nonce_pair, commitment) = match frost_round1_commit(&mut rng, &share) {
+            Ok(pair) => pair,
+            Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+        };
+        let mut sid_bytes = [0_u8; 16];
+        if getrandom::fill(&mut sid_bytes).is_err() {
+            return HttpResponse::err(500, "Internal Server Error", "CSPRNG error");
+        }
+        let session_id = hex::encode(sid_bytes);
+        self.pending.insert(
+            session_id.clone(),
+            PendingSession {
+                npub_hex: npub_key,
+                guardian_index: None,
+                nonce_pair,
+                expires_at_utc: now_utc + SESSION_TTL_SECS,
+            },
+        );
+        HttpResponse::json(
+            200,
+            "OK",
+            &Round1Resp {
+                ok: true,
+                session_id,
+                commitment,
+            },
+        )
+    }
+
+    fn handle_round2(&mut self, body: &[u8]) -> HttpResponse {
+        if !self.role.allows_cloud() {
+            return HttpResponse::err(403, "Forbidden", "cloud Share #2 disabled on this guardian role");
+        }
+        let req: Round2Req = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let rec = match self.authenticate(&req.npub_hex, &req.auth_token) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        let npub_key = rec.npub_hex.clone();
+        let share = rec.cloud_share.clone();
+
+        let Some(sess) = self.pending.remove(&req.session_id) else {
+            return HttpResponse::err(400, "Bad Request", "unknown or expired signing session");
+        };
+        if sess.npub_hex != npub_key || sess.guardian_index.is_some() {
+            return HttpResponse::err(401, "Unauthorized", "session does not belong to identity");
+        }
+        let partial = match frost_round2_sign(&share, sess.nonce_pair, &req.signing_package) {
+            Ok(p) => p,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        HttpResponse::json(
+            200,
+            "OK",
+            &Round2Resp {
+                ok: true,
+                partial_signature: partial,
+            },
+        )
+    }
+
+    /// Coordinated proactive refresh: verifies `delta != 0`, `next != 0`, AND that
+    /// `G * next` matches the caller-attested `expected_new_verifying_share_sec1_hex`.
+    fn handle_refresh(&mut self, body: &[u8]) -> HttpResponse {
+        if !self.role.allows_cloud() {
+            return HttpResponse::err(403, "Forbidden", "cloud Share #2 disabled on this guardian role");
+        }
+        let req: RefreshReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let key = match self.authenticate(&req.npub_hex, &req.auth_token) {
+            Ok(r) => r.npub_hex.clone(),
+            Err(resp) => return resp,
+        };
+        let delta_bytes = match hex::decode(req.delta_scalar_hex.trim()) {
+            Ok(b) if b.len() == 32 => b,
+            _ => return HttpResponse::err(400, "Bad Request", "delta_scalar_hex must be 32-byte hex"),
+        };
+        let mut arr = [0_u8; 32];
+        arr.copy_from_slice(&delta_bytes);
+        let Some(delta_scalar) = scalar_nonzero_from_bytes32(&arr) else {
+            return HttpResponse::err(400, "Bad Request", "delta scalar must be canonical and non-zero");
+        };
+        let expected_sec1 = match hex::decode(req.expected_new_verifying_share_sec1_hex.trim()) {
+            Ok(b) if b.len() == 33 => b,
+            _ => {
+                return HttpResponse::err(
+                    400,
+                    "Bad Request",
+                    "expected_new_verifying_share_sec1_hex must be 33-byte SEC1 hex",
+                )
+            }
+        };
+
+        let mut next = self.state.clone();
+        let Some(rec) = next.enrolled.get_mut(&key) else {
+            return HttpResponse::err(404, "Not Found", "unknown guardian identity");
+        };
+        let Some(cur_scalar) = scalar_nonzero_from_bytes32(&rec.cloud_share.secret_share_bytes) else {
+            return HttpResponse::err(500, "Internal Server Error", "stored share corrupted");
+        };
+        let next_scalar = cur_scalar + delta_scalar;
+        if next_scalar == Scalar::ZERO {
+            return HttpResponse::err(400, "Bad Request", "refreshed share cannot be zero");
+        }
+        let actual_sec1 = (ProjectivePoint::GENERATOR * next_scalar)
+            .to_affine()
+            .to_sec1_point(true);
+        if !bool::from(actual_sec1.as_bytes().ct_eq(expected_sec1.as_slice())) {
+            return HttpResponse::err(
+                400,
+                "Bad Request",
+                "expected_new_verifying_share_sec1_hex mismatch",
+            );
+        }
+        let mut next_bytes = [0_u8; 32];
+        next_bytes.copy_from_slice(next_scalar.to_repr().as_slice());
+        rec.cloud_share.secret_share_bytes = next_bytes;
+
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        self.pending.retain(|_, s| s.npub_hex != key || s.guardian_index.is_some());
+        HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "refreshed": true }))
+    }
+
+    fn handle_recovery_enroll(&mut self, body: &[u8]) -> HttpResponse {
+        if !self.role.allows_recovery() {
+            return HttpResponse::err(403, "Forbidden", "recovery Share #3 disabled on this guardian role");
+        }
+        let req: RecoveryEnrollReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let ParticipantId::CitizenGuardian(g_idx) = req.guardian_share.participant else {
+            return HttpResponse::err(
+                400,
+                "Bad Request",
+                "guardian_share must be CitizenGuardian(1..=5)",
+            );
+        };
+        if !(1..=5).contains(&g_idx) {
+            return HttpResponse::err(400, "Bad Request", "guardian index must be in 1..=5");
+        }
+        if scalar_nonzero_from_bytes32(&req.guardian_share.secret_share_bytes).is_none() {
+            return HttpResponse::err(400, "Bad Request", "invalid guardian share scalar");
+        }
+        let npub_key = match normalize_hex_32(&req.npub_hex) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e),
+        };
+        if hex::encode(req.guardian_share.group_xonly_pubkey) != npub_key {
+            return HttpResponse::err(400, "Bad Request", "guardian_share group key mismatch");
+        }
+        let id_bytes = match hex::decode(req.zk_identity_commitment_hex.trim()) {
+            Ok(b) if b.len() == 32 => b,
+            _ => {
+                return HttpResponse::err(
+                    400,
+                    "Bad Request",
+                    "zk_identity_commitment_hex must be 32-byte hex",
+                )
+            }
+        };
+        let norm_id_hex = hex::encode(&id_bytes);
+        let msg = recovery_enroll_pop_digest(
+            &npub_key,
+            &req.guardian_share.participant.canonical_label(),
+            &norm_id_hex,
+        );
+        if !verify_sig_hex(&req.guardian_share.group_xonly_pubkey, &msg, &req.enroll_sig_hex) {
+            return HttpResponse::err(
+                401,
+                "Unauthorized",
+                "invalid BIP-340 proof-of-possession signature for /recovery-enroll",
+            );
+        }
+        if self.state.revoked_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
+        }
+        let slot_key = format!("{npub_key}:{g_idx}");
+        if self.state.recovery.contains_key(&slot_key) {
+            return HttpResponse::err(409, "Conflict", "guardian recovery slot already enrolled");
+        }
+        if self.state.recovery.len() >= MAX_RECOVERY_ENROLLED {
+            return HttpResponse::err(503, "Service Unavailable", "recovery enrollment capacity reached");
+        }
+        let mut zk_identity_commitment = [0_u8; 32];
+        zk_identity_commitment.copy_from_slice(&id_bytes);
+
+        let mut next = self.state.clone();
+        next.recovery.insert(
+            slot_key,
+            RecoveryRecord {
+                npub_hex: npub_key,
+                guardian_index: g_idx,
+                guardian_share: req.guardian_share,
+                zk_identity_commitment,
+                trusted_provider: req.trusted_provider,
+                pinned_jwk: req.pinned_jwk,
+            },
+        );
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({ "ok": true, "recovery_enrolled": true, "guardian_index": g_idx }),
+        )
+    }
+
+    fn handle_recovery_sign(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        if !self.role.allows_recovery() {
+            return HttpResponse::err(403, "Forbidden", "recovery Share #3 disabled on this guardian role");
+        }
+        let req: RecoverySignReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let npub_key = match normalize_hex_32(&req.npub_hex) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e),
+        };
+        if self.state.revoked_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
+        }
+        let eph_bytes = match hex::decode(req.expected_ephemeral_pubkey_hex.trim()) {
+            Ok(b) if b.len() == 32 => b,
+            _ => {
+                return HttpResponse::err(
+                    400,
+                    "Bad Request",
+                    "expected_ephemeral_pubkey_hex must be 32-byte hex",
+                )
+            }
+        };
+        let mut eph_arr = [0_u8; 32];
+        eph_arr.copy_from_slice(&eph_bytes);
+
+        let slot_key = format!("{npub_key}:{}", req.guardian_index);
+        let Some(rec) = self.state.recovery.get(&slot_key).cloned() else {
+            return HttpResponse::err(404, "Not Found", "unknown recovery guardian slot");
+        };
+
+        let mut providers = HashMap::new();
+        providers.insert(
+            rec.trusted_provider.issuer.clone(),
+            rec.trusted_provider.clone(),
+        );
+        if let Err(e) = verify_zklogin_proof(
+            &req.zk_login_proof,
+            &rec.zk_identity_commitment,
+            &eph_arr,
+            &providers,
+            std::slice::from_ref(&rec.pinned_jwk),
+            now_utc,
+        ) {
+            return HttpResponse::err(401, "Unauthorized", format!("zkLogin rejected: {e}"));
+        }
+
+        let pkg_sha: Option<[u8; 32]> = match req.signing_package.as_ref() {
+            Some(pkg) => {
+                let bytes = match serde_json::to_vec(pkg) {
+                    Ok(b) => b,
+                    Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+                };
+                Some(Sha256::digest(&bytes).into())
+            }
+            None => None,
+        };
+        // Bind caller to possession of the ephemeral recovery session key (AND exact signing_package on round2!)
+        let pop_msg = recovery_sign_pop_digest(
+            &npub_key,
+            req.guardian_index,
+            req.step.as_str(),
+            req.session_id.as_deref(),
+            &req.zk_login_proof.public_inputs.expected_oidc_nonce_hash,
+            pkg_sha.as_ref(),
+        );
+        if !verify_sig_hex(&eph_arr, &pop_msg, &req.ephemeral_sig_hex) {
+            return HttpResponse::err(
+                401,
+                "Unauthorized",
+                "invalid BIP-340 ephemeral session signature for /recovery-sign",
+            );
+        }
+
+        let replay_key: String = {
+            let mut h = Sha256::new();
+            h.update(b"SION-REC-REPLAY-V1|");
+            h.update(slot_key.as_bytes());
+            h.update(b"|");
+            h.update(req.zk_login_proof.public_inputs.expected_oidc_nonce_hash);
+            h.update(b"|");
+            h.update(req.step.as_bytes());
+            hex::encode(h.finalize())
+        };
+        if self.state.consumed_recovery_proofs.contains_key(&replay_key) {
+            return HttpResponse::err(409, "Conflict", "replayed zkLogin proof for /recovery-sign");
+        }
+        if self.state.consumed_recovery_proofs.len() >= MAX_CONSUMED_RECOVERY_PROOFS {
+            return HttpResponse::err(429, "Too Many Requests", "recovery replay cache full");
+        }
+
+        match req.step.as_str() {
+            "round1" => {
+                if self.pending.len() >= MAX_PENDING_SESSIONS {
+                    return HttpResponse::err(503, "Service Unavailable", "too many pending sessions");
+                }
+                let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+                let (nonce_pair, commitment) = match frost_round1_commit(&mut rng, &rec.guardian_share) {
+                    Ok(pair) => pair,
+                    Err(e) => return HttpResponse::err(500, "Internal Server Error", e.to_string()),
+                };
+                let mut sid_bytes = [0_u8; 16];
+                if getrandom::fill(&mut sid_bytes).is_err() {
+                    return HttpResponse::err(500, "Internal Server Error", "CSPRNG error");
+                }
+                let session_id = hex::encode(sid_bytes);
+                let mut next = self.state.clone();
+                next.consumed_recovery_proofs
+                    .insert(replay_key, req.zk_login_proof.public_inputs.max_epoch_utc);
+                if let Err(e) = self.persist_state(&next) {
+                    return HttpResponse::err(500, "Internal Server Error", e.to_string());
+                }
+                self.state = next;
+                self.pending.insert(
+                    session_id.clone(),
+                    PendingSession {
+                        npub_hex: npub_key,
+                        guardian_index: Some(req.guardian_index),
+                        nonce_pair,
+                        expires_at_utc: now_utc + SESSION_TTL_SECS,
+                    },
+                );
+                HttpResponse::json(
+                    200,
+                    "OK",
+                    &Round1Resp {
+                        ok: true,
+                        session_id,
+                        commitment,
+                    },
+                )
+            }
+            "round2" => {
+                let (Some(sid), Some(pkg)) = (req.session_id, req.signing_package) else {
+                    return HttpResponse::err(
+                        400,
+                        "Bad Request",
+                        "recovery round2 requires session_id and signing_package",
+                    );
+                };
+                // Enforce exact hierarchical 4-party quorum (3 distinct CitizenGuardians + 1 top-level)
+                if pkg.commitments.len() != 4 {
+                    return HttpResponse::err(
+                        400,
+                        "Bad Request",
+                        "recovery signing_package requires 3 CitizenGuardians + 1 top-level share",
+                    );
+                }
+                let mut g_set = BTreeSet::new();
+                let mut top_count = 0_usize;
+                for pid in pkg.commitments.keys() {
+                    match pid {
+                        ParticipantId::CitizenGuardian(u) if (1..=5).contains(u) => {
+                            g_set.insert(*u);
+                        }
+                        ParticipantId::DeviceEnclave | ParticipantId::PersonalCloud => {
+                            top_count += 1;
+                        }
+                        _ => return HttpResponse::err(400, "Bad Request", "invalid participant"),
+                    }
+                }
+                if g_set.len() != 3 || top_count != 1 {
+                    return HttpResponse::err(
+                        400,
+                        "Bad Request",
+                        "recovery quorum must be exactly 3 distinct guardians + 1 top-level share",
+                    );
+                }
+
+                // Verify session ownership BEFORE removing so an attacker cannot burn a victim's session
+                let Some(sess_ref) = self.pending.get(&sid) else {
+                    return HttpResponse::err(400, "Bad Request", "unknown or expired recovery session");
+                };
+                if sess_ref.npub_hex != npub_key || sess_ref.guardian_index != Some(req.guardian_index) {
+                    return HttpResponse::err(401, "Unauthorized", "recovery session mismatch");
+                }
+                let mut next = self.state.clone();
+                next.consumed_recovery_proofs
+                    .insert(replay_key, req.zk_login_proof.public_inputs.max_epoch_utc);
+                if let Err(e) = self.persist_state(&next) {
+                    return HttpResponse::err(500, "Internal Server Error", e.to_string());
+                }
+                self.state = next;
+                let Some(sess) = self.pending.remove(&sid) else {
+                    return HttpResponse::err(400, "Bad Request", "unknown or expired recovery session");
+                };
+                let partial = match frost_round2_sign(&rec.guardian_share, sess.nonce_pair, &pkg) {
+                    Ok(p) => p,
+                    Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+                };
+                HttpResponse::json(
+                    200,
+                    "OK",
+                    &Round2Resp {
+                        ok: true,
+                        partial_signature: partial,
+                    },
+                )
+            }
+            _ => HttpResponse::err(400, "Bad Request", "step must be 'round1' or 'round2'"),
+        }
+    }
+
+    fn handle_ice_config(
+        &mut self,
+        headers: &BTreeMap<String, String>,
+        now_utc: i64,
+    ) -> HttpResponse {
+        let (Some(secret), false) = (
+            self.turn_config.secret.clone(),
+            self.turn_config.urls.is_empty(),
+        ) else {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "mode": "lan_only",
+                    "iceServers": [],
+                }),
+            );
+        };
+        let pubkey_hex = headers
+            .get("x-sion-pubkey")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let ts_str = headers
+            .get("x-sion-timestamp")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let sig_hex = headers
+            .get("x-sion-sig")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let Ok(pk_vec) = hex::decode(&pubkey_hex) else {
+            return HttpResponse::err(401, "Unauthorized", "missing or invalid X-Sion-Pubkey");
+        };
+        let Ok(pk_32) = <[u8; 32]>::try_from(pk_vec.as_slice()) else {
+            return HttpResponse::err(401, "Unauthorized", "X-Sion-Pubkey must be 32-byte hex");
+        };
+        if !self.state.enrolled.contains_key(&pubkey_hex) {
+            return HttpResponse::err(
+                403,
+                "Forbidden",
+                "TURN credentials require an enrolled guardian identity",
+            );
+        }
+        let Ok(ts) = ts_str.parse::<i64>() else {
+            return HttpResponse::err(401, "Unauthorized", "missing or invalid X-Sion-Timestamp");
+        };
+        if now_utc.saturating_sub(ts).abs() > 300 {
+            return HttpResponse::err(401, "Unauthorized", "X-Sion-Timestamp outside 300s window");
+        }
+        let digest = ice_config_pop_digest(&pubkey_hex, ts);
+        if !verify_sig_hex(&pk_32, &digest, &sig_hex) {
+            return HttpResponse::err(401, "Unauthorized", "invalid BIP-340 PoP signature");
+        }
+        self.ice_replay_cache
+            .retain(|_, seen_ts| now_utc.saturating_sub(*seen_ts).abs() <= 300);
+        let replay_key = format!("{pubkey_hex}:{ts}:{sig_hex}");
+        if self.ice_replay_cache.contains_key(&replay_key) {
+            return HttpResponse::err(401, "Unauthorized", "replayed /ice-config signature");
+        }
+        if self.ice_replay_cache.len() >= MAX_ICE_REPLAY_ENTRIES {
+            return HttpResponse::err(429, "Too Many Requests", "ICE replay cache full");
+        }
+        self.ice_replay_cache.insert(replay_key, ts);
+        let resp = generate_turn_credentials(&secret, &self.turn_config.urls, &pubkey_hex, now_utc, 300);
+        HttpResponse::json(200, "OK", &resp)
+    }
+
+    fn handle_revoke(&mut self, body: &[u8]) -> HttpResponse {
+        let req: AuthReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let npub_key = match self.authenticate(&req.npub_hex, &req.auth_token) {
+            Ok(r) => r.npub_hex.clone(),
+            Err(resp) => return resp,
+        };
+        let mut next = self.state.clone();
+        next.revoked_npubs.insert(npub_key.clone());
+        next.enrolled.remove(&npub_key);
+        let rec_prefix = format!("{npub_key}:");
+        next.recovery.retain(|k, _| !k.starts_with(&rec_prefix));
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        self.pending.retain(|_, s| s.npub_hex != npub_key);
+        HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "revoked": true }))
+    }
+}
+
+pub fn ice_config_pop_digest(pubkey_hex: &str, timestamp_utc: i64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"SION-ICE-V1|");
+    h.update(pubkey_hex.to_ascii_lowercase().as_bytes());
+    h.update(b"|");
+    h.update(timestamp_utc.to_string().as_bytes());
+    h.finalize().into()
+}
+
+/// Generates ephemeral `coturn` `use-auth-secret` credentials (RFC 5389/5766 HMAC-SHA1).
+pub fn generate_turn_credentials(
+    secret: &str,
+    urls: &[String],
+    pubkey_hex: &str,
+    now_utc: i64,
+    ttl_secs: i64,
+) -> serde_json::Value {
+    let ttl = ttl_secs.clamp(60, 3_600);
+    let expiry = now_utc.saturating_add(ttl);
+    let short_pk = if pubkey_hex.len() >= 32 {
+        &pubkey_hex[..32]
+    } else {
+        pubkey_hex
+    };
+    let username = format!("{expiry}:{short_pk}");
+    let mac = hmac_sha1(secret.as_bytes(), username.as_bytes());
+    let credential = BASE64.encode(mac);
+    serde_json::json!({
+        "ok": true,
+        "mode": "turn_enabled",
+        "ttl_secs": ttl,
+        "iceServers": [
+            {
+                "urls": urls,
+                "username": username,
+                "credential": credential,
+            }
+        ]
+    })
+}
+
+/// RFC 2104 HMAC-SHA1 for `coturn` ephemeral TURN credentials (zero external crates).
+pub fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    let mut k_block = [0_u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_fips180(key);
+        k_block[..20].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36_u8; 64];
+    let mut opad = [0x5C_u8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(message);
+    let inner_hash = sha1_fips180(&inner);
+    let mut outer = Vec::with_capacity(84);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha1_fips180(&outer)
+}
+
+/// FIPS 180-4 SHA-1 used strictly for `coturn` `use-auth-secret` compatibility.
+fn sha1_fips180(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0_u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0_u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+pub fn enroll_pop_digest(npub_hex: &str, auth_token_sha256_hex: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"SION-GUARDIAN-ENROLL-V1|");
+    h.update(npub_hex.to_ascii_lowercase().as_bytes());
+    h.update(b"|");
+    h.update(auth_token_sha256_hex.to_ascii_lowercase().as_bytes());
+    h.finalize().into()
+}
+
+pub fn recovery_enroll_pop_digest(
+    npub_hex: &str,
+    participant_label: &str,
+    zk_identity_commitment_hex: &str,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"SION-GUARDIAN-RECOVERY-ENROLL-V1|");
+    h.update(npub_hex.to_ascii_lowercase().as_bytes());
+    h.update(b"|");
+    h.update(participant_label.as_bytes());
+    h.update(b"|");
+    h.update(zk_identity_commitment_hex.to_ascii_lowercase().as_bytes());
+    h.finalize().into()
+}
+
+pub fn recovery_sign_pop_digest(
+    npub_hex: &str,
+    guardian_index: u8,
+    step: &str,
+    session_id: Option<&str>,
+    zk_nonce_hash: &[u8; 32],
+    signing_package_sha256: Option<&[u8; 32]>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"SION-GUARDIAN-RECOVERY-SIGN-V2|");
+    h.update(npub_hex.to_ascii_lowercase().as_bytes());
+    h.update(b"|");
+    h.update([guardian_index]);
+    h.update(b"|");
+    h.update((step.len() as u32).to_be_bytes());
+    h.update(step.as_bytes());
+    let sid = session_id.unwrap_or("");
+    h.update((sid.len() as u32).to_be_bytes());
+    h.update(sid.as_bytes());
+    h.update(zk_nonce_hash);
+    match signing_package_sha256 {
+        Some(d) => {
+            h.update([1_u8]);
+            h.update(d);
+        }
+        None => {
+            h.update([0_u8]);
+        }
+    }
+    h.finalize().into()
+}
+
+fn scalar_nonzero_from_bytes32(bytes: &[u8; 32]) -> Option<Scalar> {
+    let sc = Option::<Scalar>::from(Scalar::from_repr(FieldBytes::from(*bytes)))?;
+    if sc == Scalar::ZERO {
+        None
+    } else {
+        Some(sc)
+    }
+}
+
+fn verify_sig_hex(group_xonly_pk: &[u8; 32], msg: &[u8; 32], sig_hex: &str) -> bool {
+    let Ok(sig_vec) = hex::decode(sig_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_64) = <[u8; 64]>::try_from(sig_vec.as_slice()) else {
+        return false;
+    };
+    verify_bip340_raw(group_xonly_pk, msg, &sig_64).is_ok()
+}
+
+fn normalize_hex_32(input: &str) -> Result<String, String> {
+    let s = input.trim().to_ascii_lowercase();
+    if s.len() != 64 || hex::decode(&s).is_err() {
+        return Err("npub_hex must be 64-character hex".to_string());
+    }
+    Ok(s)
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), GuardianError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(GuardianError::Io(format!(
+            "refusing symlink path: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GuardianError::Io(e.to_string())),
+    }
+}
+
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, GuardianError> {
+    reject_if_symlink(path)?;
+    let f = fs::File::open(path).map_err(|e| GuardianError::Io(e.to_string()))?;
+    let mut buf = Vec::new();
+    f.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| GuardianError::Io(e.to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(GuardianError::Format(format!("{} exceeds cap", path.display())));
+    }
+    Ok(buf)
+}
+
+fn write_secret_key_file(path: &Path, bytes: &[u8; 32]) -> Result<(), GuardianError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| GuardianError::Io(e.to_string()))?;
+    f.write_all(bytes).map_err(|e| GuardianError::Io(e.to_string()))?;
+    f.sync_all().map_err(|e| GuardianError::Io(e.to_string()))
+}
+
+fn atomic_write_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), GuardianError> {
+    let mut rnd = [0_u8; 8];
+    getrandom::fill(&mut rnd).map_err(|_| GuardianError::Crypto)?;
+    let tmp = dir.join(format!(".{filename}.tmp.{}.{}", std::process::id(), hex::encode(rnd)));
+    let res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, dir.join(filename))?;
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(GuardianError::Io(e.to_string()));
+    }
+    Ok(())
+}

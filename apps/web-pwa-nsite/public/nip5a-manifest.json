@@ -1,0 +1,101 @@
+{
+  "totalBytes": 2353987,
+  "unsignedEvent": {
+    "kind": 15128,
+    "created_at": 1766041200,
+    "tags": [
+      [
+        "path",
+        "/app.js",
+        "51bd850cf9e31f6ad86142ac31be959e5b4aba655d40ee61aa0e80faa7760066"
+      ],
+      [
+        "path",
+        "/i18n.js",
+        "81befdaf582a16038a2c184c0b16161ea20a02dacbf74203f5749e510964e76e"
+      ],
+      [
+        "path",
+        "/index.html",
+        "9d9a906117bbef9bb30b87c25d2af83966c6fc01f5cdaa1c7f345290ebe29207"
+      ],
+      [
+        "path",
+        "/locations.js",
+        "c740daa3b8d9b7764fe14eaef5a26433035f9c810a6794e2a35f2457753175aa"
+      ],
+      [
+        "path",
+        "/manifest.webmanifest",
+        "21b33bedf9734088aacadb23480bacba24c5baf98313cd76f2ad9c1dbdb4d245"
+      ],
+      [
+        "path",
+        "/miniapps/ward-water-tracker/app.js",
+        "cea983d4d8f43d8f945ea0e40f18016f47170c2a6190fdba869b3b34f2d634c6"
+      ],
+      [
+        "path",
+        "/miniapps/ward-water-tracker/index.html",
+        "52151f357f91d890bfc420c69e7cdce21df32d08de321c7687635f1ff58fbeb1"
+      ],
+      [
+        "path",
+        "/nostr_crypto.js",
+        "63ab9d6da3518871d4ee6e17d8e0c66936b8b3e02263672f76b52e8a6c44068c"
+      ],
+      [
+        "path",
+        "/pwa_frontier.js",
+        "d4aef801ee2f9d2212a2253bda74fd86ddd55c1c8338b7f6c34ce1bf79108b58"
+      ],
+      [
+        "path",
+        "/pwa_hardware.js",
+        "e82e79d18ab23df20319fa04ec3f645c23bca3ce8f0b3a64da92d4a421cf647c"
+      ],
+      [
+        "path",
+        "/styles.css",
+        "165773191fc6d2ebab23ff984114b4fbe93d29fcf64a9a23e21c6c6bc28f53a7"
+      ],
+      [
+        "path",
+        "/sw.js",
+        "d6fbbbb79a7b8cf4956060c63396753ef96cb2464bd07863ee57c14857a638c5"
+      ],
+      [
+        "path",
+        "/wasm/civic_ffi_core_bg.wasm",
+        "491519d5343992338a66da7ad26efbaca82c1d002c04ca765ed65b99bdf70654"
+      ],
+      [
+        "path",
+        "/wasm/civic_ffi_core.js",
+        "38af63b3a0c757f618ab67e5a1f28479e37b6ca1cf0c3c89b4851a2b6a1170da"
+      ],
+      [
+        "x",
+        "030388af888160831430838d73ca13680c60093c86337e752684e9a10dc01d94",
+        "aggregate"
+      ],
+      [
+        "title",
+        "Nostr Civic Ward Accountability PWA"
+      ],
+      [
+        "description",
+        "Unbannable NIP-5A static civic accountability web app."
+      ],
+      [
+        "server",
+        "https://blossom.civic-swarm.example"
+      ],
+      [
+        "server",
+        "https://nostr.download"
+      ]
+    ],
+    "content": ""
+  }
+}

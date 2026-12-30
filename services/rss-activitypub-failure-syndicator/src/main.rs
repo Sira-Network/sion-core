@@ -1,0 +1,208 @@
+use civic_async_http::{
+    serve_async_http, AsyncHttpResponse, AsyncHttpServerConfig, ParsedRequest,
+};
+use civic_ffi_core::nostr_event::Nip01SignedEvent;
+use rss_activitypub_failure_syndicator::ws_client::subscribe_nostr_relay;
+use rss_activitypub_failure_syndicator::FailureSyndicatorService;
+use sha2::{Digest, Sha256};
+use std::env;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+
+const MAX_BODY_BYTES: usize = 65_536;
+const MAX_ACTIVE_CONNS: usize = 128;
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_766_041_200)
+}
+
+fn handle_ingest_post(
+    svc: &Arc<Mutex<FailureSyndicatorService>>,
+    auth_header: Option<&str>,
+    expected_token_sha256: Option<&[u8; 32]>,
+    body: &[u8],
+    now: i64,
+) -> AsyncHttpResponse {
+    let Some(expected) = expected_token_sha256 else {
+        return AsyncHttpResponse {
+            status_code: 503,
+            content_type: "application/json",
+            extra_headers: vec![],
+            body: b"{\"error\":\"SYNDICATOR_INGEST_TOKEN not configured\"}".to_vec(),
+        };
+    };
+    let provided = auth_header
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let cand = Sha256::digest(provided.as_bytes());
+    if !bool::from(cand.as_slice().ct_eq(expected)) {
+        return AsyncHttpResponse {
+            status_code: 401,
+            content_type: "application/json",
+            extra_headers: vec![],
+            body: b"{\"error\":\"unauthorized\"}".to_vec(),
+        };
+    }
+    let Ok(ev) = serde_json::from_slice::<Nip01SignedEvent>(body) else {
+        return AsyncHttpResponse {
+            status_code: 400,
+            content_type: "application/json",
+            extra_headers: vec![],
+            body: b"{\"error\":\"invalid NIP-01 event JSON\"}".to_vec(),
+        };
+    };
+    match svc.lock() {
+        Ok(mut guard) => match guard.ingest_signed_nostr_issue_event(&ev, now) {
+            Ok(brief) => AsyncHttpResponse {
+                status_code: 200,
+                content_type: "application/json",
+                extra_headers: vec![],
+                body: serde_json::to_vec(&brief).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
+            },
+            Err(e) => AsyncHttpResponse {
+                status_code: 400,
+                content_type: "application/json",
+                extra_headers: vec![],
+                body: serde_json::json!({ "error": e.to_string() })
+                    .to_string()
+                    .into_bytes(),
+            },
+        },
+        Err(_) => AsyncHttpResponse {
+            status_code: 500,
+            content_type: "application/json",
+            extra_headers: vec![],
+            body: b"{\"error\":\"lock poisoned\"}".to_vec(),
+        },
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let bind_addr =
+        env::var("SYNDICATOR_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8090".to_string());
+    let public_base = env::var("SYNDICATOR_PUBLIC_URL")
+        .unwrap_or_else(|_| "https://syndicator.civic-ward.example".to_string());
+    let nsite_base = env::var("SYNDICATOR_NSITE_URL")
+        .unwrap_or_else(|_| "https://civic.nsite.example".to_string());
+
+    let mut sk = [0_u8; 32];
+    getrandom::fill(&mut sk).map_err(|e| format!("CSPRNG failed: {e}"))?;
+    let mut service = FailureSyndicatorService::new(public_base, nsite_base, &sk)?;
+
+    if let Ok(pem_path) = env::var("SYNDICATOR_RSA_PUB_PEM_PATH") {
+        if let Ok(pem) = std::fs::read_to_string(pem_path) {
+            service.set_rsa_public_key_pem(pem);
+        }
+    }
+    if let Ok(db_path) = env::var("SYNDICATOR_DB_PATH") {
+        if !db_path.trim().is_empty() {
+            let replayed = service.attach_sqlite_store(Path::new(&db_path))?;
+            eprintln!("syndicator SQLite store ready ({replayed} persisted briefs replayed)");
+        }
+    }
+
+    if env::args().any(|a| a == "--self-check") {
+        let r = service.handle_http_get("/health", 1_766_041_200);
+        assert_eq!(r.status_code, 200);
+        println!("rss-activitypub-failure-syndicator self-check OK");
+        return Ok(());
+    }
+
+    let ingest_token_hash: Option<[u8; 32]> = env::var("SYNDICATOR_INGEST_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() >= 16)
+        .map(|s| Sha256::digest(s.as_bytes()).into());
+
+    let shared = Arc::new(Mutex::new(service));
+
+    // Keep blocking WebSocket relay loop on a dedicated OS thread so Tokio blocking pool stays free.
+    if let Ok(relay_url) = env::var("SYNDICATOR_RELAY_URL") {
+        if !relay_url.trim().is_empty() {
+            let svc_ws = Arc::clone(&shared);
+            thread::spawn(move || {
+                let mut backoff_secs = 2_u64;
+                loop {
+                    eprintln!("syndicator subscribing to relay {relay_url}");
+                    let res = subscribe_nostr_relay(&relay_url, "sion-synd", |frame_text| {
+                        if let Ok(serde_json::Value::Array(arr)) =
+                            serde_json::from_str::<serde_json::Value>(&frame_text)
+                        {
+                            if arr.len() >= 3 && arr[0].as_str() == Some("EVENT") {
+                                if let Ok(ev) =
+                                    serde_json::from_value::<Nip01SignedEvent>(arr[2].clone())
+                                {
+                                    if let Ok(mut guard) = svc_ws.lock() {
+                                        let _ = guard.ingest_signed_nostr_issue_event(&ev, now_unix());
+                                    }
+                                    backoff_secs = 2;
+                                }
+                            }
+                        }
+                    });
+                    if let Err(e) = res {
+                        eprintln!("syndicator relay disconnected ({e}); retry in {backoff_secs}s");
+                    }
+                    thread::sleep(Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(60);
+                }
+            });
+        }
+    }
+
+    let listener = TcpListener::bind(&bind_addr).await?;
+    eprintln!("rss-activitypub-failure-syndicator (async HTTP/1.1+HTTP/2) listening on http://{bind_addr}");
+
+    let server_cfg = AsyncHttpServerConfig {
+        max_concurrent_conns: MAX_ACTIVE_CONNS,
+        max_h1_buf_size: 8_192,
+        header_timeout: Duration::from_secs(5),
+        body_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let svc_h = Arc::clone(&shared);
+    serve_async_http(
+        listener,
+        server_cfg,
+        |_m, _p| MAX_BODY_BYTES,
+        move |req: ParsedRequest| {
+            let route_path = req.path.split('?').next().unwrap_or(&req.path);
+            if req.method == "POST" && route_path == "/internal/ingest" {
+                let auth = req.headers.get("authorization").map(|s| s.as_str());
+                return handle_ingest_post(
+                    &svc_h,
+                    auth,
+                    ingest_token_hash.as_ref(),
+                    &req.body,
+                    req.now_utc,
+                );
+            }
+            if req.method == "GET" {
+                match svc_h.lock() {
+                    Ok(guard) => {
+                        let resp = guard.handle_http_get(&req.path, req.now_utc);
+                        AsyncHttpResponse {
+                            status_code: resp.status_code,
+                            content_type: resp.content_type,
+                            extra_headers: vec![],
+                            body: resp.body,
+                        }
+                    }
+                    Err(_) => AsyncHttpResponse::err(500, "lock poisoned"),
+                }
+            } else {
+                AsyncHttpResponse::err(404, "not found")
+            }
+        },
+    )
+    .await?;
+    Ok(())
+}

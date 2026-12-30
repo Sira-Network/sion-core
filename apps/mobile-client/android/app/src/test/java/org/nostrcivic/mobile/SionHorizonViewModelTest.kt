@@ -1,0 +1,613 @@
+package org.nostrcivic.mobile
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.nostrcivic.mobile.data.CivicEngineBackend
+import org.nostrcivic.mobile.data.CivicEngineRepository
+import org.nostrcivic.mobile.state.CivicReactionType
+import org.nostrcivic.mobile.state.DataPlanType
+import org.nostrcivic.mobile.state.NodePreset
+import org.nostrcivic.mobile.security.InMemoryVaultPreferencesStore
+import org.nostrcivic.mobile.spec.CategorySpec
+import org.nostrcivic.mobile.spec.CitySpec
+import org.nostrcivic.mobile.spec.LanguageSpec
+import org.nostrcivic.mobile.spec.ModuleSpec
+import org.nostrcivic.mobile.spec.StateSpec
+import org.nostrcivic.mobile.spec.UiSpecBundle
+import org.nostrcivic.mobile.spec.WardSpec
+import org.nostrcivic.mobile.state.AgeTier
+import org.nostrcivic.mobile.state.PhotoAttachment
+import org.nostrcivic.mobile.state.SionHorizonController
+import org.nostrcivic.mobile.state.VaultMode
+
+private fun default14EnginesJson(): String =
+    (1..14).joinToString(prefix = "[", postfix = "]") {
+        """{"display_name":"Test Engine $it","passed":true}"""
+    }
+
+private class StubVaultBackend(
+    var failSign: Boolean = false,
+    var failImport: Boolean = false,
+    var rawPhotoJsonOverride: String? = null,
+    var photoAction: String = "CREATED_CANONICAL_ISSUE",
+    var matchedIssueId: String? = null,
+    var selfTestEnginesJson: String? = null,
+    var onRunDiagnostics: (() -> Unit)? = null
+) : CivicEngineBackend {
+    private var primary = ""
+    private var duress = ""
+    var importCount = 0
+    override fun provisionCitizenVault(primaryPin: String, duressPin: String): String {
+        primary = primaryPin; duress = duressPin; return "{}"
+    }
+    override fun unlockWithPin(pin: String, storageDirPath: String?): String = when (pin) {
+        duress -> """{"mode":"DECOY_READ_ONLY"}"""
+        primary -> """{"mode":"PRIMARY_CITIZEN"}"""
+        else -> error("Incorrect PIN")
+    }
+    override fun dispatchJsonRpc(commandJson: String): String = when {
+        commandJson.contains("export_vault_snapshot") -> """{"snapshot_json":"{\"ok\":true}"}"""
+        commandJson.contains("import_vault_snapshot") -> {
+            importCount += 1
+            if (failImport) error("import boom")
+            """{"ok":true}"""
+        }
+        commandJson.contains("run_self_diagnostics") -> {
+            onRunDiagnostics?.invoke()
+            """{"engines":${selfTestEnginesJson ?: default14EnginesJson()}}"""
+        }
+        commandJson.contains("sign_social_note") -> {
+            if (failSign) error("decoy mode")
+            """{"signed_event":{"id":"ev1","pubkey":"pk1","kind":1,"created_at":1,"tags":[],"content":"hi","sig":"sig1"}}"""
+        }
+        else -> """{"ok":true}"""
+    }
+    override fun submitPhotoReport(
+        statutoryRuleId: String, title: String, summary: String, geohash7: String,
+        rawImageBytes: ByteArray, rgbWidth: Int, rgbHeight: Int, rgbPreviewBytes: ByteArray
+    ): String {
+        rawPhotoJsonOverride?.let { return it }
+        val matchedJson = matchedIssueId?.let { "\"$it\"" } ?: "null"
+        return """{"action":"$photoAction","matched_existing_issue_id":$matchedJson}"""
+    }
+    override fun submitVernacularVoiceReport(
+        bcp47Lang: String, geohash7: String, durationMs: Int, audioMimeType: String, audioBytes: ByteArray
+    ) = "{}"
+    override fun tickHardwareGovernor(
+        batteryPct: Int, isCharging: Boolean, thermalCelsiusTenths: Int,
+        swarmRamUsedMb: Int, storageUsedMb: Int, radioLinkMode: String
+    ) = """{"paused_by_governor":false}"""
+}
+
+class SionHorizonViewModelTest {
+    private fun minimalSpec() = UiSpecBundle(
+        languages = listOf(LanguageSpec("en-IN", "English", "English", "ltr")),
+        translations = mapOf("en-IN" to mapOf("navFeed" to "Feed")),
+        states = listOf(StateSpec("KA", "Karnataka", listOf(CitySpec("BLR", "Bengaluru", "tdr1v9q", listOf(WardSpec("W148", "W148", "tdr1v9q")))))),
+        modules = listOf(
+            ModuleSpec("social_feed", "feed", "navFeed", "sub", true, true, true, false, "accent", "S"),
+            ModuleSpec("bazaar", "bazaar", "bazaar", "sub", true, false, true, false, "amber", "B"),
+            ModuleSpec("background_relay", "node", "bg", "sub", false, false, false, true, "amber", "R")
+        ),
+        categories = listOf(CategorySpec("sewage", "INFRA_SEWAGE_001", 3, "catSewage")),
+        governorSliders = emptyList(),
+        siraRoleToggles = emptyList()
+    )
+
+    private fun testScope() = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+
+    @Test
+    fun enforcesCoreModuleMinorDefaultsAndOneTimeAdReward() {
+        val vault = InMemoryVaultPreferencesStore()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = false),
+            currentYear = 2026,
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        ctrl.setModuleEnabled("social_feed", false)
+        assertTrue("social_feed" in ctrl.state.value.enabledModules)
+        ctrl.setModuleEnabled("bazaar", false)
+        assertFalse("bazaar" in ctrl.state.value.enabledModules)
+        ctrl.setModuleEnabled("background_relay", true)
+        assertFalse("background_relay" in ctrl.state.value.enabledModules)
+
+        assertEquals(AgeTier.MINOR_UNDER18, ctrl.state.value.ageTier)
+        ctrl.supportLocalAd("bz-1")
+        assertEquals(120, ctrl.state.value.communityCredits)
+        ctrl.addBackupRelay("wss://relay.damus.io")
+        assertTrue(ctrl.state.value.customRelays.isEmpty())
+
+        ctrl.verifyBirthYear("1995")
+        ctrl.supportLocalAd("bz-1")
+        assertEquals(160, ctrl.state.value.communityCredits)
+        // Repeat claim blocked
+        ctrl.supportLocalAd("bz-1")
+        assertEquals(160, ctrl.state.value.communityCredits)
+    }
+
+    @Test
+    fun signFailureDoesNotFabricatePostOrAwardPoints() {
+        val vault = InMemoryVaultPreferencesStore()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(failSign = true), enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        val beforeCount = ctrl.state.value.posts.size
+        val beforePts = ctrl.state.value.communityCredits
+        ctrl.publishPost("should not post")
+        assertEquals(beforeCount, ctrl.state.value.posts.size)
+        assertEquals(beforePts, ctrl.state.value.communityCredits)
+        assertTrue(ctrl.state.value.errorBanner?.contains("Could not sign") == true)
+    }
+
+    @Test
+    fun failClosedLockoutAndAtomicDuressWipeWithCallback() {
+        var now = 1_000L
+        var wipeCallbackFired = false
+        val vault = InMemoryVaultPreferencesStore()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = true),
+            currentYear = 2026,
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope(),
+            clockMs = { now },
+            wallClockMs = { now },
+            onDuressWipe = { wipeCallbackFired = true }
+        )
+        ctrl.verifyBirthYear("1995")
+        ctrl.addBackupRelay("wss://relay.damus.io")
+        ctrl.savePins("1234", "9999")
+        ctrl.lockScreen()
+        assertEquals(VaultMode.LOCKED, ctrl.state.value.vaultMode)
+        assertTrue(vault.getBoolean("vault_locked", false))
+
+        // 5 wrong PINs trigger 30s lockout
+        repeat(5) { ctrl.unlockWithPin("0000") }
+        assertEquals(VaultMode.LOCKED, ctrl.state.value.vaultMode)
+        assertTrue(ctrl.state.value.errorBanner?.contains("Locked for 30s") == true)
+        now += 31_000L
+
+        // Duress PIN wipes everything atomically and blocks further mutations
+        ctrl.unlockWithPin("9999")
+        val s = ctrl.state.value
+        assertEquals(VaultMode.DECOY_READ_ONLY, s.vaultMode)
+        assertTrue(wipeCallbackFired)
+        assertTrue(s.posts.isEmpty())
+        assertTrue(s.issues.isEmpty())
+        assertTrue(s.customRelays.isEmpty())
+        assertTrue(s.enabledModules.isEmpty())
+        assertEquals(AgeTier.MINOR_UNDER18, s.ageTier)
+        assertEquals(null, vault.getUnsealedSecret("rust_vault_snapshot"))
+        ctrl.publishPost("blocked in decoy")
+        assertTrue(ctrl.state.value.posts.isEmpty())
+    }
+
+    @Test
+    fun coldStartWithSnapshotAlwaysBootsLockedAndLockReimportsVault() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend1 = StubVaultBackend()
+        val ctrl1 = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend1, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        ctrl1.savePins("4829", "9173")
+        assertEquals(0, backend1.importCount)
+        ctrl1.lockScreen()
+        assertEquals(1, backend1.importCount)
+
+        // Even if vault_locked persisted as false, cold restart with snapshot MUST boot LOCKED.
+        vault.putBooleanSync("vault_locked", false)
+        val backend2 = StubVaultBackend()
+        backend2.provisionCitizenVault("4829", "9173")
+        val ctrl2 = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend2, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        assertEquals(VaultMode.LOCKED, ctrl2.state.value.vaultMode)
+        val beforePosts = ctrl2.state.value.posts.size
+        ctrl2.publishPost("should be blocked while locked")
+        assertEquals(beforePosts, ctrl2.state.value.posts.size)
+        ctrl2.unlockWithPin("4829")
+        assertEquals(VaultMode.UNLOCKED, ctrl2.state.value.vaultMode)
+        ctrl2.publishPost("unlocked post")
+        assertEquals(beforePosts + 1, ctrl2.state.value.posts.size)
+    }
+
+    @Test
+    fun duplicatePhotoPromptBlocksDuplicateIssueCreation() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend(
+            photoAction = "PROMPT_ONE_TAP_COSIGN",
+            matchedIssueId = "issue-dup-99"
+        )
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        val beforeIssues = ctrl.state.value.issues.size
+        val beforePts = ctrl.state.value.communityCredits
+        val att = PhotoAttachment(
+            note = "dup.jpg",
+            jpegBytes = byteArrayOf(1, 2, 3),
+            rgbWidth = 1,
+            rgbHeight = 1,
+            rgbPreviewBytes = byteArrayOf(0, 0, 0)
+        )
+        ctrl.submitCivicReport("INFRA_SEWAGE_001", "Broken Drain", "Same drain", att)
+        assertEquals(beforeIssues, ctrl.state.value.issues.size)
+        assertEquals(beforePts, ctrl.state.value.communityCredits)
+        assertTrue(ctrl.state.value.statusToast?.contains("issue-dup-99") == true)
+
+        // JSON null matched ID uses "existing" fallback cleanly
+        backend.matchedIssueId = null
+        ctrl.submitCivicReport("INFRA_SEWAGE_001", "Broken Drain", "Null ID", att)
+        assertEquals(beforeIssues, ctrl.state.value.issues.size)
+        assertTrue(ctrl.state.value.statusToast?.contains("existing") == true)
+
+        // Malformed JSON and unknown action fail closed (no issue created, no +15 pts)
+        backend.rawPhotoJsonOverride = "{malformed"
+        ctrl.submitCivicReport("INFRA_SEWAGE_001", "Bad JSON", "Fail closed", att)
+        assertEquals(beforeIssues, ctrl.state.value.issues.size)
+        assertEquals(beforePts, ctrl.state.value.communityCredits)
+        assertTrue(ctrl.state.value.errorBanner?.contains("unexpected response") == true)
+
+        backend.rawPhotoJsonOverride = """{"action":"UNKNOWN_OP"}"""
+        ctrl.submitCivicReport("INFRA_SEWAGE_001", "Unknown Op", "Fail closed", att)
+        assertEquals(beforeIssues, ctrl.state.value.issues.size)
+        assertEquals(beforePts, ctrl.state.value.communityCredits)
+    }
+
+    @Test
+    fun lockScreenFailureSurfacesErrorAndLockedFlagFailsClosedWhenUnsealNull() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend(failImport = true)
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        ctrl.savePins("4829", "9173")
+        ctrl.lockScreen()
+        assertEquals(VaultMode.LOCKED, ctrl.state.value.vaultMode)
+        assertTrue(ctrl.state.value.errorBanner?.contains("re-lock failed") == true)
+
+        // If vault_locked persisted true but Keystore snapshot unseals null, boot LOCKED fail-closed
+        val orphanedVault = InMemoryVaultPreferencesStore()
+        orphanedVault.putBooleanSync("vault_locked", true)
+        val ctrl2 = SionHorizonController(
+            spec = minimalSpec(),
+            vault = orphanedVault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        assertEquals(VaultMode.LOCKED, ctrl2.state.value.vaultMode)
+    }
+
+    @Test
+    fun contributionCountersPersistAcrossReloadAndWipeOnDuress() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        ctrl.submitCivicReport("INFRA_SEWAGE_001", "Pothole", "Near school", null)
+        assertEquals(0, ctrl.state.value.cdnChunksVerified)
+        assertEquals(0L, ctrl.state.value.cdnBytesVerified)
+
+        val realPhoto = PhotoAttachment(
+            note = "pothole.jpg",
+            jpegBytes = ByteArray(2048) { 0x2A },
+            rgbWidth = 1,
+            rgbHeight = 1,
+            rgbPreviewBytes = byteArrayOf(0, 0, 0)
+        )
+        ctrl.submitCivicReport("INFRA_SEWAGE_001", "Drain", "Overflow", realPhoto)
+        ctrl.cosignIssue(ctrl.state.value.issues.first().id)
+        ctrl.searchGazette("DPDP")
+        ctrl.recordLocalContributionCheck()
+
+        assertEquals(2, ctrl.state.value.reportsFiledCount)
+        assertEquals(1, ctrl.state.value.cosignsGivenCount)
+        assertEquals(1, ctrl.state.value.gazetteSearchesCount)
+        assertEquals(1, ctrl.state.value.cdnChunksVerified)
+        assertEquals(2048L, ctrl.state.value.cdnBytesVerified)
+        assertEquals(1, ctrl.state.value.computeTasksDone)
+
+        // Fresh controller against same vault preserves contribution counters
+        val reloaded = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        assertEquals(2, reloaded.state.value.reportsFiledCount)
+        assertEquals(1, reloaded.state.value.cosignsGivenCount)
+        assertEquals(1, reloaded.state.value.gazetteSearchesCount)
+        assertEquals(1, reloaded.state.value.cdnChunksVerified)
+        assertEquals(2048L, reloaded.state.value.cdnBytesVerified)
+        assertEquals(1, reloaded.state.value.computeTasksDone)
+
+        // Atomic duress wipe clears all contribution counters from RAM and vault
+        reloaded.triggerAtomicDuressWipe()
+        assertEquals(0, reloaded.state.value.reportsFiledCount)
+        assertEquals(0, reloaded.state.value.cosignsGivenCount)
+        assertEquals(0, reloaded.state.value.gazetteSearchesCount)
+        assertEquals(0, reloaded.state.value.cdnChunksVerified)
+        assertEquals(0L, reloaded.state.value.cdnBytesVerified)
+        assertEquals(0, reloaded.state.value.computeTasksDone)
+        assertEquals(null, vault.getString("contrib_reports"))
+        assertEquals(null, vault.getString("contrib_cdn_chunks"))
+        assertEquals(null, vault.getString("contrib_cdn_bytes"))
+        assertEquals(null, vault.getString("contrib_compute_tasks"))
+    }
+
+    @Test
+    fun contributionCheckRejectsPartialOrLockedOrDuressRace() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+
+        // Fewer than 14 engines refused
+        backend.selfTestEnginesJson = """[{"display_name":"Only One","passed":true}]"""
+        ctrl.recordLocalContributionCheck()
+        assertEquals(0, ctrl.state.value.computeTasksDone)
+        assertEquals(0, ctrl.state.value.cdnChunksVerified)
+        assertTrue(ctrl.state.value.errorBanner?.contains("14 required") == true)
+
+        // 13/14 passed refused
+        backend.selfTestEnginesJson = (1..14).joinToString(prefix = "[", postfix = "]") {
+            """{"display_name":"Engine $it","passed":${it != 14}}"""
+        }
+        ctrl.recordLocalContributionCheck()
+        assertEquals(0, ctrl.state.value.computeTasksDone)
+        assertTrue(ctrl.state.value.errorBanner?.contains("13/14") == true)
+
+        // Locked refuses
+        backend.selfTestEnginesJson = null
+        ctrl.savePins("4829", "9173")
+        ctrl.lockScreen()
+        ctrl.recordLocalContributionCheck()
+        assertEquals(0, ctrl.state.value.computeTasksDone)
+        ctrl.unlockWithPin("4829")
+
+        // Intervening duress wipe during run_self_diagnostics blocks write-back
+        backend.onRunDiagnostics = { ctrl.triggerAtomicDuressWipe() }
+        ctrl.recordLocalContributionCheck()
+        assertEquals(VaultMode.DECOY_READ_ONLY, ctrl.state.value.vaultMode)
+        assertEquals(0, ctrl.state.value.computeTasksDone)
+        assertEquals(null, vault.getString("contrib_compute_tasks"))
+
+        // Decoy mode refuses
+        backend.onRunDiagnostics = null
+        ctrl.recordLocalContributionCheck()
+        assertEquals(0, ctrl.state.value.computeTasksDone)
+        assertEquals(null, vault.getString("contrib_compute_tasks"))
+    }
+
+    @Test
+    fun pinLockoutPersistsAcrossRestartAndFailsClosedOnClockRollback() {
+        var wallNow = 1_766_200_000_000L
+        var monoNow = 1_000L
+        val vault = InMemoryVaultPreferencesStore()
+        val backend1 = StubVaultBackend()
+        val ctrl1 = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend1, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope(),
+            clockMs = { monoNow },
+            wallClockMs = { wallNow }
+        )
+        ctrl1.savePins("4829", "9173")
+        ctrl1.lockScreen()
+        repeat(5) { ctrl1.unlockWithPin("0000") }
+        assertTrue(ctrl1.state.value.errorBanner?.contains("Locked for 30s") == true)
+
+        // Simulate app restart with fresh controller reading Keystore-sealed lockout state
+        val backend2 = StubVaultBackend()
+        backend2.provisionCitizenVault("4829", "9173")
+        val ctrl2 = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend2, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope(),
+            clockMs = { monoNow + 5_000L },
+            wallClockMs = { wallNow + 5_000L }
+        )
+        ctrl2.unlockWithPin("4829")
+        assertEquals(VaultMode.LOCKED, ctrl2.state.value.vaultMode)
+        assertTrue(ctrl2.state.value.errorBanner?.contains("Too many attempts") == true)
+
+        // Backward wall-clock rollback MUST fail closed AND never decrease watermarks
+        val origWall = wallNow
+        wallNow -= 60_000L
+        ctrl2.unlockWithPin("4829")
+        assertEquals(VaultMode.LOCKED, ctrl2.state.value.vaultMode)
+        assertTrue(ctrl2.state.value.errorBanner?.contains("Clock rollback") == true)
+
+        // Restoring wall clock to T+1s STILL rejects (watermark did NOT move backward!)
+        wallNow = origWall + 1_000L
+        monoNow += 6_000L
+        ctrl2.unlockWithPin("4829")
+        assertEquals(VaultMode.LOCKED, ctrl2.state.value.vaultMode)
+
+        // Advancing both clocks past 30s allows valid primary unlock and clears persisted lockout state
+        wallNow = origWall + 35_000L
+        monoNow += 35_000L
+        ctrl2.unlockWithPin("4829")
+        assertEquals(VaultMode.UNLOCKED, ctrl2.state.value.vaultMode)
+        assertEquals(null, vault.getUnsealedSecret("pin_lockout_state"))
+    }
+
+    @Test
+    fun corruptedLockoutCiphertextAndMalformedPlaintextFailClosed() {
+        val wallNow = 1_766_200_000_000L
+        val monoNow = 10_000L
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend()
+        backend.provisionCitizenVault("4829", "9173")
+        vault.putSealedSecret("rust_vault_snapshot", """{"ok":true}""")
+        vault.markSealedCorrupt("pin_lockout_state")
+
+        val ctrlCorrupt = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope(),
+            clockMs = { monoNow },
+            wallClockMs = { wallNow }
+        )
+        ctrlCorrupt.unlockWithPin("4829")
+        assertEquals(VaultMode.LOCKED, ctrlCorrupt.state.value.vaultMode)
+        assertTrue(ctrlCorrupt.state.value.errorBanner?.contains("Too many attempts") == true)
+
+        // Malformed plaintext "abc|0|0" also fails closed into persisted 30s lockout
+        vault.putSealedSecret("pin_lockout_state", "abc|0|0")
+        val ctrlBad = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope(),
+            clockMs = { monoNow },
+            wallClockMs = { wallNow }
+        )
+        ctrlBad.unlockWithPin("4829")
+        assertEquals(VaultMode.LOCKED, ctrlBad.state.value.vaultMode)
+        assertTrue(vault.getUnsealedSecret("pin_lockout_state")?.startsWith("5|") == true)
+    }
+
+    @Test
+    fun undoRepostAndFiveCivicReactionsToggleIdempotently() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend()
+        backend.provisionCitizenVault("4829", "9173")
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        ctrl.unlockWithPin("4829")
+        val postId = ctrl.state.value.posts.first().id
+        val initialReposts = ctrl.state.value.posts.first().reposts
+
+        // Repost ON -> Undo Repost OFF -> never underflows
+        ctrl.toggleRepost(postId)
+        val afterOn = ctrl.state.value.posts.first { it.id == postId }
+        assertTrue(afterOn.repostedByMe)
+        assertEquals(initialReposts + 1, afterOn.reposts)
+        ctrl.toggleRepost(postId)
+        val afterOff = ctrl.state.value.posts.first { it.id == postId }
+        assertFalse(afterOff.repostedByMe)
+        assertEquals(initialReposts, afterOff.reposts)
+
+        // All 5 constructive civic reactions toggle ON and OFF cleanly
+        assertEquals(5, CivicReactionType.entries.size)
+        for (r in CivicReactionType.entries) {
+            val before = ctrl.state.value.posts.first { it.id == postId }
+            val startCount = before.reactionCounts[r] ?: if (r == CivicReactionType.SUPPORT) before.likes else 0
+            ctrl.toggleReaction(postId, r)
+            val on = ctrl.state.value.posts.first { it.id == postId }
+            assertTrue(r in on.myReactions)
+            assertEquals(startCount + 1, on.reactionCounts[r])
+            ctrl.toggleReaction(postId, r)
+            val off = ctrl.state.value.posts.first { it.id == postId }
+            assertFalse(r in off.myReactions)
+            assertEquals(startCount, off.reactionCounts[r])
+        }
+    }
+
+    @Test
+    fun androidVoiceCodecSelectsOpus16kOnApi29PlusAndAacFallbackBelow() {
+        val opus = MainActivity.selectVoiceCodec(sdkInt = 29, preferOpus = true)
+        assertEquals(".ogg", opus.extension)
+        assertEquals(android.media.MediaRecorder.OutputFormat.OGG, opus.outputFormat)
+        assertEquals(android.media.MediaRecorder.AudioEncoder.OPUS, opus.audioEncoder)
+        assertEquals(16_000, opus.bitRateBps)
+        assertEquals(1, opus.channels)
+
+        val fallbackOld = MainActivity.selectVoiceCodec(sdkInt = 28, preferOpus = true)
+        assertEquals(".m4a", fallbackOld.extension)
+        assertEquals(android.media.MediaRecorder.OutputFormat.MPEG_4, fallbackOld.outputFormat)
+        assertEquals(android.media.MediaRecorder.AudioEncoder.AAC, fallbackOld.audioEncoder)
+        assertEquals(16_000, fallbackOld.bitRateBps)
+
+        val fallbackErr = MainActivity.selectVoiceCodec(sdkInt = 35, preferOpus = false)
+        assertEquals(".m4a", fallbackErr.extension)
+        assertEquals(android.media.MediaRecorder.AudioEncoder.AAC, fallbackErr.audioEncoder)
+    }
+
+    @Test
+    fun wave22NodeLimitsEnforceHardCeilingsCapped4gAndAutoRickshaw5g() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend()
+        backend.provisionCitizenVault("4829", "9173")
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        ctrl.unlockWithPin("4829")
+
+        // Hard safety ceilings clamp unsafe slider attempts
+        ctrl.updateGovernorSliders(battery = 5, storage = 100, temp = 450, offlineSim = false)
+        assertEquals(20, ctrl.state.value.batterySlider)
+        assertEquals(390, ctrl.state.value.tempSlider)
+
+        // Capped 4G blocks cellular CDN completely
+        ctrl.setDataPlan(DataPlanType.CAPPED_4G)
+        assertFalse(ctrl.state.value.earningsEstimate.cellularCdnAllowed)
+        assertEquals(0, ctrl.state.value.earningsEstimate.monthlyHighInr)
+        assertEquals(0, ctrl.state.value.earningsEstimate.rechargeCoveragePct)
+
+        // Unlimited 5G + High-Earning / 10 GB/day / 10 hrs covers >=150% of ₹349 recharge
+        ctrl.setDataPlan(DataPlanType.UNLIMITED_5G)
+        ctrl.selectNodePreset(NodePreset.HIGH_EARNING)
+        ctrl.updateNodeEarningsInputs(dailyGb = 10, activeHours = 10, storageGb = 20, rechargeInr = 349)
+        assertTrue(ctrl.state.value.earningsEstimate.cellularCdnAllowed)
+        assertTrue(ctrl.state.value.earningsEstimate.rechargeCoveragePct >= 150)
+    }
+}

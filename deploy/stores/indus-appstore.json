@@ -1,0 +1,19 @@
+{
+  "store": "Indus Appstore (PhonePe)",
+  "commission_pct": 0,
+  "third_party_pg_allowed": true,
+  "payment_gateway": "PayU India (INR)",
+  "apps": [
+    {
+      "application_id": "org.sira.sion.horizon",
+      "name": "SiON Horizon",
+      "flavour": "civicPlay"
+    },
+    {
+      "application_id": "org.sira.sion.node",
+      "name": "SiON Node",
+      "flavour": "civicFullOpen"
+    }
+  ],
+  "notes": "Verify current annual listing fee during onboarding (see docs/USER_CONFIG_REQUIRED.md §6)."
+}

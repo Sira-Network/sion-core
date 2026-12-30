@@ -1,0 +1,27 @@
+[package]
+name = "bootstrap-cache-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional Day-1 replaceable strfry writePolicy plugin enforcing immutable civic accountability records, anti-backdating, neighbor-veto stage invariants, and ZK-Residency nullifier uniqueness."
+
+[[bin]]
+name = "strfry-civic-policy"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+civic-types.workspace = true
+civic-ffi-core.workspace = true
+civic-crypto-frostr.workspace = true
+civic-accountability-engine.workspace = true
+civic-compliance-core = { workspace = true, default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+k256.workspace = true
+rusqlite.workspace = true

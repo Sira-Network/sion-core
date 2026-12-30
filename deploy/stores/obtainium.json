@@ -1,0 +1,11 @@
+{
+  "id": "org.sira.sion.node",
+  "url": "https://github.com/Sira-Network/sion-core",
+  "author": "Sira",
+  "name": "SiON Node",
+  "settings": {
+    "apkFilterRegEx": "app-civicFullOpen-arm64-v8a-release\\.apk$",
+    "verifyLatestTag": true,
+    "autoApkFilterByArch": true
+  }
+}

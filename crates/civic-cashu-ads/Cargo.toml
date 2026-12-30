@@ -1,0 +1,28 @@
+[package]
+name = "civic-cashu-ads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Non-custodial NIP-60 multi-unit Cashu wallet, NUT-10/11 P2PK NIP-61 Nutzaps, kind:30405 timelocked ad escrow, and NIP-75 street-repair Zap Goals."
+
+[lints]
+workspace = true
+
+[dependencies]
+civic-types.workspace = true
+civic-storage-duress.workspace = true
+civic-swarm-governor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+chacha20poly1305.workspace = true
+base64.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+k256.workspace = true
+rand_core.workspace = true
+getrandom.workspace = true

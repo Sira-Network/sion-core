@@ -1,0 +1,20 @@
+[Unit]
+Description=Nostr Civic V2 Solar Village Mesh Node (IN865 LoRa + Captive Portal + SMS Bridge)
+After=network.target hostapd.service dnsmasq.service
+
+[Service]
+Type=simple
+User=civicvmn
+Group=dialout
+Environment=VMN_WARD_ID=IN-KA-BLR-W148
+Environment=VMN_BIND_ADDR=0.0.0.0:8080
+Environment=VMN_CAPTIVE_PUBLIC_DIR=/opt/nostr-civic/apps/vmn-captive-featurephone-ui/public
+ExecStart=/usr/local/bin/vmn-lora-gateway-daemon
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

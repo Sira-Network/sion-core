@@ -1,0 +1,23 @@
+[package]
+name = "esp32s3-in865-vmn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "No-std ESP32-S3 + Semtech SX1262 WPC IN865 (865-868 MHz, <=10% duty-cycle) Solar Village Mesh Node firmware core, CAD LBT state machine, KISS/SLIP UART bridge, and LiFePO4 solar governor."
+
+[lints]
+workspace = true
+
+[features]
+default = ["std-host"]
+std-host = []
+embedded-hal-bus = ["dep:embedded-hal"]
+
+[[bin]]
+name = "vmn-firmware-sim"
+path = "src/bin/vmn_firmware_sim.rs"
+required-features = ["std-host"]
+
+[dependencies]
+embedded-hal = { version = "1.0.0", optional = true }

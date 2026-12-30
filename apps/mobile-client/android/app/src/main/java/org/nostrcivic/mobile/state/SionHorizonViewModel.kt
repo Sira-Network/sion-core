@@ -1,0 +1,1490 @@
+package org.nostrcivic.mobile.state
+
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import org.nostrcivic.mobile.data.CivicEngineRepository
+import org.nostrcivic.mobile.net.RelayPostEvent
+import org.nostrcivic.mobile.net.SionNetworkClient
+import org.nostrcivic.mobile.security.MiniAppSandbox
+import org.nostrcivic.mobile.security.RelayUrlValidator
+import org.nostrcivic.mobile.security.UnsealResult
+import org.nostrcivic.mobile.security.VaultPreferencesStore
+import org.nostrcivic.mobile.spec.UiSpecBundle
+import org.nostrcivic.mobile.spec.UiSpecLoader
+import java.util.UUID
+
+enum class HorizonView {
+    FEED, EXPLORE, APPS, CIVIC_FIX, POLLS, BAZAAR, PRIVATE_CHAT, PHONE_NODE
+}
+
+enum class FeedFilter { FOR_YOU, FOLLOWING, NEARBY }
+enum class FeedSort { LATEST, LIKES, NEARBY, POPULAR }
+enum class AgeTier { MINOR_UNDER18, ADULT_18_PLUS }
+enum class VaultMode { UNLOCKED, LOCKED, DECOY_READ_ONLY }
+
+data class PhotoAttachment(
+    val note: String,
+    val jpegBytes: ByteArray,
+    val rgbWidth: Int,
+    val rgbHeight: Int,
+    val rgbPreviewBytes: ByteArray
+)
+
+data class SocialReply(val id: String, val author: String, val text: String)
+
+enum class NodePreset(val label: String, val dailyGb: Int, val activeHours: Int, val storageGb: Int, val tempTenthsC: Int, val minBatteryPct: Int) {
+    OPTIMAL("Optimal", 5, 6, 10, 370, 30),
+    HIGH_EARNING("High-Earning", 15, 10, 25, 385, 20),
+    CUSTOM("Custom", 5, 6, 10, 370, 30)
+}
+
+enum class DataPlanType(val label: String, val allowsCellularCdn: Boolean) {
+    UNLIMITED_5G("Unlimited 5G", true),
+    FIBER_WIFI("Fiber Wi-Fi", true),
+    CAPPED_4G("Capped 4G", false)
+}
+
+data class EarningsEstimate(
+    val cellularCdnAllowed: Boolean = true,
+    val dailyLowInr: Int = 4,
+    val dailyHighInr: Int = 7,
+    val monthlyLowInr: Int = 146,
+    val monthlyHighInr: Int = 213,
+    val rechargeCoveragePct: Int = 61,
+    val message: String = "Estimated earnings offset ~61% of your ₹349 monthly plan — connect idle Wi-Fi or more hours to earn more."
+)
+
+fun computeEarningsEstimate(
+    plan: DataPlanType,
+    dailyDataCapGb: Int,
+    activeHoursPerDay: Int,
+    ratePaisePerGib: Int = 200,
+    monthlyRechargeInr: Int = 349
+): EarningsEstimate {
+    if (!plan.allowsCellularCdn) {
+        return EarningsEstimate(
+            cellularCdnAllowed = false,
+            dailyLowInr = 0,
+            dailyHighInr = 0,
+            monthlyLowInr = 0,
+            monthlyHighInr = 0,
+            rechargeCoveragePct = 0,
+            message = "Cellular CDN paused on capped 4G plan to protect your data pack — switch to Wi-Fi or Unlimited 5G to earn."
+        )
+    }
+    val safeGb = dailyDataCapGb.coerceIn(1, 50).toLong()
+    val hourFactorPct = (activeHoursPerDay.coerceIn(1, 24).coerceAtMost(8)).toLong() * 100L / 8L
+    val rate = ratePaisePerGib.coerceIn(1, 10_000).toLong()
+    val dailyLowPaise = (safeGb * hourFactorPct * 65L * rate) / (100L * 100L)
+    val dailyHighPaise = (safeGb * hourFactorPct * 95L * rate) / (100L * 100L)
+    val monthlyLowPaise = dailyLowPaise * 30L
+    val monthlyHighPaise = dailyHighPaise * 30L
+    val coveragePct = if (monthlyRechargeInr > 0) {
+        ((monthlyHighPaise * 100L) / (monthlyRechargeInr.toLong() * 100L)).toInt()
+    } else 0
+    val msg = if (coveragePct >= 100) {
+        "Estimated earnings can cover ~$coveragePct% of your ₹$monthlyRechargeInr monthly plan."
+    } else {
+        "Estimated earnings offset ~$coveragePct% of your ₹$monthlyRechargeInr monthly plan — connect idle Wi-Fi or more hours to earn more."
+    }
+    return EarningsEstimate(
+        cellularCdnAllowed = true,
+        dailyLowInr = (dailyLowPaise / 100L).toInt(),
+        dailyHighInr = (dailyHighPaise / 100L).toInt(),
+        monthlyLowInr = (monthlyLowPaise / 100L).toInt(),
+        monthlyHighInr = (monthlyHighPaise / 100L).toInt(),
+        rechargeCoveragePct = coveragePct,
+        message = msg
+    )
+}
+
+enum class CivicReactionType(
+    val code: String,
+    val emoji: String,
+    val nip25Content: String,
+    val labelKey: String,
+    val defaultLabel: String
+) {
+    SUPPORT("support", "❤️", "+", "reactSupport", "Support"),
+    IMPACT("impact", "📍", "📍", "reactImpact", "Happening Here"),
+    URGENT("urgent", "🚨", "🚨", "reactUrgent", "Urgent"),
+    HELPFUL("helpful", "💡", "💡", "reactHelpful", "Helpful"),
+    CARE("care", "🤝", "🤝", "reactCare", "Care");
+
+    companion object {
+        fun fromCode(code: String?): CivicReactionType? = entries.firstOrNull { it.code == code }
+    }
+}
+
+data class SocialPost(
+    val id: String,
+    val author: String,
+    val authorPubkey: String,
+    val wardId: String,
+    val reporterRole: String,
+    val text: String,
+    val createdAtSec: Long,
+    val likes: Int = 0,
+    val likedByMe: Boolean = false,
+    val reposts: Int = 0,
+    val repostedByMe: Boolean = false,
+    val myReactions: Set<CivicReactionType> = emptySet(),
+    val reactionCounts: Map<CivicReactionType, Int> = emptyMap(),
+    val aiEdited: Boolean = false,
+    val attachmentNote: String? = null,
+    val fromRelay: Boolean = false,
+    val replies: List<SocialReply> = emptyList()
+)
+
+data class CivicIssueItem(
+    val id: String,
+    val ruleId: String,
+    val categoryLabel: String,
+    val title: String,
+    val summary: String,
+    val wardId: String,
+    val geohash7: String,
+    val reporterRole: String,
+    val slaDays: Int,
+    val cosigns: Int = 1,
+    val attachmentNote: String? = null
+)
+
+data class PollItem(
+    val id: String,
+    val question: String,
+    val options: List<Pair<String, Int>>,
+    val votedIndex: Int? = null
+)
+
+data class BazaarNotice(
+    val id: String,
+    val shopName: String,
+    val detail: String,
+    val sponsored: Boolean,
+    val rewardPts: Int
+)
+
+data class ChatMessage(val id: String, val sender: String, val text: String, val encrypted: Boolean = true)
+
+data class ChatRoom(
+    val id: String,
+    val name: String,
+    val members: List<String>,
+    val messages: List<ChatMessage>
+)
+
+data class HorizonUiState(
+    val activeView: HorizonView = HorizonView.FEED,
+    val darkTheme: Boolean = true,
+    val easyView: Boolean = false,
+    val language: String = "en-IN",
+    val vaultMode: VaultMode = VaultMode.UNLOCKED,
+    val displayName: String = "Citizen",
+    val handle: String = "@neighbor",
+    val hasPinsConfigured: Boolean = false,
+    val selectedStateCode: String = "KA",
+    val selectedCityCode: String = "BLR",
+    val selectedWardId: String = "IN-KA-BLR-W148",
+    val selectedGeohash7: String = "tdr1v9q",
+    val reporterRole: String = "resident",
+    val enabledModules: Set<String> = emptySet(),
+    val feedFilter: FeedFilter = FeedFilter.FOR_YOU,
+    val feedSort: FeedSort = FeedSort.LATEST,
+    val searchQuery: String = "",
+    val relayLive: Boolean = false,
+    val relayEndpoint: String = "",
+    val pendingOutboxCount: Int = 0,
+    val communityCredits: Int = 120,
+    val areaScore: Int = 91,
+    val ageTier: AgeTier = AgeTier.MINOR_UNDER18,
+    val ageStatusMessage: String = "Fail-closed minor-safe defaults active until birth year verified.",
+    val posts: List<SocialPost> = emptyList(),
+    val followingPubkeys: Set<String> = emptySet(),
+    val issues: List<CivicIssueItem> = emptyList(),
+    val polls: List<PollItem> = emptyList(),
+    val bazaar: List<BazaarNotice> = emptyList(),
+    val claimedNoticeIds: Set<String> = emptySet(),
+    val chatInviteCode: String = "",
+    val chatRooms: List<ChatRoom> = emptyList(),
+    val directMessages: List<ChatMessage> = emptyList(),
+    val customRelays: List<String> = emptyList(),
+    val batterySlider: Int = 80,
+    val storageSlider: Int = 100,
+    val tempSlider: Int = 300,
+    val offlineSim: Boolean = false,
+    val nodePreset: NodePreset = NodePreset.OPTIMAL,
+    val dataPlan: DataPlanType = DataPlanType.UNLIMITED_5G,
+    val dailyDataCapGb: Int = 5,
+    val activeHoursPerDay: Int = 6,
+    val storageShareGb: Int = 10,
+    val monthlyRechargeInr: Int = 349,
+    val earningsEstimate: EarningsEstimate = computeEarningsEstimate(DataPlanType.UNLIMITED_5G, 5, 6, 200, 349),
+    val siraRoles: Map<String, Boolean> = emptyMap(),
+    val scraperIpConsent: Boolean = false,
+    val selfTestResults: List<Pair<String, Boolean>> = emptyList(),
+    val governorSummary: String = "",
+    val gazetteResults: List<String> = emptyList(),
+    val reportsFiledCount: Int = 0,
+    val cosignsGivenCount: Int = 0,
+    val gazetteSearchesCount: Int = 0,
+    val cdnChunksVerified: Int = 0,
+    val cdnBytesVerified: Long = 0L,
+    val computeTasksDone: Int = 0,
+    val lastComputeSummary: String = "No compute task run yet",
+    val payoutStatusLabel: String = "Payouts OFF — pending legal & PayU sign-off",
+    val audioRooms: List<String> = listOf("Sunday Park Cleanup Townhall", "Ward 148 Water Supply Check"),
+    val transparencySummary: String = "0 active regional holds · 100% orders logged with SLA clock.",
+    val miniAppActive: Boolean = false,
+    val miniAppStatus: String = "Mini-apps run isolated with zero key/PIN/chat access.",
+    val showAccountDialog: Boolean = false,
+    val busy: Boolean = false,
+    val statusToast: String? = null,
+    val errorBanner: String? = null
+)
+
+class SionHorizonController(
+    val spec: UiSpecBundle,
+    private val vault: VaultPreferencesStore,
+    private val engineRepo: CivicEngineRepository,
+    private val networkClient: SionNetworkClient? = null,
+    private val currentYear: Int = 2026,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val onDuressWipe: () -> Unit = {}
+) {
+    private val sandbox = MiniAppSandbox(clockMs)
+
+    private val defaultEnabledModules: Set<String> =
+        spec.modules.filter { it.required || it.defaultEnabled }.map { it.id }.toSet()
+
+    private val defaultSiraRoles: Map<String, Boolean> =
+        spec.siraRoleToggles.associate { it.id to it.default }
+
+    private val unlockLock = Any()
+    private val stateMutationLock = Any()
+    private var unlockInFlight: Boolean = false
+    private var failedUnlockAttempts: Int = 0
+    private var lockoutUntilWallMs: Long = Long.MIN_VALUE
+    private var lastFailWallMs: Long = Long.MIN_VALUE
+    private var lockoutUntilMonoMs: Long = Long.MIN_VALUE
+    private var vaultImportJob: Job? = null
+
+    private val _state = MutableStateFlow(buildInitialState())
+    val state: StateFlow<HorizonUiState> = _state.asStateFlow()
+
+    companion object {
+        private const val MAX_UNLOCK_ATTEMPTS = 5
+        private const val LOCKOUT_DURATION_MS = 30_000L
+        private const val VAULT_SNAPSHOT_KEY = "rust_vault_snapshot"
+        private const val VAULT_LOCKED_KEY = "vault_locked"
+        private const val PIN_LOCKOUT_STATE_KEY = "pin_lockout_state"
+    }
+
+    init {
+        loadPersistedLockoutState()
+        val sealedSnap = vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY)
+        if (!sealedSnap.isNullOrBlank()) {
+            synchronized(unlockLock) {
+                vaultImportJob = ioScope.launch(ioDispatcher) {
+                    engineRepo.importVaultSnapshot(sealedSnap).onFailure {
+                        _state.update { it.copy(errorBanner = "Stored vault could not be loaded — enter PIN or re-provision.") }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun tripFailClosedLockoutLocked() {
+        val nowWall = wallClockMs()
+        val nowMono = clockMs()
+        failedUnlockAttempts = MAX_UNLOCK_ATTEMPTS
+        lastFailWallMs = if (lastFailWallMs == Long.MIN_VALUE) nowWall else maxOf(lastFailWallMs, nowWall)
+        lockoutUntilWallMs = if (lockoutUntilWallMs == Long.MIN_VALUE) {
+            lastFailWallMs + LOCKOUT_DURATION_MS
+        } else {
+            maxOf(lockoutUntilWallMs, lastFailWallMs + LOCKOUT_DURATION_MS)
+        }
+        lockoutUntilMonoMs = if (lockoutUntilMonoMs == Long.MIN_VALUE) {
+            nowMono + LOCKOUT_DURATION_MS
+        } else {
+            maxOf(lockoutUntilMonoMs, nowMono + LOCKOUT_DURATION_MS)
+        }
+        persistLockoutStateLocked()
+    }
+
+    private fun loadPersistedLockoutState() {
+        val raw = when (val res = vault.getUnsealedSecretResult(PIN_LOCKOUT_STATE_KEY)) {
+            is UnsealResult.Missing -> return
+            is UnsealResult.Corrupt -> {
+                synchronized(unlockLock) { tripFailClosedLockoutLocked() }
+                return
+            }
+            is UnsealResult.Ok -> res.value
+        }
+        val parts = raw.split('|')
+        if (parts.size != 3) {
+            synchronized(unlockLock) { tripFailClosedLockoutLocked() }
+            return
+        }
+        val attempts = parts[0].toIntOrNull()
+        val until = parts[1].toLongOrNull()
+        val lastFail = parts[2].toLongOrNull()
+        if (attempts == null || attempts !in 0..MAX_UNLOCK_ATTEMPTS || until == null || lastFail == null) {
+            synchronized(unlockLock) { tripFailClosedLockoutLocked() }
+            return
+        }
+        synchronized(unlockLock) {
+            failedUnlockAttempts = attempts
+            lockoutUntilWallMs = until
+            lastFailWallMs = lastFail
+        }
+    }
+
+    private fun persistLockoutStateLocked() {
+        val payload = "$failedUnlockAttempts|$lockoutUntilWallMs|$lastFailWallMs"
+        vault.putSealedSecret(PIN_LOCKOUT_STATE_KEY, payload)
+    }
+
+    private fun clearLockoutStateLocked() {
+        failedUnlockAttempts = 0
+        lockoutUntilWallMs = Long.MIN_VALUE
+        lastFailWallMs = Long.MIN_VALUE
+        lockoutUntilMonoMs = Long.MIN_VALUE
+        vault.remove(PIN_LOCKOUT_STATE_KEY)
+    }
+
+    private fun buildInitialState(): HorizonUiState {
+        val savedLang = vault.getString("lang", "en-IN") ?: "en-IN"
+        val savedDark = vault.getBoolean("dark_theme", true)
+        val savedEasy = vault.getBoolean("easy_view", false)
+        val savedName = vault.getString("display_name", "Citizen") ?: "Citizen"
+        val savedHandle = vault.getString("handle", "@neighbor") ?: "@neighbor"
+        val savedMods = vault.getStringSet("enabled_modules")?.let { raw ->
+            val allowed = spec.modules.map { it.id }.toSet()
+            val required = spec.modules.filter { it.required }.map { it.id }.toSet()
+            (raw.intersect(allowed)) + required
+        } ?: defaultEnabledModules
+        val savedRelays = vault.getStringSet("custom_relays")?.toList().orEmpty()
+        val hasVaultSnapshot = !vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY).isNullOrBlank()
+        val wasLocked = vault.getBoolean(VAULT_LOCKED_KEY, hasVaultSnapshot)
+        val startMode = if (hasVaultSnapshot || wasLocked) VaultMode.LOCKED else VaultMode.UNLOCKED
+
+        val savedTier = if (vault.getString("age_tier") == "adult18_plus") AgeTier.ADULT_18_PLUS else AgeTier.MINOR_UNDER18
+        val savedScraperConsent = vault.getBoolean("scraper_ip_consent", false)
+        val savedSiraRoles = spec.siraRoleToggles.associate { role ->
+            role.id to vault.getBoolean("sira_role_${role.id}", role.default)
+        }
+        val savedClaimedAds = vault.getStringSet("claimed_ad_ids").orEmpty()
+        val savedReportsCount = vault.getString("contrib_reports")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val savedCosignsCount = vault.getString("contrib_cosigns")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val savedGazetteCount = vault.getString("contrib_gazette")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val savedCdnChunks = vault.getString("contrib_cdn_chunks")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val savedCdnBytes = vault.getString("contrib_cdn_bytes")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val savedComputeTasks = vault.getString("contrib_compute_tasks")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val savedComputeLast = vault.getString("contrib_compute_last", "No compute task run yet") ?: "No compute task run yet"
+        val savedInvite = vault.getString("invite_code") ?: "SION-${UUID.randomUUID().toString().take(8).uppercase()}"
+        vault.putString("invite_code", savedInvite)
+
+        val now = System.currentTimeMillis() / 1000L
+        return HorizonUiState(
+            activeView = HorizonView.FEED,
+            darkTheme = savedDark,
+            easyView = savedEasy,
+            language = savedLang,
+            vaultMode = startMode,
+            displayName = savedName,
+            handle = savedHandle,
+            hasPinsConfigured = hasVaultSnapshot,
+            enabledModules = savedMods,
+            ageTier = savedTier,
+            ageStatusMessage = if (savedTier == AgeTier.ADULT_18_PLUS) "Adult mode verified (18+)." else "Fail-closed minor-safe defaults active until birth year verified.",
+            customRelays = savedRelays,
+            claimedNoticeIds = savedClaimedAds,
+            chatInviteCode = savedInvite,
+            siraRoles = savedSiraRoles,
+            scraperIpConsent = savedScraperConsent,
+            reportsFiledCount = savedReportsCount,
+            cosignsGivenCount = savedCosignsCount,
+            gazetteSearchesCount = savedGazetteCount,
+            cdnChunksVerified = savedCdnChunks,
+            cdnBytesVerified = savedCdnBytes,
+            computeTasksDone = savedComputeTasks,
+            lastComputeSummary = savedComputeLast,
+            posts = seedPosts(now),
+            issues = seedIssues(),
+            polls = seedPolls(),
+            bazaar = seedBazaar(),
+            chatRooms = emptyList()
+        )
+    }
+
+    private fun isUnlocked(): Boolean = _state.value.vaultMode == VaultMode.UNLOCKED
+
+    private fun seedPosts(now: Long): List<SocialPost> = listOf(
+        SocialPost(
+            id = "post-1",
+            author = "Ananya Rao",
+            authorPubkey = "a1".repeat(32),
+            wardId = "IN-KA-BLR-W148",
+            reporterRole = "resident",
+            text = "Morning walk near Ejipura park—new LED streetlights are working smoothly today! #EveningParkWalk",
+            createdAtSec = now - 600,
+            likes = 14,
+            reposts = 3
+        ),
+        SocialPost(
+            id = "post-2",
+            author = "Rohan Kulkarni",
+            authorPubkey = "b2".repeat(32),
+            wardId = "IN-KA-BLR-W148",
+            reporterRole = "visitor",
+            text = "Slow traffic near Indiranagar 100ft Road metro exit due to drain maintenance. Take 12th Main if heading east. #MorningTraffic #WaterSupply",
+            createdAtSec = now - 1800,
+            likes = 27,
+            reposts = 9
+        ),
+        SocialPost(
+            id = "post-3",
+            author = "Lakshmi General",
+            authorPubkey = "c3".repeat(32),
+            wardId = "IN-KA-BLR-W150",
+            reporterRole = "resident",
+            text = "Fresh millet & monsoon supplies stocked for weekend bazaar. Open till 10:30 PM. #LocalBazaar #MonsoonPrep",
+            createdAtSec = now - 3600,
+            likes = 19,
+            reposts = 4
+        )
+    )
+
+    private fun seedIssues(): List<CivicIssueItem> = listOf(
+        CivicIssueItem(
+            id = "iss-1",
+            ruleId = "INFRA_SEWAGE_001",
+            categoryLabel = "Drain / Water Leak",
+            title = "Storm drain overflow near school gate",
+            summary = "Water collects across the pedestrian crossing after rain.",
+            wardId = "IN-KA-BLR-W148",
+            geohash7 = "tdr1v9q",
+            reporterRole = "resident",
+            slaDays = 3,
+            cosigns = 11
+        ),
+        CivicIssueItem(
+            id = "iss-2",
+            ruleId = "INFRA_ROAD_001",
+            categoryLabel = "Road Pothole",
+            title = "Deep pothole near bus stop #14",
+            summary = "Two-wheelers swerving into oncoming lane during peak hours.",
+            wardId = "IN-KA-BLR-W148",
+            geohash7 = "tdr1v9q",
+            reporterRole = "visitor",
+            slaDays = 4,
+            cosigns = 7
+        )
+    )
+
+    private fun seedPolls(): List<PollItem> = listOf(
+        PollItem(
+            id = "poll-1",
+            question = "Which local fix should come first this week?",
+            options = listOf("School Drain Repair" to 42, "Main Road Potholes" to 37)
+        )
+    )
+
+    private fun seedBazaar(): List<BazaarNotice> = listOf(
+        BazaarNotice("bz-1", "Lakshmi General & Pharmacy", "Ward 148 · Open till 10:30 PM · Home delivery", true, 40),
+        BazaarNotice("bz-2", "Shakti Cycle & EV Repair", "Station Road · Instant puncture & battery check", false, 0)
+    )
+
+    fun t(key: String, fallback: String? = null): String = spec.t(_state.value.language, key, fallback)
+
+    fun setView(view: HorizonView) {
+        if (!isUnlocked()) return
+        _state.update { it.copy(activeView = view, errorBanner = null) }
+    }
+
+    fun toggleTheme() {
+        if (!isUnlocked()) return
+        val next = !_state.value.darkTheme
+        vault.putBoolean("dark_theme", next)
+        _state.update { it.copy(darkTheme = next) }
+    }
+
+    fun toggleEasyView() {
+        if (!isUnlocked()) return
+        val next = !_state.value.easyView
+        vault.putBoolean("easy_view", next)
+        _state.update { it.copy(easyView = next) }
+    }
+
+    fun setLanguage(code: String) {
+        if (!isUnlocked()) return
+        if (spec.languages.none { it.code == code }) return
+        vault.putString("lang", code)
+        _state.update { it.copy(language = code) }
+    }
+
+    fun setModuleEnabled(moduleId: String, enabled: Boolean) {
+        if (!isUnlocked()) return
+        val mod = spec.modules.firstOrNull { it.id == moduleId } ?: return
+        if (mod.required) return
+        if (mod.requiresMicroRelay && !engineRepo.enableMicroRelay && enabled) {
+            _state.update { it.copy(errorBanner = "Background relay is disabled in the Play-safe SiON Horizon build.") }
+            return
+        }
+        val next = _state.value.enabledModules.toMutableSet()
+        if (enabled) next.add(moduleId) else next.remove(moduleId)
+        vault.putStringSet("enabled_modules", next)
+        _state.update {
+            it.copy(
+                enabledModules = next,
+                errorBanner = null,
+                statusToast = "${if (enabled) "Enabled" else "Hidden"} ${t(mod.titleKey, mod.id)}"
+            )
+        }
+    }
+
+    fun setFeedFilter(filter: FeedFilter) {
+        if (!isUnlocked()) return
+        _state.update { it.copy(feedFilter = filter) }
+    }
+
+    fun setFeedSort(sort: FeedSort) {
+        if (!isUnlocked()) return
+        _state.update { it.copy(feedSort = sort) }
+    }
+
+    fun setSearchQuery(q: String) {
+        if (!isUnlocked()) return
+        _state.update { it.copy(searchQuery = q.take(80)) }
+    }
+
+    fun clearToast() = _state.update { it.copy(statusToast = null) }
+    fun clearError() = _state.update { it.copy(errorBanner = null) }
+
+    fun setAccountDialogVisible(visible: Boolean) {
+        if (!isUnlocked() && visible) return
+        _state.update { it.copy(showAccountDialog = visible) }
+    }
+
+    fun setRelayConnected(connected: Boolean, url: String?) {
+        _state.update { it.copy(relayLive = connected, relayEndpoint = url ?: it.relayEndpoint) }
+    }
+
+    fun onIncomingRelayEvent(ev: RelayPostEvent) {
+        if (!isUnlocked() || ev.content.isBlank()) return
+        val existing = _state.value.posts
+        if (existing.any { it.id == ev.id }) return
+        val post = SocialPost(
+            id = ev.id,
+            author = "Member ${ev.pubkey.take(6)}",
+            authorPubkey = ev.pubkey,
+            wardId = ev.wardTag ?: _state.value.selectedWardId,
+            reporterRole = "resident",
+            text = ev.content.take(500),
+            createdAtSec = if (ev.createdAt > 0) ev.createdAt else System.currentTimeMillis() / 1000L,
+            fromRelay = true
+        )
+        _state.update { it.copy(posts = listOf(post) + it.posts.take(99)) }
+    }
+
+    fun getVisiblePosts(exploreMode: Boolean = false): List<SocialPost> {
+        val s = _state.value
+        var list = s.posts
+        if (exploreMode && s.searchQuery.isNotBlank()) {
+            val q = s.searchQuery.lowercase()
+            list = list.filter {
+                it.text.lowercase().contains(q) ||
+                    it.author.lowercase().contains(q) ||
+                    it.wardId.lowercase().contains(q)
+            }
+        } else if (!exploreMode) {
+            list = when (s.feedFilter) {
+                FeedFilter.FOR_YOU -> list
+                FeedFilter.FOLLOWING -> list.filter { it.authorPubkey in s.followingPubkeys }
+                FeedFilter.NEARBY -> list.filter { it.wardId == s.selectedWardId }
+            }
+        }
+        return when (s.feedSort) {
+            FeedSort.LATEST -> list.sortedByDescending { it.createdAtSec }
+            FeedSort.LIKES -> list.sortedByDescending { it.likes }
+            FeedSort.NEARBY -> list.sortedByDescending { if (it.wardId == s.selectedWardId) 1 else 0 }
+            FeedSort.POPULAR -> list.sortedByDescending { it.likes + (it.reposts * 2) + it.replies.size }
+        }
+    }
+
+    fun publishPost(text: String, aiEdited: Boolean = false, attachmentNote: String? = null) {
+        if (!isUnlocked()) return
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val s = _state.value
+        val nowSec = System.currentTimeMillis() / 1000L
+        ioScope.launch(ioDispatcher) {
+            val signedRes = engineRepo.signSocialNote(
+                content = trimmed.take(500),
+                wardId = s.selectedWardId,
+                reporterRole = s.reporterRole,
+                aiEdited = aiEdited,
+                nowUtc = nowSec
+            )
+            val signedEvent = signedRes.getOrElse { err ->
+                _state.update {
+                    it.copy(errorBanner = "Could not sign post: ${err.message ?: "engine rejected"}")
+                }
+                return@launch
+            }
+            val postId = signedEvent.optString("id")
+            val pubkey = signedEvent.optString("pubkey")
+            if (postId.isBlank() || pubkey.isBlank()) {
+                _state.update { it.copy(errorBanner = "Signed event missing required id/pubkey.") }
+                return@launch
+            }
+            val sent = networkClient?.sendEventFrame(
+                JSONArray().put("EVENT").put(signedEvent).toString()
+            ) ?: false
+            val post = SocialPost(
+                id = postId,
+                author = s.displayName,
+                authorPubkey = pubkey,
+                wardId = s.selectedWardId,
+                reporterRole = s.reporterRole,
+                text = trimmed.take(500),
+                createdAtSec = nowSec,
+                aiEdited = aiEdited,
+                attachmentNote = attachmentNote
+            )
+            _state.update {
+                it.copy(
+                    posts = listOf(post) + it.posts,
+                    communityCredits = it.communityCredits + 5,
+                    pendingOutboxCount = if (sent) it.pendingOutboxCount else it.pendingOutboxCount + 1,
+                    errorBanner = null,
+                    statusToast = if (sent) "Signed & posted live to relay (+5 pts)" else "Signed locally — queued for relay (+5 pts)"
+                )
+            }
+        }
+    }
+
+    fun toggleReaction(postId: String, reaction: CivicReactionType) {
+        if (!isUnlocked()) return
+        _state.update { s ->
+            s.copy(
+                posts = s.posts.map { p ->
+                    if (p.id != postId) return@map p
+                    val active = reaction in p.myReactions || (reaction == CivicReactionType.SUPPORT && p.likedByMe)
+                    val baseCount = p.reactionCounts[reaction]
+                        ?: if (reaction == CivicReactionType.SUPPORT) p.likes else 0
+                    val nextCount = if (active) (baseCount - 1).coerceAtLeast(0) else baseCount + 1
+                    val nextMy = if (active) p.myReactions - reaction else p.myReactions + reaction
+                    val nextCounts = p.reactionCounts.toMutableMap().apply { put(reaction, nextCount) }
+                    val nextSupport = nextCounts[CivicReactionType.SUPPORT] ?: p.likes
+                    p.copy(
+                        myReactions = nextMy,
+                        reactionCounts = nextCounts,
+                        likes = if (reaction == CivicReactionType.SUPPORT) nextSupport else p.likes,
+                        likedByMe = CivicReactionType.SUPPORT in nextMy
+                    )
+                }
+            )
+        }
+    }
+
+    fun toggleLike(postId: String) {
+        toggleReaction(postId, CivicReactionType.SUPPORT)
+    }
+
+    fun toggleRepost(postId: String) {
+        if (!isUnlocked()) return
+        _state.update { s ->
+            s.copy(
+                posts = s.posts.map { p ->
+                    if (p.id != postId) p
+                    else {
+                        val nextActive = !p.repostedByMe
+                        val nextCount = if (p.repostedByMe) (p.reposts - 1).coerceAtLeast(0) else p.reposts + 1
+                        p.copy(repostedByMe = nextActive, reposts = nextCount)
+                    }
+                }
+            )
+        }
+    }
+
+    fun addReply(postId: String, text: String) {
+        if (!isUnlocked()) return
+        val clean = text.trim().take(280)
+        if (clean.isEmpty()) return
+        val author = _state.value.displayName
+        _state.update { s ->
+            s.copy(
+                posts = s.posts.map { p ->
+                    if (p.id != postId) p
+                    else p.copy(replies = p.replies + SocialReply(UUID.randomUUID().toString().take(6), author, clean))
+                }
+            )
+        }
+    }
+
+    fun toggleFollow(pubkey: String) {
+        if (!isUnlocked()) return
+        _state.update { s ->
+            val next = s.followingPubkeys.toMutableSet()
+            if (pubkey in next) next.remove(pubkey) else next.add(pubkey)
+            s.copy(followingPubkeys = next)
+        }
+    }
+
+    fun selectLocation(stateCode: String, cityCode: String, wardId: String, customLocality: String = "") {
+        if (!isUnlocked()) return
+        val st = spec.states.firstOrNull { it.code == stateCode } ?: return
+        val city = st.cities.firstOrNull { it.code == cityCode } ?: st.cities.firstOrNull() ?: return
+        val ward = city.wards.firstOrNull { it.id == wardId }
+        val finalWardId = if (customLocality.isNotBlank()) {
+            "IN-${st.code}-${city.code}-${customLocality.trim().uppercase().replace(Regex("[^A-Z0-9]+"), "-").take(14)}"
+        } else {
+            ward?.id ?: city.wards.firstOrNull()?.id ?: "IN-${st.code}-${city.code}-W001"
+        }
+        val finalGh = if (customLocality.isNotBlank()) {
+            UiSpecLoader.deriveWardGeohash7(city.defaultGeohash7.take(5), customLocality)
+        } else {
+            ward?.geohash7 ?: city.defaultGeohash7
+        }
+        _state.update {
+            it.copy(
+                selectedStateCode = st.code,
+                selectedCityCode = city.code,
+                selectedWardId = finalWardId,
+                selectedGeohash7 = finalGh
+            )
+        }
+    }
+
+    fun setReporterRole(role: String) {
+        if (!isUnlocked()) return
+        if (role != "resident" && role != "visitor") return
+        _state.update { it.copy(reporterRole = role) }
+    }
+
+    fun submitCivicReport(
+        ruleId: String,
+        title: String,
+        summary: String,
+        attachment: PhotoAttachment? = null
+    ) {
+        if (!isUnlocked()) return
+        val cleanTitle = title.trim().take(100)
+        val cleanSummary = summary.trim().take(500)
+        if (cleanTitle.isEmpty()) {
+            _state.update { it.copy(errorBanner = "Please enter a short headline for the issue.") }
+            return
+        }
+        val cat = spec.categories.firstOrNull { it.ruleId == ruleId } ?: spec.categories.first()
+        val s = _state.value
+        ioScope.launch(ioDispatcher) {
+            val verifiedNote: String? = if (attachment != null) {
+                val res = engineRepo.submitPhotoReport(
+                    cat.ruleId,
+                    cleanTitle,
+                    cleanSummary,
+                    s.selectedGeohash7,
+                    attachment.jpegBytes,
+                    attachment.rgbWidth,
+                    attachment.rgbHeight,
+                    attachment.rgbPreviewBytes
+                )
+                if (res.isFailure) {
+                    _state.update {
+                        it.copy(errorBanner = "Photo check failed: ${res.exceptionOrNull()?.message ?: "rejected"}")
+                    }
+                    return@launch
+                }
+                val outcome = runCatching { JSONObject(res.getOrThrow()) }.getOrNull()
+                when (outcome?.optString("action")) {
+                    "PROMPT_ONE_TAP_COSIGN" -> {
+                        val matchedId = if (outcome.isNull("matched_existing_issue_id")) {
+                            "existing"
+                        } else {
+                            outcome.optString("matched_existing_issue_id", "existing").ifBlank { "existing" }
+                        }
+                        _state.update {
+                            it.copy(
+                                errorBanner = null,
+                                statusToast = "Duplicate photo detected ($matchedId) — tap Me Too (+1) on the existing report"
+                            )
+                        }
+                        return@launch
+                    }
+                    "CREATED_CANONICAL_ISSUE" -> Unit
+                    else -> {
+                        _state.update {
+                            it.copy(errorBanner = "Photo check returned an unexpected response — report not filed.")
+                        }
+                        return@launch
+                    }
+                }
+                "Photo scrubbed & checked by Rust engine"
+            } else {
+                null
+            }
+            val item = CivicIssueItem(
+                id = "iss-${UUID.randomUUID().toString().take(8)}",
+                ruleId = cat.ruleId,
+                categoryLabel = t(cat.labelKey, cat.id),
+                title = cleanTitle,
+                summary = cleanSummary,
+                wardId = s.selectedWardId,
+                geohash7 = s.selectedGeohash7,
+                reporterRole = s.reporterRole,
+                slaDays = cat.slaDays,
+                attachmentNote = verifiedNote
+            )
+            synchronized(stateMutationLock) {
+                val cur = _state.value
+                if (cur.vaultMode != VaultMode.UNLOCKED) return@launch
+                val nextReports = cur.reportsFiledCount + 1
+                vault.putString("contrib_reports", nextReports.toString())
+                val nextChunks = if (attachment != null) cur.cdnChunksVerified + 1 else cur.cdnChunksVerified
+                val nextBytes = if (attachment != null) cur.cdnBytesVerified + attachment.jpegBytes.size.toLong() else cur.cdnBytesVerified
+                if (attachment != null) {
+                    vault.putString("contrib_cdn_chunks", nextChunks.toString())
+                    vault.putString("contrib_cdn_bytes", nextBytes.toString())
+                }
+                _state.value = cur.copy(
+                    issues = listOf(item) + cur.issues,
+                    communityCredits = cur.communityCredits + 15,
+                    reportsFiledCount = nextReports,
+                    cdnChunksVerified = nextChunks,
+                    cdnBytesVerified = nextBytes,
+                    errorBanner = null,
+                    statusToast = "Report filed (${cat.slaDays}-day SLA) (+15 pts)"
+                )
+            }
+        }
+    }
+
+    fun cosignIssue(issueId: String) {
+        synchronized(stateMutationLock) {
+            val s = _state.value
+            if (s.vaultMode != VaultMode.UNLOCKED) return
+            val nextCosigns = s.cosignsGivenCount + 1
+            vault.putString("contrib_cosigns", nextCosigns.toString())
+            _state.value = s.copy(
+                issues = s.issues.map { if (it.id == issueId) it.copy(cosigns = it.cosigns + 1) else it },
+                communityCredits = s.communityCredits + 5,
+                cosignsGivenCount = nextCosigns,
+                statusToast = "Me Too (+1) added"
+            )
+        }
+    }
+
+    fun votePoll(pollId: String, optionIndex: Int) {
+        if (!isUnlocked()) return
+        _state.update { s ->
+            s.copy(
+                polls = s.polls.map { p ->
+                    if (p.id != pollId || p.votedIndex != null || optionIndex !in p.options.indices) p
+                    else p.copy(
+                        votedIndex = optionIndex,
+                        options = p.options.mapIndexed { idx, (label, cnt) ->
+                            if (idx == optionIndex) label to (cnt + 1) else label to cnt
+                        }
+                    )
+                },
+                statusToast = "Vote recorded"
+            )
+        }
+    }
+
+    fun createPoll(question: String, opt1: String, opt2: String) {
+        if (!isUnlocked()) return
+        val q = question.trim().take(120)
+        val o1 = opt1.trim().take(50)
+        val o2 = opt2.trim().take(50)
+        if (q.isEmpty() || o1.isEmpty() || o2.isEmpty()) return
+        val p = PollItem("poll-${UUID.randomUUID().toString().take(6)}", q, listOf(o1 to 0, o2 to 0))
+        _state.update { it.copy(polls = listOf(p) + it.polls, statusToast = "Neighborhood poll published") }
+    }
+
+    fun supportLocalAd(noticeId: String) {
+        if (!isUnlocked()) return
+        val s = _state.value
+        if (s.ageTier != AgeTier.ADULT_18_PLUS) {
+            _state.update { it.copy(errorBanner = "Verify age (18+) under Phone Node to earn sponsored Bazaar credits.") }
+            return
+        }
+        if (noticeId in s.claimedNoticeIds) {
+            _state.update { it.copy(errorBanner = "You have already claimed credits for this notice.") }
+            return
+        }
+        val notice = s.bazaar.firstOrNull { it.id == noticeId } ?: return
+        if (notice.rewardPts <= 0) return
+        val nextClaimed = s.claimedNoticeIds + noticeId
+        vault.putStringSet("claimed_ad_ids", nextClaimed)
+        _state.update {
+            it.copy(
+                claimedNoticeIds = nextClaimed,
+                communityCredits = it.communityCredits + notice.rewardPts,
+                errorBanner = null,
+                statusToast = "Supported ${notice.shopName} (+${notice.rewardPts} pts)"
+            )
+        }
+    }
+
+    fun verifyBirthYear(yearRaw: String) {
+        if (!isUnlocked()) return
+        val year = yearRaw.trim().toIntOrNull()
+        if (year == null || year < 1900 || year > currentYear) {
+            _state.update {
+                it.copy(
+                    ageTier = AgeTier.MINOR_UNDER18,
+                    ageStatusMessage = "Enter a valid birth year (1900–$currentYear). Minor-safe defaults kept.",
+                    errorBanner = "Invalid birth year."
+                )
+            }
+            return
+        }
+        val age = currentYear - year
+        val tier = if (age >= 18) AgeTier.ADULT_18_PLUS else AgeTier.MINOR_UNDER18
+        vault.putString("age_tier", if (tier == AgeTier.ADULT_18_PLUS) "adult18_plus" else "minor_under18")
+        if (tier == AgeTier.MINOR_UNDER18) {
+            vault.remove("custom_relays")
+            networkClient?.disconnect()
+        }
+        _state.update {
+            it.copy(
+                ageTier = tier,
+                customRelays = if (tier == AgeTier.MINOR_UNDER18) emptyList() else it.customRelays,
+                errorBanner = null,
+                ageStatusMessage = if (tier == AgeTier.ADULT_18_PLUS) "Verified 18+ adult mode." else "Under-18 minor-safe mode active (no targeted ads, custom relays locked)."
+            )
+        }
+    }
+
+    fun createChatRoom(name: String) {
+        if (!isUnlocked()) return
+        val clean = name.trim().take(40)
+        if (clean.isEmpty()) return
+        val roomId = "room-${UUID.randomUUID().toString().take(8)}"
+        ioScope.launch(ioDispatcher) {
+            engineRepo.createWhistleblowerRoom(roomId).onFailure { err ->
+                _state.update { it.copy(errorBanner = "Could not create encrypted group: ${err.message}") }
+                return@launch
+            }
+            val room = ChatRoom(roomId, clean, listOf(_state.value.handle), emptyList())
+            _state.update { it.copy(chatRooms = listOf(room) + it.chatRooms, errorBanner = null, statusToast = "Encrypted Marmot group created") }
+        }
+    }
+
+    fun inviteMemberToRoom(roomId: String, code: String) {
+        if (!isUnlocked()) return
+        val clean = code.trim().take(64)
+        if (clean.isEmpty()) return
+        _state.update { s ->
+            s.copy(
+                chatRooms = s.chatRooms.map { r ->
+                    if (r.id != roomId || clean in r.members) r else r.copy(members = r.members + clean)
+                },
+                statusToast = "Member invited"
+            )
+        }
+    }
+
+    fun sendGroupMessage(roomId: String, text: String) {
+        if (!isUnlocked()) return
+        val clean = text.trim().take(500)
+        if (clean.isEmpty()) return
+        ioScope.launch(ioDispatcher) {
+            engineRepo.encryptMarmotMessage(roomId, clean).onFailure { err ->
+                _state.update { it.copy(errorBanner = "Encryption failed — message not sent: ${err.message}") }
+                return@launch
+            }
+            val msg = ChatMessage(UUID.randomUUID().toString().take(8), _state.value.handle, clean, true)
+            _state.update { s ->
+                s.copy(
+                    chatRooms = s.chatRooms.map { r ->
+                        if (r.id != roomId) r else r.copy(messages = r.messages + msg)
+                    },
+                    errorBanner = null
+                )
+            }
+        }
+    }
+
+    fun sendDirectMessage(recipientHex: String, text: String) {
+        if (!isUnlocked()) return
+        val pk = recipientHex.trim().lowercase()
+        if (!Regex("^[0-9a-f]{64}$").matches(pk)) {
+            _state.update { it.copy(errorBanner = "Enter a valid 64-character hex public ID.") }
+            return
+        }
+        val clean = text.trim().take(500)
+        if (clean.isEmpty()) return
+        ioScope.launch(ioDispatcher) {
+            val wrapped = engineRepo.nip17WrapDm(pk, clean).getOrElse { err ->
+                _state.update { it.copy(errorBanner = "NIP-17 encryption failed: ${err.message}") }
+                return@launch
+            }
+            networkClient?.sendEventFrame(JSONArray().put("EVENT").put(wrapped).toString())
+            val msg = ChatMessage(UUID.randomUUID().toString().take(8), "You → ${pk.take(8)}…", clean, true)
+            _state.update { it.copy(directMessages = it.directMessages + msg, errorBanner = null, statusToast = "NIP-17 encrypted DM sent") }
+        }
+    }
+
+    fun runDiagnostics() {
+        if (!isUnlocked()) return
+        _state.update { it.copy(busy = true) }
+        ioScope.launch(ioDispatcher) {
+            val res = engineRepo.runSelfTest14()
+            val passed = res.count { it.second }
+            _state.update {
+                it.copy(
+                    busy = false,
+                    selfTestResults = res,
+                    statusToast = "Rust engine check: $passed/${res.size} passed"
+                )
+            }
+        }
+    }
+
+    fun updateGovernorSliders(battery: Int, storage: Int, temp: Int, offlineSim: Boolean) {
+        if (!isUnlocked()) return
+        // Enforce hard hardware-safety ceilings (battery floor >= 20%, thermal ceiling <= 39.0 C).
+        val safeBattery = battery.coerceIn(20, 100)
+        val safeTemp = temp.coerceIn(200, 390)
+        _state.update { it.copy(batterySlider = safeBattery, storageSlider = storage.coerceIn(0, 500), tempSlider = safeTemp, offlineSim = offlineSim) }
+    }
+
+    fun selectNodePreset(preset: NodePreset) {
+        if (!isUnlocked()) return
+        _state.update { s ->
+            val nextGb = preset.dailyGb
+            val nextHrs = preset.activeHours
+            val nextStorage = preset.storageGb
+            val safeTemp = preset.tempTenthsC.coerceIn(200, 390)
+            val safeBat = preset.minBatteryPct.coerceIn(20, 100)
+            val est = computeEarningsEstimate(s.dataPlan, nextGb, nextHrs, 200, s.monthlyRechargeInr)
+            s.copy(
+                nodePreset = preset,
+                dailyDataCapGb = nextGb,
+                activeHoursPerDay = nextHrs,
+                storageShareGb = nextStorage,
+                tempSlider = safeTemp,
+                batterySlider = safeBat,
+                earningsEstimate = est,
+                statusToast = "${preset.label} preset applied"
+            )
+        }
+    }
+
+    fun setDataPlan(plan: DataPlanType) {
+        if (!isUnlocked()) return
+        _state.update { s ->
+            val est = computeEarningsEstimate(plan, s.dailyDataCapGb, s.activeHoursPerDay, 200, s.monthlyRechargeInr)
+            s.copy(dataPlan = plan, earningsEstimate = est)
+        }
+    }
+
+    fun updateNodeEarningsInputs(dailyGb: Int, activeHours: Int, storageGb: Int, rechargeInr: Int = 349) {
+        if (!isUnlocked()) return
+        val g = dailyGb.coerceIn(1, 50)
+        val h = activeHours.coerceIn(1, 24)
+        val st = storageGb.coerceIn(1, 128)
+        val rc = rechargeInr.coerceIn(0, 10_000)
+        _state.update { s ->
+            val est = computeEarningsEstimate(s.dataPlan, g, h, 200, rc)
+            s.copy(
+                nodePreset = NodePreset.CUSTOM,
+                dailyDataCapGb = g,
+                activeHoursPerDay = h,
+                storageShareGb = st,
+                monthlyRechargeInr = rc,
+                earningsEstimate = est
+            )
+        }
+    }
+
+    fun applyGovernor() {
+        if (!isUnlocked()) return
+        val s = _state.value
+        val mode = if (s.offlineSim) "offline_radio" else "wifi"
+        ioScope.launch(ioDispatcher) {
+            val res = engineRepo.tickHardwareGovernor(s.batterySlider, s.batterySlider >= 80, s.tempSlider, 48, s.storageSlider, mode)
+            res.onSuccess { json ->
+                _state.update { it.copy(governorSummary = json, errorBanner = null, statusToast = "Node governor applied") }
+            }.onFailure { err ->
+                _state.update { it.copy(governorSummary = err.message ?: "Blocked", errorBanner = err.message) }
+            }
+        }
+    }
+
+    fun setSiraRole(roleId: String, enabled: Boolean) {
+        if (!isUnlocked()) return
+        if (roleId == "scraper_fetch" && enabled && !_state.value.scraperIpConsent) {
+            _state.update { it.copy(errorBanner = "Accept the IP-visibility privacy notice before turning on public website fetching.") }
+            return
+        }
+        val next = _state.value.siraRoles.toMutableMap()
+        next[roleId] = enabled
+        ioScope.launch(ioDispatcher) {
+            engineRepo.setSiraConsent(
+                storage = next["storage_backup"] ?: true,
+                computeNpu = next["compute_sort"] ?: false,
+                publicScraper = next["scraper_fetch"] ?: false,
+                scraperIpConsent = _state.value.scraperIpConsent,
+                fieldCapture = next["field_photos"] ?: true
+            ).onSuccess {
+                synchronized(stateMutationLock) {
+                    val s = _state.value
+                    if (s.vaultMode != VaultMode.UNLOCKED) return@onSuccess
+                    vault.putBoolean("sira_role_$roleId", enabled)
+                    _state.value = s.copy(siraRoles = next, errorBanner = null)
+                }
+            }.onFailure { err ->
+                _state.update { s -> s.copy(errorBanner = "Could not update helper setting: ${err.message}") }
+            }
+        }
+    }
+
+    fun setScraperIpConsent(consented: Boolean) {
+        if (!isUnlocked()) return
+        val nextRoles = if (!consented) _state.value.siraRoles + ("scraper_fetch" to false) else _state.value.siraRoles
+        ioScope.launch(ioDispatcher) {
+            engineRepo.setSiraConsent(
+                storage = nextRoles["storage_backup"] ?: true,
+                computeNpu = nextRoles["compute_sort"] ?: false,
+                publicScraper = nextRoles["scraper_fetch"] ?: false,
+                scraperIpConsent = consented,
+                fieldCapture = nextRoles["field_photos"] ?: true
+            ).onSuccess {
+                synchronized(stateMutationLock) {
+                    val s = _state.value
+                    if (s.vaultMode != VaultMode.UNLOCKED) return@onSuccess
+                    vault.putBoolean("scraper_ip_consent", consented)
+                    if (!consented) vault.putBoolean("sira_role_scraper_fetch", false)
+                    _state.value = s.copy(scraperIpConsent = consented, siraRoles = nextRoles, errorBanner = null)
+                }
+            }.onFailure { err ->
+                _state.update { s -> s.copy(errorBanner = "Could not update privacy consent: ${err.message}") }
+            }
+        }
+    }
+
+    fun addBackupRelay(rawUrl: String) {
+        if (!isUnlocked()) return
+        if (_state.value.ageTier != AgeTier.ADULT_18_PLUS) {
+            _state.update { it.copy(errorBanner = "Under-18 accounts stay locked to this community server.") }
+            return
+        }
+        RelayUrlValidator.validatePublicWssUrl(rawUrl).onSuccess { normalized ->
+            val current = _state.value.customRelays
+            if (normalized in current) {
+                _state.update { it.copy(statusToast = "Relay already added") }
+                return
+            }
+            if (current.size >= 8) {
+                _state.update { it.copy(errorBanner = "Maximum 8 backup relays allowed.") }
+                return
+            }
+            val next = current + normalized
+            vault.putStringSet("custom_relays", next.toSet())
+            if (!_state.value.relayLive) {
+                networkClient?.connectRelay(normalized)
+            }
+            _state.update { it.copy(customRelays = next, errorBanner = null, statusToast = "Backup relay added") }
+        }.onFailure { err ->
+            _state.update { it.copy(errorBanner = err.message) }
+        }
+    }
+
+    fun removeBackupRelay(url: String) {
+        if (!isUnlocked()) return
+        val next = _state.value.customRelays.filterNot { it == url }
+        vault.putStringSet("custom_relays", next.toSet())
+        _state.update { it.copy(customRelays = next) }
+    }
+
+    fun searchGazette(query: String) {
+        if (!isUnlocked()) return
+        val q = query.trim().take(80)
+        if (q.isEmpty()) return
+        ioScope.launch(ioDispatcher) {
+            val res = engineRepo.searchGazette(q)
+            res.onSuccess { hits ->
+                synchronized(stateMutationLock) {
+                    val cur = _state.value
+                    if (cur.vaultMode != VaultMode.UNLOCKED) return@onSuccess
+                    val nextGaz = cur.gazetteSearchesCount + 1
+                    vault.putString("contrib_gazette", nextGaz.toString())
+                    _state.value = cur.copy(
+                        gazetteResults = if (hits.isEmpty()) listOf("No offline gazette match for '$q' (load Vault 2 snapshot to expand).") else hits,
+                        gazetteSearchesCount = nextGaz,
+                        errorBanner = null
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        gazetteResults = listOf("Gazette engine error: ${err.message ?: "unavailable"}"),
+                        errorBanner = err.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun recordLocalContributionCheck() {
+        if (!isUnlocked()) return
+        _state.update { it.copy(busy = true) }
+        ioScope.launch(ioDispatcher) {
+            val t0 = clockMs()
+            val res = engineRepo.runSelfTest14()
+            val elapsedMs = (clockMs() - t0).coerceAtLeast(0L)
+            val passed = res.count { it.second }
+            synchronized(stateMutationLock) {
+                val cur = _state.value
+                if (cur.vaultMode != VaultMode.UNLOCKED) return@launch
+                if (res.size >= 14 && passed == res.size) {
+                    val nextTasks = cur.computeTasksDone + 1
+                    val summary = "$passed/${res.size} Rust engines verified (${elapsedMs} ms)"
+                    vault.putString("contrib_compute_tasks", nextTasks.toString())
+                    vault.putString("contrib_compute_last", summary)
+                    _state.value = cur.copy(
+                        busy = false,
+                        selfTestResults = res,
+                        computeTasksDone = nextTasks,
+                        lastComputeSummary = summary,
+                        errorBanner = null,
+                        statusToast = "Contribution check saved ($passed/${res.size} passed)"
+                    )
+                } else {
+                    _state.value = cur.copy(
+                        busy = false,
+                        selfTestResults = res,
+                        errorBanner = "Contribution check incomplete ($passed/${res.size} passed; 14 required) — not credited."
+                    )
+                }
+            }
+        }
+    }
+
+    fun openWaterMiniApp() {
+        if (!isUnlocked()) return
+        val resp = sandbox.dispatch(
+            """{"op":"get_ward_context"}""",
+            _state.value.selectedWardId,
+            _state.value.issues.map { it.title }
+        )
+        _state.update {
+            it.copy(
+                miniAppActive = resp.optBoolean("ok", false),
+                miniAppStatus = if (resp.optBoolean("ok")) "Ward Water Tracker running in sandbox (${_state.value.selectedWardId})." else resp.optString("error")
+            )
+        }
+    }
+
+    fun closeMiniApp() {
+        if (!isUnlocked()) return
+        _state.update { it.copy(miniAppActive = false, miniAppStatus = "Mini-App closed.") }
+    }
+
+    fun saveProfile(name: String, handle: String) {
+        if (!isUnlocked()) return
+        val cleanName = name.trim().take(40).ifEmpty { "Citizen" }
+        val rawHandle = handle.trim().take(32).ifEmpty { "@neighbor" }
+        val cleanHandle = if (rawHandle.startsWith("@")) rawHandle else "@$rawHandle"
+        vault.putString("display_name", cleanName)
+        vault.putString("handle", cleanHandle)
+        _state.update { it.copy(displayName = cleanName, handle = cleanHandle, statusToast = "Profile saved") }
+    }
+
+    fun savePins(primaryPin: String, duressPin: String) {
+        if (!isUnlocked()) return
+        if (primaryPin.length < 4 || duressPin.length < 4) {
+            _state.update { it.copy(errorBanner = "PINs must be at least 4 characters.") }
+            return
+        }
+        if (primaryPin == duressPin) {
+            _state.update { it.copy(errorBanner = "Emergency Safety PIN must differ from Account PIN.") }
+            return
+        }
+        ioScope.launch(ioDispatcher) {
+            val prov = engineRepo.provisionVault(primaryPin, duressPin)
+            if (prov.isFailure) {
+                _state.update { it.copy(errorBanner = "Vault setup failed: ${prov.exceptionOrNull()?.message}") }
+                return@launch
+            }
+            val snap = engineRepo.exportVaultSnapshot().getOrElse { err ->
+                _state.update { it.copy(errorBanner = "Vault snapshot failed: ${err.message}") }
+                return@launch
+            }
+            if (!vault.putSealedSecret(VAULT_SNAPSHOT_KEY, snap)) {
+                _state.update { it.copy(errorBanner = "Hardware Keystore failed to seal vault snapshot.") }
+                return@launch
+            }
+            vault.putBooleanSync(VAULT_LOCKED_KEY, false)
+            _state.update { it.copy(hasPinsConfigured = true, errorBanner = null, statusToast = "Safety PINs saved in Rust Argon2id vault") }
+        }
+    }
+
+    fun lockScreen() {
+        if (!_state.value.hasPinsConfigured) {
+            _state.update { it.copy(errorBanner = "Set your Account PIN and Emergency PIN before locking.") }
+            return
+        }
+        vault.putBooleanSync(VAULT_LOCKED_KEY, true)
+        val snap = vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY)
+        synchronized(unlockLock) {
+            vaultImportJob?.cancel()
+            vaultImportJob = if (!snap.isNullOrBlank()) {
+                ioScope.launch(ioDispatcher) {
+                    engineRepo.importVaultSnapshot(snap).onFailure {
+                        _state.update {
+                            it.copy(errorBanner = "Vault re-lock failed — close the app to clear memory.")
+                        }
+                    }
+                }
+            } else {
+                _state.update {
+                    it.copy(errorBanner = "Stored vault snapshot unavailable — close the app to clear memory.")
+                }
+                null
+            }
+        }
+        _state.update { it.copy(vaultMode = VaultMode.LOCKED, showAccountDialog = false) }
+    }
+
+    fun unlockWithPin(pin: String) {
+        if (_state.value.vaultMode == VaultMode.DECOY_READ_ONLY) return
+        val pendingImport: Job?
+        val preCheckError: String? = synchronized(unlockLock) {
+            val nowWall = wallClockMs()
+            val nowMono = clockMs()
+            // Fail closed on backward wall-clock skew WITHOUT decreasing either watermark.
+            if (lastFailWallMs != Long.MIN_VALUE && nowWall < lastFailWallMs) {
+                lockoutUntilWallMs = if (lockoutUntilWallMs == Long.MIN_VALUE) {
+                    lastFailWallMs + LOCKOUT_DURATION_MS
+                } else {
+                    maxOf(lockoutUntilWallMs, lastFailWallMs + LOCKOUT_DURATION_MS)
+                }
+                lockoutUntilMonoMs = if (lockoutUntilMonoMs == Long.MIN_VALUE) {
+                    nowMono + LOCKOUT_DURATION_MS
+                } else {
+                    maxOf(lockoutUntilMonoMs, nowMono + LOCKOUT_DURATION_MS)
+                }
+                persistLockoutStateLocked()
+                pendingImport = null
+                return@synchronized "Clock rollback detected. Locked for 30s."
+            }
+            if (lockoutUntilMonoMs != Long.MIN_VALUE && nowMono < lockoutUntilMonoMs) {
+                val secs = ((lockoutUntilMonoMs - nowMono) / 1000L).coerceAtLeast(1L)
+                pendingImport = null
+                return@synchronized "Too many attempts. Try again in ${secs}s."
+            }
+            if (lockoutUntilWallMs != Long.MIN_VALUE && nowWall < lockoutUntilWallMs) {
+                val secs = ((lockoutUntilWallMs - nowWall) / 1000L).coerceAtLeast(1L)
+                pendingImport = null
+                return@synchronized "Too many attempts. Try again in ${secs}s."
+            }
+            if (unlockInFlight) {
+                pendingImport = null
+                return@synchronized "Checking PIN, please wait..."
+            }
+            if (pin.isEmpty() || !_state.value.hasPinsConfigured) {
+                pendingImport = null
+                return@synchronized "Vault not provisioned — cannot unlock."
+            }
+            unlockInFlight = true
+            pendingImport = vaultImportJob
+            null
+        }
+        if (preCheckError != null) {
+            _state.update { it.copy(errorBanner = preCheckError) }
+            return
+        }
+        ioScope.launch(ioDispatcher) {
+            try {
+                // Ensure cold-start or lockScreen() sealed vault snapshot finished importing before Argon2id check.
+                pendingImport?.join()
+                val res = engineRepo.unlockWithPin(pin, null)
+                res.onSuccess { mode ->
+                    synchronized(unlockLock) {
+                        clearLockoutStateLocked()
+                    }
+                    when (mode) {
+                        "DECOY_READ_ONLY" -> triggerAtomicDuressWipe()
+                        "PRIMARY_CITIZEN" -> {
+                            vault.putBooleanSync(VAULT_LOCKED_KEY, false)
+                            _state.update { it.copy(vaultMode = VaultMode.UNLOCKED, errorBanner = null) }
+                        }
+                        else -> _state.update { it.copy(errorBanner = "Unexpected vault state — failing closed.") }
+                    }
+                }.onFailure {
+                    val msg = synchronized(unlockLock) {
+                        val nowWall = wallClockMs()
+                        val nowMono = clockMs()
+                        lastFailWallMs = if (lastFailWallMs == Long.MIN_VALUE) nowWall else maxOf(lastFailWallMs, nowWall)
+                        failedUnlockAttempts += 1
+                        val errText = if (failedUnlockAttempts >= MAX_UNLOCK_ATTEMPTS) {
+                            lockoutUntilWallMs = maxOf(
+                                if (lockoutUntilWallMs == Long.MIN_VALUE) 0L else lockoutUntilWallMs,
+                                lastFailWallMs + LOCKOUT_DURATION_MS
+                            )
+                            lockoutUntilMonoMs = nowMono + LOCKOUT_DURATION_MS
+                            failedUnlockAttempts = 0
+                            "Too many attempts. Locked for 30s."
+                        } else {
+                            "Incorrect PIN"
+                        }
+                        persistLockoutStateLocked()
+                        errText
+                    }
+                    _state.update { it.copy(errorBanner = msg) }
+                }
+            } finally {
+                synchronized(unlockLock) {
+                    unlockInFlight = false
+                }
+            }
+        }
+    }
+
+    fun triggerAtomicDuressWipe() {
+        networkClient?.disconnect()
+        onDuressWipe()
+        synchronized(stateMutationLock) {
+            val wipedOk = vault.wipeAllSync()
+            _state.value = HorizonUiState(
+                vaultMode = VaultMode.DECOY_READ_ONLY,
+                activeView = HorizonView.FEED,
+                enabledModules = emptySet(),
+                posts = emptyList(),
+                issues = emptyList(),
+                polls = emptyList(),
+                bazaar = emptyList(),
+                claimedNoticeIds = emptySet(),
+                chatRooms = emptyList(),
+                directMessages = emptyList(),
+                customRelays = emptyList(),
+                siraRoles = emptyMap(),
+                scraperIpConsent = false,
+                ageTier = AgeTier.MINOR_UNDER18,
+                hasPinsConfigured = false,
+                displayName = "Member",
+                handle = "@member",
+                errorBanner = if (wipedOk) null else "Partial wipe warning — remove app data in Android settings."
+            )
+        }
+    }
+}

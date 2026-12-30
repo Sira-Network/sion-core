@@ -1,0 +1,20 @@
+[package]
+name = "civic-cvm-npu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ContextVM mobile edge server (CEP-6 announcements, CEP-8 Nutzap-paid MCP JSON-RPC tools, CEP-41 bounded streams) and 22-language IndicASR NIP-A0 voice-to-ticket NPU pipeline."
+
+[lints]
+workspace = true
+
+[dependencies]
+civic-types.workspace = true
+civic-swarm-governor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+subtle.workspace = true
+thiserror.workspace = true

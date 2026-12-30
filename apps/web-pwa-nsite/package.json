@@ -1,0 +1,15 @@
+{
+  "name": "@nostr-civic/web-pwa-nsite",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.15.1"
+  },
+  "description": "Unbannable NIP-5A (kind: 15128) Progressive Web App hosted across P2P Blossom caches.",
+  "scripts": {
+    "build:wasm": "cargo build --manifest-path ../../Cargo.toml -p civic-ffi-core --target wasm32-unknown-unknown --profile mobile-size --features wasm-bindings",
+    "build:manifest": "node ../tools/build_nip5a_manifests.mjs",
+    "test": "node ../tools/verify_web_suite.mjs"
+  }
+}

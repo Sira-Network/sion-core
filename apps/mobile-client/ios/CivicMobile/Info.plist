@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>org.sira.sion.horizon</string>
+    <key>CFBundleName</key>
+    <string>CivicWard</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.0.0</string>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>processing</string>
+        <string>bluetooth-central</string>
+        <string>bluetooth-peripheral</string>
+    </array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>org.nostrcivic.mobile.overnight-relay</string>
+    </array>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Used to corroborate street civic reports within 200m and relay alerts during internet outages.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Used to record 15-second vernacular voice complaints transcribed strictly on-device.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Used to capture GPS-scrubbed street evidence anchored via Blossom SHA-256.</string>
+</dict>
+</plist>

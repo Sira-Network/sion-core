@@ -1,0 +1,424 @@
+package org.nostrcivic.mobile
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.StatFs
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import org.nostrcivic.core.bridge.CivicCoreBridge
+import org.nostrcivic.mobile.data.CivicEngineRepository
+import org.nostrcivic.mobile.data.UniFfiCivicEngineBackend
+import org.nostrcivic.mobile.net.IrohFlavour
+import org.nostrcivic.mobile.net.IrohP2pController
+import org.nostrcivic.mobile.net.SionNetworkClient
+import org.nostrcivic.mobile.net.UniFfiIrohTransport
+import org.nostrcivic.mobile.security.HardwareKeystoreVault
+import org.nostrcivic.mobile.spec.UiSpecLoader
+import org.nostrcivic.mobile.state.PhotoAttachment
+import org.nostrcivic.mobile.state.SionHorizonController
+import org.nostrcivic.mobile.ui.HorizonApp
+import java.io.ByteArrayOutputStream
+import java.io.File
+
+class MainActivity : ComponentActivity() {
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private lateinit var controller: SionHorizonController
+    private lateinit var networkClient: SionNetworkClient
+    private lateinit var irohController: IrohP2pController
+
+    private var pendingPhotoCallback: ((PhotoAttachment) -> Unit)? = null
+    private var pendingVoiceCallback: ((String) -> Unit)? = null
+    private var activeRecorder: MediaRecorder? = null
+    private var activeAudioFile: File? = null
+
+    companion object {
+        private const val MAX_GALLERY_BYTES = 4 * 1024 * 1024
+        private const val PREVIEW_W = 36
+        private const val PREVIEW_H = 32
+        private const val EDGE_GALLERY_PKG = "com.google.ai.edge.gallery"
+        private const val EDGE_GALLERY_PLAY_URL = "https://play.google.com/store/apps/details?id=com.google.ai.edge.gallery"
+        private const val STORAGE_TIER_MIN_FREE_GB = 32L
+        private const val MIN_FREE_DISK_GB = 10L
+        private const val MIN_FREE_DISK_PCT = 15L
+        internal const val VOICE_TARGET_BITRATE_BPS = 16_000
+        internal const val VOICE_SAMPLE_RATE_HZ = 16_000
+        internal const val VOICE_MAX_DURATION_MS = 15_000
+
+        /**
+         * Selects compact 16 kbps mono OGG/Opus on API 29+ (Android 10–16) with safe
+         * MPEG-4/AAC fallback on older devices or OEMs lacking an Opus encoder.
+         */
+        internal fun selectVoiceCodec(sdkInt: Int, preferOpus: Boolean = true): VoiceCodecSpec {
+            return if (sdkInt >= Build.VERSION_CODES.Q && preferOpus) {
+                VoiceCodecSpec(
+                    extension = ".ogg",
+                    outputFormat = MediaRecorder.OutputFormat.OGG,
+                    audioEncoder = MediaRecorder.AudioEncoder.OPUS,
+                    bitRateBps = VOICE_TARGET_BITRATE_BPS,
+                    sampleRateHz = VOICE_SAMPLE_RATE_HZ,
+                    channels = 1
+                )
+            } else {
+                VoiceCodecSpec(
+                    extension = ".m4a",
+                    outputFormat = MediaRecorder.OutputFormat.MPEG_4,
+                    audioEncoder = MediaRecorder.AudioEncoder.AAC,
+                    bitRateBps = VOICE_TARGET_BITRATE_BPS,
+                    sampleRateHz = VOICE_SAMPLE_RATE_HZ,
+                    channels = 1
+                )
+            }
+        }
+    }
+
+    private fun isEdgeGalleryInstalled(): Boolean = try {
+        packageManager.getLaunchIntentForPackage(EDGE_GALLERY_PKG) != null
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun openOrGetEdgeGallery() {
+        try {
+            val launch = packageManager.getLaunchIntentForPackage(EDGE_GALLERY_PKG)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(launch)
+            } else {
+                val view = Intent(Intent.ACTION_VIEW, Uri.parse(EDGE_GALLERY_PLAY_URL)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(view)
+            }
+        } catch (_: Exception) {
+            // No handler available on device; fail safely without crashing.
+        }
+    }
+
+    private fun readDiskTierLabel(): String = try {
+        val stat = StatFs(filesDir.path)
+        val totalBytes = stat.totalBytes.coerceAtLeast(1L)
+        val freeBytes = stat.availableBytes.coerceAtLeast(0L)
+        val freeGb = freeBytes / (1024L * 1024L * 1024L)
+        val freePct = ((freeBytes * 100L) / totalBytes).toInt()
+        when {
+            freeGb >= STORAGE_TIER_MIN_FREE_GB && freePct >= MIN_FREE_DISK_PCT ->
+                "Storage Node (${freeGb} GB free / ${freePct}%)"
+            freeGb < MIN_FREE_DISK_GB || freePct < MIN_FREE_DISK_PCT ->
+                "Relay/Micro-Task (${freeGb} GB free / ${freePct}% — storage cache paused)"
+            else ->
+                "Relay/Micro-Task (${freeGb} GB free / ${freePct}%)"
+        }
+    } catch (_: Exception) {
+        "Relay/Micro-Task (disk stats unavailable)"
+    }
+
+    private val cameraLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        val cb = pendingPhotoCallback
+        pendingPhotoCallback = null
+        if (bitmap != null && cb != null) {
+            ioScope.launch {
+                val att = buildPhotoAttachment(bitmap, "Camera photo (${bitmap.width}×${bitmap.height})")
+                mainScope.launch { cb(att) }
+            }
+        }
+    }
+
+    private val galleryLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        val cb = pendingPhotoCallback
+        pendingPhotoCallback = null
+        if (uri != null && cb != null) {
+            ioScope.launch {
+                val bmp = decodeBoundedGalleryBitmap(uri)
+                if (bmp != null) {
+                    val att = buildPhotoAttachment(bmp, "Gallery photo ready")
+                    mainScope.launch { cb(att) }
+                }
+            }
+        }
+    }
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) cameraLauncher.launch(null)
+    }
+
+    private val micPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val cb = pendingVoiceCallback
+        pendingVoiceCallback = null
+        if (granted && cb != null) {
+            startVoiceRecording(cb)
+        } else {
+            cb?.invoke("Microphone permission denied")
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+
+        val spec = UiSpecLoader.loadFromAssets(applicationContext)
+        val vault = HardwareKeystoreVault(applicationContext)
+        val rustBackend = UniFfiCivicEngineBackend("IN-KA-BLR-W148", "tdr1v9q", 250)
+        val engineRepo = CivicEngineRepository(rustBackend, BuildConfig.ENABLE_MICRO_RELAY)
+        irohController = IrohP2pController(
+            flavour = IrohFlavour.fromBuildFlavor(),
+            transport = UniFfiIrohTransport(CivicCoreBridge("IN-KA-BLR-W148", "tdr1v9q", 250u))
+        )
+
+        networkClient = SionNetworkClient(
+            eventVerifier = { evJson -> engineRepo.verifyNip01Event(evJson) },
+            onIncomingEvent = { ev ->
+                mainScope.launch { controller.onIncomingRelayEvent(ev) }
+            }
+        )
+
+        controller = SionHorizonController(
+            spec = spec,
+            vault = vault,
+            engineRepo = engineRepo,
+            networkClient = networkClient,
+            ioDispatcher = Dispatchers.IO,
+            ioScope = ioScope,
+            onDuressWipe = { stopAndDeleteActiveRecorder() }
+        )
+
+        mainScope.launch {
+            networkClient.connected.collectLatest { isLive ->
+                controller.setRelayConnected(isLive, networkClient.activeRelayUrl.value)
+            }
+        }
+
+        if (BuildConfig.DEBUG) {
+            networkClient.connectRelay(SionNetworkClient.DEBUG_LOOPBACK_RELAY)
+        } else {
+            controller.state.value.customRelays.firstOrNull()?.let { networkClient.connectRelay(it) }
+        }
+
+        val edgeGalleryInstalled = isEdgeGalleryInstalled()
+        val diskTierLabel = readDiskTierLabel()
+
+        setContent {
+            HorizonApp(
+                controller = controller,
+                diskTierLabel = diskTierLabel,
+                edgeGalleryInstalled = edgeGalleryInstalled,
+                onOpenOrGetEdgeGallery = { openOrGetEdgeGallery() },
+                onTakeCameraPhoto = { cb ->
+                    pendingPhotoCallback = cb
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        cameraLauncher.launch(null)
+                    } else {
+                        cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                },
+                onPickGalleryPhoto = { cb ->
+                    pendingPhotoCallback = cb
+                    galleryLauncher.launch("image/*")
+                },
+                onToggleVoiceRecord = { start, cb ->
+                    if (start) {
+                        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            pendingVoiceCallback = null
+                            startVoiceRecording(cb)
+                        } else {
+                            pendingVoiceCallback = cb
+                            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    } else {
+                        pendingVoiceCallback = null
+                        stopVoiceRecording(cb)
+                    }
+                }
+            )
+        }
+    }
+
+    private fun decodeBoundedGalleryBitmap(uri: Uri): Bitmap? {
+        return try {
+            val bytes = contentResolver.openInputStream(uri)?.use { stream ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_GALLERY_BYTES) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            } ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while ((bounds.outWidth / sample) > 2048 || (bounds.outHeight / sample) > 2048) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildPhotoAttachment(bmp: Bitmap, label: String): PhotoAttachment {
+        val jpegOut = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 75, jpegOut)
+        val jpegBytes = jpegOut.toByteArray()
+        val scaled = Bitmap.createScaledBitmap(bmp, PREVIEW_W, PREVIEW_H, true)
+        val rgb = ByteArray(PREVIEW_W * PREVIEW_H * 3)
+        val pixels = IntArray(PREVIEW_W * PREVIEW_H)
+        scaled.getPixels(pixels, 0, PREVIEW_W, 0, 0, PREVIEW_W, PREVIEW_H)
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            rgb[i * 3] = ((c shr 16) and 0xFF).toByte()
+            rgb[i * 3 + 1] = ((c shr 8) and 0xFF).toByte()
+            rgb[i * 3 + 2] = (c and 0xFF).toByte()
+        }
+        return PhotoAttachment(
+            note = "$label (${jpegBytes.size / 1024} KB)",
+            jpegBytes = jpegBytes,
+            rgbWidth = PREVIEW_W,
+            rgbHeight = PREVIEW_H,
+            rgbPreviewBytes = rgb
+        )
+    }
+
+    internal data class VoiceCodecSpec(
+        val extension: String,
+        val outputFormat: Int,
+        val audioEncoder: Int,
+        val bitRateBps: Int,
+        val sampleRateHz: Int,
+        val channels: Int
+    )
+
+    private fun tryStartRecorder(spec: VoiceCodecSpec): Boolean {
+        val outFile = try {
+            File.createTempFile("sion_voice_", spec.extension, cacheDir)
+        } catch (_: Exception) {
+            return false
+        }
+        var recorder: MediaRecorder? = null
+        return try {
+            recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(this)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+            recorder.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(spec.outputFormat)
+                setAudioEncoder(spec.audioEncoder)
+                setAudioChannels(spec.channels)
+                setAudioSamplingRate(spec.sampleRateHz)
+                setAudioEncodingBitRate(spec.bitRateBps)
+                setMaxDuration(VOICE_MAX_DURATION_MS)
+                setOutputFile(outFile.absolutePath)
+                prepare()
+                start()
+            }
+            activeAudioFile = outFile
+            activeRecorder = recorder
+            true
+        } catch (_: Exception) {
+            try { recorder?.release() } catch (_: Exception) {}
+            outFile.delete()
+            false
+        }
+    }
+
+    @Synchronized
+    private fun startVoiceRecording(cb: (String) -> Unit) {
+        stopAndDeleteActiveRecorder()
+        val primary = selectVoiceCodec(Build.VERSION.SDK_INT, preferOpus = true)
+        if (tryStartRecorder(primary)) return
+        if (primary.outputFormat != MediaRecorder.OutputFormat.MPEG_4) {
+            val fallback = selectVoiceCodec(Build.VERSION.SDK_INT, preferOpus = false)
+            if (tryStartRecorder(fallback)) return
+        }
+        cb("Voice recorder unavailable on this device")
+    }
+
+    @Synchronized
+    private fun stopVoiceRecording(cb: (String) -> Unit) {
+        val recorder = activeRecorder
+        val audioFile = activeAudioFile
+        activeRecorder = null
+        activeAudioFile = null
+        try {
+            if (recorder == null) {
+                cb("Voice clip discarded (not recording)")
+                return
+            }
+            recorder.stop()
+            val kb = ((audioFile?.length() ?: 0L) / 1024L).coerceAtLeast(1L)
+            cb("Voice clip attached (${kb} KB)")
+        } catch (_: Exception) {
+            cb("Voice clip discarded (too short)")
+        } finally {
+            try { recorder?.release() } catch (_: Exception) {}
+            audioFile?.delete()
+        }
+    }
+
+    @Synchronized
+    private fun stopAndDeleteActiveRecorder() {
+        try { activeRecorder?.stop() } catch (_: Exception) {}
+        try { activeRecorder?.release() } catch (_: Exception) {}
+        activeRecorder = null
+        activeAudioFile?.delete()
+        activeAudioFile = null
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (::irohController.isInitialized) {
+            irohController.dispatchAppForegrounded()
+        }
+    }
+
+    override fun onStop() {
+        if (::irohController.isInitialized) {
+            irohController.dispatchAppBackgrounded()
+        }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (::irohController.isInitialized) {
+            irohController.destroyAsync()
+        }
+        stopAndDeleteActiveRecorder()
+        networkClient.disconnect()
+        mainScope.cancel()
+        ioScope.cancel()
+        super.onDestroy()
+    }
+}

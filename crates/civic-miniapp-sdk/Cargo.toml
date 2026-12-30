@@ -1,0 +1,20 @@
+[package]
+name = "civic-miniapp-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust sandboxed Mini-App manifest verifier (kind:33888), capability-gated JSON-RPC bridge router, and multi-store mobile build flavour compliance policy (UC-55B, UC-54)."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+k256.workspace = true
+hex.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+roxmltree.workspace = true

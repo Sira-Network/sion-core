@@ -1,0 +1,18 @@
+[package]
+name = "civic-async-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Shared bounded async HTTP/1.1 + HTTP/2 server runtime (tokio + hyper) enforcing concurrency semaphores, per-route body caps, duplicate sensitive-header rejection, timeouts, and graceful shutdown."
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+zeroize.workspace = true

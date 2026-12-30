@@ -1,0 +1,30 @@
+[package]
+name = "rss-activitypub-failure-syndicator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Automated press & opposition syndication service serving RSS 2.0 feeds, Section 6/4(1)(d) RTI PDFs, WebFinger, and HTTP-Signature signed W3C ActivityPub dossiers for breached Nostr kind:30880 civic tickets."
+
+[lints]
+workspace = true
+
+[dependencies]
+civic-async-http.workspace = true
+civic-types.workspace = true
+civic-legal-rti.workspace = true
+civic-ffi-core.workspace = true
+civic-crypto-frostr.workspace = true
+civic-accountability-engine.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+base64.workspace = true
+hex.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+k256.workspace = true
+rand_core.workspace = true
+getrandom.workspace = true
+rusqlite.workspace = true

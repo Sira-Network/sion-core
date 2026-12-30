@@ -1,0 +1,13 @@
+{
+  "title": "Nostr Civic Ward Accountability Network",
+  "description": "Zero-server ground-level civic accountability, statutory SLAs, and RTI network.",
+  "relays": [
+    "wss://relay.nosto.re",
+    "wss://strfry.civic-backbone.example"
+  ],
+  "servers": [
+    "https://blossom.civic-swarm.example",
+    "https://nostr.download"
+  ],
+  "fallback": "/index.html"
+}

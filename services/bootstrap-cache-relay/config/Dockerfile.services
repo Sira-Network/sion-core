@@ -1,0 +1,23 @@
+# Multi-stage services image for Debian/glibc hosts (`rss-activitypub-failure-syndicator`).
+# Note: `strfry-civic-policy` runs inside hardened Alpine `sion-strfry-relay:local` and is
+# compiled against Alpine musl (`rust:1.100.1-alpine3.24`) via `scripts/sion-ci-remote.sh`.
+FROM rust:1.100.1-trixie AS builder
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake perl pkg-config libclang-dev ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY . .
+RUN cargo build --release -p rss-activitypub-failure-syndicator --bin rss-activitypub-failure-syndicator \
+  && /src/target/release/rss-activitypub-failure-syndicator --self-check
+
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+LABEL buildplatform.project="sion" \
+      buildplatform.purpose="civic-services" \
+      buildplatform.created-by="antigravity"
+
+COPY --from=builder --chmod=755 /src/target/release/rss-activitypub-failure-syndicator /usr/local/bin/rss-activitypub-failure-syndicator
+USER nonroot:nonroot
+EXPOSE 8090
+ENTRYPOINT ["/usr/local/bin/rss-activitypub-failure-syndicator"]

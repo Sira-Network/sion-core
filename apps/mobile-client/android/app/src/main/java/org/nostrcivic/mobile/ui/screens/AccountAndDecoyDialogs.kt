@@ -1,0 +1,165 @@
+package org.nostrcivic.mobile.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import org.nostrcivic.mobile.generated.HorizonShapeTokens
+import org.nostrcivic.mobile.state.HorizonUiState
+import org.nostrcivic.mobile.ui.components.HorizonCard
+import org.nostrcivic.mobile.ui.theme.LocalHorizonColors
+
+@Composable
+fun AccountSafetyDialog(
+    state: HorizonUiState,
+    onSaveProfile: (String, String) -> Unit,
+    onSavePins: (String, String) -> Unit,
+    onLockNow: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val hc = LocalHorizonColors.current
+    var name by remember(state.displayName) { mutableStateOf(state.displayName) }
+    var handle by remember(state.handle) { mutableStateOf(state.handle) }
+    var primaryPin by remember { mutableStateOf("") }
+    var duressPin by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Your Profile & Safety Lock") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Display Name") }, singleLine = true)
+                OutlinedTextField(value = handle, onValueChange = { handle = it }, label = { Text("Handle") }, singleLine = true)
+                OutlinedButton(onClick = { onSaveProfile(name, handle) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Save Profile")
+                }
+                Text("Main PIN unlocks your account. Emergency Safety PIN wipes device data immediately and shows a harmless ledger.", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                OutlinedTextField(
+                    value = primaryPin,
+                    onValueChange = { primaryPin = it },
+                    label = { Text("Account PIN (4+ chars)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = duressPin,
+                    onValueChange = { duressPin = it },
+                    label = { Text("Emergency Safety PIN") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            onSavePins(primaryPin, duressPin)
+                            primaryPin = ""
+                            duressPin = ""
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Save PINs")
+                    }
+                    Button(
+                        onClick = onLockNow,
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Lock Now", color = Color.White) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
+}
+
+@Composable
+fun PinLockScreen(
+    errorBanner: String?,
+    onUnlock: (String) -> Unit
+) {
+    val hc = LocalHorizonColors.current
+    var pin by remember { mutableStateOf("") }
+    Column(
+        modifier = Modifier.fillMaxSize().background(hc.bg).padding(24.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        HorizonCard {
+            Text("Daily Household Ledger", style = MaterialTheme.typography.titleLarge, color = hc.text)
+            Text("Enter PIN to continue", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+            OutlinedTextField(
+                value = pin,
+                onValueChange = { pin = it },
+                modifier = Modifier.fillMaxWidth(),
+                visualTransformation = PasswordVisualTransformation(),
+                placeholder = { Text("PIN or passphrase") },
+                singleLine = true,
+                shape = RoundedCornerShape(HorizonShapeTokens.inputDp.dp)
+            )
+            if (!errorBanner.isNullOrBlank()) {
+                Text(errorBanner, color = hc.danger, style = MaterialTheme.typography.bodySmall)
+            }
+            Button(
+                onClick = { onUnlock(pin); pin = "" },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
+            ) { Text("Unlock", color = Color.White) }
+        }
+    }
+}
+
+/**
+ * Anti-coercion decoy screen: ZERO navigation tabs, ZERO hints of SiON.
+ */
+@Composable
+fun DecoyHouseholdLedgerScreen() {
+    val hc = LocalHorizonColors.current
+    val items = listOf(
+        "Rice & Wheat Flour (10 kg)" to "Rs 640",
+        "Milk & Dairy (Weekly)" to "Rs 490",
+        "Cooking Oil & Pulses" to "Rs 520",
+        "Fresh Vegetables & Fruits" to "Rs 380",
+        "Cooking Gas & Electricity" to "Rs 1,240"
+    )
+    Column(
+        modifier = Modifier.fillMaxSize().background(hc.bg).padding(24.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        HorizonCard {
+            Text("Daily Household Ledger", style = MaterialTheme.typography.titleLarge, color = hc.text)
+            Text("Monthly Grocery & Utility Estimate", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+            items.forEach { (label, cost) ->
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(label, style = MaterialTheme.typography.bodyMedium, color = hc.text)
+                    Text(cost, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = hc.text)
+                }
+            }
+        }
+    }
+}

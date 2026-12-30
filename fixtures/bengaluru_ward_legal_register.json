@@ -1,0 +1,70 @@
+{
+  "register_id": "legal-reg-in-ka-blr-v2",
+  "schema_version": "2.0.0",
+  "jurisdiction_scope": "IN-KA-BLR",
+  "maintainer_multisig_pubkeys": [],
+  "updated_at_utc": 1766030400,
+  "rules": [
+    {
+      "rule_id": "INFRA_SEWAGE_001",
+      "category_slug": "sewage_overflow",
+      "severity_weight": 5.0,
+      "constitutional_anchor": "Article 21 (Right to Life and Clean Environment)",
+      "statutory_acts": [
+        "Karnataka Sakala Services Act, 2011",
+        "Water (Prevention and Control of Pollution) Act, 1974"
+      ],
+      "responsible_entities": [
+        "BWSSB_Executive_Engineer",
+        "BBMP_Ward_Health_Officer"
+      ],
+      "sla_hours": 72,
+      "escalation_ladder": [
+        {
+          "level": 1,
+          "hours_past_sla": 0,
+          "target_designation": "Assistant_Executive_Engineer_Ward",
+          "trigger_press_and_opposition_feed": false
+        },
+        {
+          "level": 2,
+          "hours_past_sla": 48,
+          "target_designation": "Chief_Engineer_And_Ward_MLA",
+          "trigger_press_and_opposition_feed": true
+        },
+        {
+          "level": 3,
+          "hours_past_sla": 120,
+          "target_designation": "Karnataka_Lokayukta_And_Urban_DC",
+          "trigger_press_and_opposition_feed": true
+        }
+      ],
+      "auto_rti_template_id": "RTI_SEC6_SEC41D_SEWAGE_DELAY"
+    },
+    {
+      "rule_id": "INFRA_POTHOLE_002",
+      "category_slug": "dangerous_road_excavation",
+      "severity_weight": 4.0,
+      "constitutional_anchor": "Article 21 (Public Road Safety Duty of Care)",
+      "statutory_acts": [
+        "Bruhat Bengaluru Mahanagara Palike Act, 2020",
+        "Karnataka Sakala Services Act, 2011"
+      ],
+      "responsible_entities": [
+        "BBMP_Road_Infrastructure_AE",
+        "BWSSB_Pipeline_Restoration_Cell",
+        "BESCOM_Underground_Cable_Division"
+      ],
+      "sla_hours": 96,
+      "escalation_ladder": [
+        {
+          "level": 1,
+          "hours_past_sla": 24,
+          "target_designation": "BBMP_Zonal_Chief_Engineer",
+          "trigger_press_and_opposition_feed": true
+        }
+      ],
+      "auto_rti_template_id": "RTI_SEC6_ROAD_WORK_ORDER_AUDIT"
+    }
+  ]
+}

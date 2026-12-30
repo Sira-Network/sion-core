@@ -1,0 +1,15 @@
+# Standalone ESP32-S3 hardware target crate (requires `espup` xtensa toolchain + physical board).
+# Built & flashed via `../flash_esp32s3.sh`; intentionally excluded from host x86_64 workspace members.
+[package]
+name = "esp32s3-vmn-board"
+version = "2.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+esp32s3-in865-vmn = { path = "..", default-features = false, features = ["embedded-hal-bus"] }
+embedded-hal = "1.0.0"
+embedded-hal-bus = "0.2.0"
+esp-hal = { version = "0.23.1", features = ["esp32s3"] }
+esp-backtrace = { version = "0.15.0", features = ["esp32s3", "println", "panic-handler"] }
+esp-println = { version = "0.13.0", features = ["esp32s3"] }

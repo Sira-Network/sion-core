@@ -1,0 +1,7 @@
+bind_addr = "0.0.0.0:8090"
+public_base_url = "https://syndicator.civic-ward.example"
+nsite_verify_base_url = "https://civic.nsite.example"
+default_ward_id = "IN-KA-BLR-W148"
+ngo_proxy_name = "Bengaluru Civic Accountability Legal Clinic"
+ngo_registration_ref = "KA-TRUST-2024-8812"
+ngo_filing_address = "12 MG Road, Bengaluru 560001"

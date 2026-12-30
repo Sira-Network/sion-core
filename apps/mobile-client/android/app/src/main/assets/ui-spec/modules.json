@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "modules": [
+    {
+      "id": "social_feed",
+      "viewId": "feed",
+      "titleKey": "navFeed",
+      "subtitleKey": "appTagline",
+      "defaultEnabled": true,
+      "required": true,
+      "dockEligible": true,
+      "requiresMicroRelay": false,
+      "accentToken": "accent",
+      "badgeGlyph": "S"
+    },
+    {
+      "id": "explore",
+      "viewId": "explore",
+      "titleKey": "navExplore",
+      "subtitleKey": "trendingHeading",
+      "defaultEnabled": true,
+      "required": true,
+      "dockEligible": false,
+      "requiresMicroRelay": false,
+      "accentToken": "accent2",
+      "badgeGlyph": "E"
+    },
+    {
+      "id": "civic_fix",
+      "viewId": "civic-fix",
+      "titleKey": "civicAppName",
+      "subtitleKey": "civicAppSub",
+      "defaultEnabled": true,
+      "required": false,
+      "dockEligible": true,
+      "requiresMicroRelay": false,
+      "accentToken": "accent",
+      "badgeGlyph": "!"
+    },
+    {
+      "id": "private_chat",
+      "viewId": "chat",
+      "titleKey": "chatAppName",
+      "subtitleKey": "chatAppSub",
+      "defaultEnabled": true,
+      "required": false,
+      "dockEligible": true,
+      "requiresMicroRelay": false,
+      "accentToken": "accent2",
+      "badgeGlyph": "C"
+    },
+    {
+      "id": "polls",
+      "viewId": "polls",
+      "titleKey": "pollsAppName",
+      "subtitleKey": "pollsAppSub",
+      "defaultEnabled": true,
+      "required": false,
+      "dockEligible": true,
+      "requiresMicroRelay": false,
+      "accentToken": "green",
+      "badgeGlyph": "%"
+    },
+    {
+      "id": "bazaar",
+      "viewId": "bazaar",
+      "titleKey": "bazaarAppName",
+      "subtitleKey": "bazaarAppSub",
+      "defaultEnabled": true,
+      "required": false,
+      "dockEligible": true,
+      "requiresMicroRelay": false,
+      "accentToken": "amber",
+      "badgeGlyph": "B"
+    },
+    {
+      "id": "live_audio",
+      "viewId": "node",
+      "titleKey": "liveAudioTitle",
+      "subtitleKey": "liveAudioSub",
+      "defaultEnabled": true,
+      "required": false,
+      "dockEligible": false,
+      "requiresMicroRelay": false,
+      "accentToken": "accent",
+      "badgeGlyph": "A"
+    },
+    {
+      "id": "offline_gazette",
+      "viewId": "node",
+      "titleKey": "gazetteTitle",
+      "subtitleKey": "gazetteSub",
+      "defaultEnabled": true,
+      "required": false,
+      "dockEligible": false,
+      "requiresMicroRelay": false,
+      "accentToken": "green",
+      "badgeGlyph": "G"
+    },
+    {
+      "id": "mini_apps",
+      "viewId": "node",
+      "titleKey": "miniAppsTitle",
+      "subtitleKey": "miniAppsSub",
+      "defaultEnabled": false,
+      "required": false,
+      "dockEligible": false,
+      "requiresMicroRelay": false,
+      "accentToken": "accent2",
+      "badgeGlyph": "M"
+    },
+    {
+      "id": "phone_node",
+      "viewId": "node",
+      "titleKey": "nodeAppName",
+      "subtitleKey": "nodeAppSub",
+      "defaultEnabled": true,
+      "required": false,
+      "dockEligible": true,
+      "requiresMicroRelay": false,
+      "accentToken": "green",
+      "badgeGlyph": "N"
+    },
+    {
+      "id": "background_relay",
+      "viewId": "node",
+      "titleKey": "bgRelayTitle",
+      "subtitleKey": "bgRelaySub",
+      "defaultEnabled": false,
+      "required": false,
+      "dockEligible": false,
+      "requiresMicroRelay": true,
+      "accentToken": "amber",
+      "badgeGlyph": "R"
+    }
+  ]
+}

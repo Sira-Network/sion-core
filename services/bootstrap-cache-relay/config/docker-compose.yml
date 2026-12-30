@@ -1,0 +1,35 @@
+services:
+  civic-strfry-relay:
+    image: dockurr/strfry:latest
+    container_name: civic-strfry-relay
+    restart: unless-stopped
+    labels:
+      buildplatform.project: "sion"
+      buildplatform.purpose: "civic-relay"
+      buildplatform.created-by: "antigravity"
+    ports:
+      - "${SION_BIND_IP:-127.0.0.1}:7777:7777"
+    volumes:
+      - ./strfry.conf:/etc/strfry.conf:ro
+      - ./bin/strfry-civic-policy:/usr/local/bin/strfry-civic-policy:ro
+      - strfry_lmdb_data:/app/strfry-db
+
+  civic-failure-syndicator:
+    build:
+      context: ../../..
+      dockerfile: services/bootstrap-cache-relay/config/Dockerfile.services
+    image: sion-failure-syndicator:build
+    container_name: civic-failure-syndicator
+    command: ["/usr/local/bin/rss-activitypub-failure-syndicator"]
+    restart: unless-stopped
+    labels:
+      buildplatform.project: "sion"
+      buildplatform.purpose: "civic-failure-syndicator"
+      buildplatform.created-by: "antigravity"
+    environment:
+      SYNDICATOR_BIND_ADDR: "0.0.0.0:8090"
+    ports:
+      - "${SION_BIND_IP:-127.0.0.1}:8090:8090"
+
+volumes:
+  strfry_lmdb_data:

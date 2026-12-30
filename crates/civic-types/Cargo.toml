@@ -1,0 +1,22 @@
+[package]
+name = "civic-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Canonical Nostr event kinds, geohash 9-cell spatial rings, V2 accountability schemas, Merkle co-signs, LoRa IN865 frames, and ContextVM CEP-8/CEP-41 wire types."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+bitflags.workspace = true
+thiserror.workspace = true
+k256.workspace = true
+
+[dev-dependencies]
+rand_core.workspace = true

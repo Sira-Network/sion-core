@@ -1,0 +1,896 @@
+/**
+ * End-to-End Node Verification Suite for Module 10 (`apps/web-pwa-nsite`,
+ * `apps/vmn-captive-featurephone-ui`, and optional private portal suites).
+ */
+
+import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
+import { generateNip5aEventForSite } from "./build_nip5a_manifests.mjs";
+import { IsomorphicWebRuntime } from "../web-pwa-nsite/public/app.js";
+import { LANGUAGES, TRANSLATIONS } from "../web-pwa-nsite/public/i18n.js";
+import { INDIA_LOCATIONS, buildCustomWardRecord, isValidGeohash7 } from "../web-pwa-nsite/public/locations.js";
+import {
+  buildGroundIssueContent,
+  generateSecretKeyHex,
+  getPublicKeyHex,
+  sanitizeMediaDataUrl,
+  signNip01Event,
+  verifyNip01Event,
+} from "../web-pwa-nsite/public/nostr_crypto.js";
+import {
+  OpfsChunkStore,
+  RadioBridgeController,
+  WakeLockController,
+  crc16Ccitt,
+  kissDecodeFrame,
+  kissEncodeFrame,
+  runOnDeviceComputeTask,
+  sha256HexAsync,
+  validateRelayUrl,
+} from "../web-pwa-nsite/public/pwa_hardware.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+if (!globalThis.crypto) {
+  globalThis.crypto = webcrypto;
+}
+const vmnPortal = require("../vmn-captive-featurephone-ui/public/dpad_app.js");
+
+// 1. Verify NIP-5A Root (`kind: 15128`, NO d-tag) & Named (`kind: 35128`, valid d-tag, <150 KB VMN)
+const rootBuilt = generateNip5aEventForSite({
+  publicDir: path.resolve(__dirname, "../web-pwa-nsite/public"),
+  namedSiteDTag: null,
+  title: "Civic PWA",
+  description: "Root nsite",
+  servers: ["https://blossom.civic-swarm.example"],
+});
+assert.equal(rootBuilt.unsignedEvent.kind, 15128);
+assert.equal(rootBuilt.unsignedEvent.tags.some((t) => t[0] === "d"), false, "kind:15128 MUST NOT have d tag");
+assert.equal(rootBuilt.unsignedEvent.tags.some((t) => t[0] === "path" && t[1] === "/index.html"), true);
+
+const vmnBuilt = generateNip5aEventForSite({
+  publicDir: path.resolve(__dirname, "../vmn-captive-featurephone-ui/public"),
+  namedSiteDTag: "vmn",
+  title: "VMN Portal",
+  description: "Feature-phone captive UI",
+  servers: ["https://blossom.civic-swarm.example"],
+});
+assert.equal(vmnBuilt.unsignedEvent.kind, 35128);
+assert.ok(vmnBuilt.totalBytes < 150 * 1024, `VMN captive bundle ${vmnBuilt.totalBytes} B exceeded 150 KB budget!`);
+
+// 2. Verify Feature-Phone 52B summary budget (exact sync with Rust 198B header) & 23 languages
+assert.equal(vmnPortal.validateLoRa250Budget("School drain overflow"), true);
+assert.equal(vmnPortal.validateLoRa250Budget("X".repeat(52)), true);
+assert.equal(vmnPortal.validateLoRa250Budget("X".repeat(53)), false);
+assert.equal(vmnPortal.validateLoRa250Budget("X".repeat(61)), false);
+assert.equal(Object.keys(vmnPortal.I18N).length, 23, "Feature-phone UI must cover all 22 Scheduled Languages + English");
+const sms = vmnPortal.buildStructuredSmsPayload("IN-KA-BLR-W148", "INFRA_SEWAGE_001", "tdr1v9q", "School gate sewage");
+assert.equal(sms, "CIVIC2|IN-KA-BLR-W148|INFRA_SEWAGE_001|tdr1v9q|School gate sewage");
+
+
+// 4. Verify PWA IsomorphicWebRuntime <2s Vote, 9-Cell Dedup, Traveler Cross-Ward, Social Post & Duress Wipe
+const rt = new IsomorphicWebRuntime("IN-KA-BLR-W148", "tdr1v9q");
+rt.dispatch(JSON.stringify({ op: "provision_vault", primary_pin: "456789", duress_pin: "999000" }));
+const r1 = JSON.parse(
+  rt.dispatch(
+    JSON.stringify({
+      op: "submit_photo_report",
+      statutory_rule_id: "INFRA_SEWAGE_001",
+      title: "School drain",
+      summary: "Overflow",
+      geohash_7: "tdr1v9q",
+      rgb_preview_base64: "PREVIEW_HASH_001",
+    })
+  )
+);
+assert.equal(r1.action, "CREATED_CANONICAL_ISSUE");
+
+const rTravel = JSON.parse(
+  rt.dispatch(
+    JSON.stringify({
+      op: "submit_photo_report",
+      statutory_rule_id: "INFRA_POTHOLE_002",
+      ward_id: "IN-DL-NDL-W104",
+      reporter_role: "visitor",
+      title: "Karol Bagh road trench",
+      summary: "Reported while visiting Delhi",
+      geohash_7: "ttnfv2n",
+      rgb_preview_base64: "TRAVEL_HASH_002",
+    })
+  )
+);
+assert.equal(rTravel.action, "CREATED_CANONICAL_ISSUE");
+assert.equal(rt.issues[0].ward_id, "IN-DL-NDL-W104");
+assert.equal(rt.issues[0].reporter_role, "visitor");
+
+const socialOut = JSON.parse(
+  rt.dispatch(
+    JSON.stringify({
+      op: "publish_social_post",
+      ward_id: "IN-KA-BLR-W148",
+      reporter_role: "resident",
+      text: "Water supply restored on 12th Main!",
+    })
+  )
+);
+assert.equal(socialOut.post.kind, 1);
+
+const r2 = JSON.parse(
+  rt.dispatch(
+    JSON.stringify({
+      op: "submit_photo_report",
+      statutory_rule_id: "INFRA_SEWAGE_001",
+      title: "Same drain north cell",
+      summary: "Overflow",
+      geohash_7: "tdr1v9w",
+      rgb_preview_base64: "PREVIEW_HASH_001",
+    })
+  )
+);
+assert.equal(r2.action, "PROMPT_ONE_TAP_COSIGN");
+
+const rti = JSON.parse(
+  rt.dispatch(JSON.stringify({ op: "export_rti_and_syndication", issue_id: r1.created_issue_id }))
+);
+assert.ok(Buffer.from(rti.pdf_base64, "base64").toString("utf8").startsWith("%PDF-1.4"));
+
+const duress = JSON.parse(rt.dispatch(JSON.stringify({ op: "unlock_vault", pin: "999000" })));
+assert.equal(duress.mode, "DECOY_READ_ONLY");
+assert.equal(duress.primary_wiped, true);
+
+// 5. Verify Pure-JS BIP-340 Schnorr Sign/Verify + Tamper Rejection + GroundIssueRecord Builder
+const sk = generateSecretKeyHex();
+const pk = getPublicKeyHex(sk);
+const signedSocial = signNip01Event(sk, { kind: 1, tags: [["ward", "IN-KA-BLR-W148"]], content: "Hello neighbors!" });
+assert.equal(signedSocial.pubkey, pk);
+assert.equal(verifyNip01Event(signedSocial), true);
+
+// Tamper 1 char of content -> MUST fail
+assert.equal(verifyNip01Event({ ...signedSocial, content: "Hello neighbors?" }), false);
+// Flip 1 hex digit of signature -> MUST fail
+const badHex = signedSocial.sig[0] === "a" ? "b" : "a";
+assert.equal(verifyNip01Event({ ...signedSocial, sig: badHex + signedSocial.sig.slice(1) }), false);
+
+const groundRec = buildGroundIssueContent({
+  issueId: "issue-test-01",
+  wardId: "IN-MH-BOM-W098",
+  geohash7: "te7u15k",
+  ruleId: "INFRA_POTHOLE_002",
+  title: "Road cut near Bandra station",
+  summary: "Needs cones urgently",
+  createdAtUtc: 1766041200,
+  mediaSha256Hex: "aa".repeat(32),
+  pubkeyHex: pk,
+});
+assert.equal(groundRec.stage, "REPORTED");
+assert.equal(groundRec.geohash_7, "te7u15k");
+
+// 6. Verify XSS Media Allowlist (reject SVG/HTML/JS URIs, allow WebP & WebM)
+assert.equal(sanitizeMediaDataUrl("javascript:alert(1)"), null);
+assert.equal(sanitizeMediaDataUrl("data:image/svg+xml;base64,PHN2Zz4="), null);
+assert.equal(sanitizeMediaDataUrl("data:text/html;base64,PHNjcmlwdD4="), null);
+assert.ok(sanitizeMediaDataUrl("data:image/webp;base64,UklGRh4AAABXRUJQVlA4", "image"));
+assert.ok(sanitizeMediaDataUrl("data:audio/webm;base64,GkXfo59ChoEBQveBAULygQ==", "audio"));
+
+// 7. Verify All 23 Languages (22 Scheduled + English, RTL, complete keys) & All 36 Indian Regions
+assert.equal(LANGUAGES.length, 23, "Must define all 22 Scheduled Languages + English");
+const baseKeys = Object.keys(TRANSLATIONS["en-IN"]);
+for (const lang of LANGUAGES) {
+  assert.ok(TRANSLATIONS[lang.code], `Missing translation dict for ${lang.code}`);
+  for (const k of baseKeys) {
+    assert.ok(TRANSLATIONS[lang.code][k] && TRANSLATIONS[lang.code][k].length > 0, `Missing key ${k} in ${lang.code}`);
+  }
+}
+for (const rtlCode of ["ur-IN", "ks-IN", "sd-IN"]) {
+  assert.equal(LANGUAGES.find((l) => l.code === rtlCode).dir, "rtl");
+}
+
+assert.equal(INDIA_LOCATIONS.length, 36, "Must include all 28 States + 8 Union Territories");
+for (const st of INDIA_LOCATIONS) {
+  for (const city of st.cities) {
+    assert.equal(isValidGeohash7(city.defaultGeohash7), true, `Invalid default geohash for ${city.name}`);
+    for (const w of city.wards) {
+      assert.equal(isValidGeohash7(w.geohash7), true, `Invalid ward geohash for ${w.id}`);
+    }
+  }
+}
+const customVillage = buildCustomWardRecord("UP", "Sultanpur", "Station Road");
+assert.ok(customVillage.id.startsWith("IN-UP-"));
+assert.equal(isValidGeohash7(customVillage.geohash7), true);
+
+// 8. Verify Zero Forbidden Protocol Jargon on Visible Default UI Screens across HTML files & I18N
+const FORBIDDEN_JARGON = /\b(merkle|nip-\d+|nip\s+[a-z0-9]+|40\s*kb\s*webp|webp|nostr|cashu|frostr|nut-10|nut-11|strfry|geohash|dhash|kind:\s*\d+)\b/i;
+for (const relHtml of [
+  "../web-pwa-nsite/public/index.html",
+  "../vmn-captive-featurephone-ui/public/index.html",
+]) {
+  const htmlPath = path.resolve(__dirname, relHtml);
+  if (!fs.existsSync(htmlPath)) continue;
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const visibleOnly = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<details\s+class="tech-details">[\s\S]*?<\/details>/g, " ")
+    .replace(/<script[\s\S]*?<\/script>/g, " ")
+    .replace(/<[^>]+>/g, " ");
+  const match = visibleOnly.match(FORBIDDEN_JARGON);
+  assert.equal(match, null, `Found forbidden jargon '${match?.[0]}' in visible HTML of ${relHtml}`);
+}
+for (const lang of LANGUAGES) {
+  for (const [k, v] of Object.entries(TRANSLATIONS[lang.code])) {
+    const match = String(v).match(FORBIDDEN_JARGON);
+    assert.equal(match, null, `Found forbidden jargon '${match?.[0]}' in i18n ${lang.code}.${k}`);
+  }
+}
+
+// 9. SION Horizon Strict CSP, Social-First Isolation, & Mini-App Regression Checks
+{
+  const pwaHtmlPath = path.resolve(__dirname, "../web-pwa-nsite/public/index.html");
+  const pwaHtml = fs.readFileSync(pwaHtmlPath, "utf8");
+
+  // Strict CSP: zero inline scripts and zero inline on*= event handlers
+  const inlineScriptMatches = [...pwaHtml.matchAll(/<script\b([^>]*)>/gi)];
+  for (const m of inlineScriptMatches) {
+    assert.match(m[1], /\bsrc=/i, "Every <script> tag must use external src= for strict CSP");
+  }
+  assert.equal(/\son[a-z]+\s*=/i.test(pwaHtml), false, "Inline event handlers (on*=) are forbidden under strict CSP");
+
+  // Strict Mini-App isolation: #view-civic-fix starts hidden and owns #civic-report-form with location pickers
+  assert.match(pwaHtml, /<section\b[^>]*id="view-civic-fix"[^>]*\bhidden\b/i, "Civic Fix Mini-App must start hidden by default");
+  const socialFormMatch = pwaHtml.match(/<form\b[^>]*id="social-composer-form"[\s\S]*?<\/form>/i);
+  assert.ok(socialFormMatch, "#social-composer-form must exist");
+  assert.equal(/<select\b/i.test(socialFormMatch[0]), false, "Social composer must stay clean without location/category dropdowns");
+
+  const civicViewMatch = pwaHtml.match(/<section\b[^>]*id="view-civic-fix"[\s\S]*?<\/section>/i);
+  assert.ok(civicViewMatch, "#view-civic-fix section must exist");
+  for (const reqId of ["civic-report-form", "loc-state", "loc-city", "loc-ward"]) {
+    assert.ok(civicViewMatch[0].includes(`id="${reqId}"`), `Civic Fix view must contain #${reqId}`);
+  }
+
+  // Floating App Dock navigation buttons
+  const dockMatch = pwaHtml.match(/<nav\b[^>]*class="horizon-dock"[\s\S]*?<\/nav>/i);
+  assert.ok(dockMatch, ".horizon-dock must exist");
+  for (const viewName of ["feed", "civic-fix", "polls", "bazaar"]) {
+    assert.ok(dockMatch[0].includes(`data-view="${viewName}"`), `.horizon-dock must include data-view="${viewName}"`);
+  }
+
+  // Service worker & manifest freshness
+  const swJs = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/sw.js"), "utf8");
+  assert.match(swJs, /const\s+CACHE_NAME\s*=\s*"sion-web-v(1[6-9]|[2-9]\d)"/, "sw.js must bump CACHE_NAME to >= sion-web-v16");
+  assert.ok(pwaHtml.includes('id="edge-gallery-card"'), "index.html must include Google AI Edge Gallery card");
+  assert.ok(pwaHtml.includes('rel="noopener noreferrer"'), "external links must include rel=noopener noreferrer");
+  const hwJs = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/pwa_hardware.js"), "utf8");
+  assert.ok(hwJs.includes("export async function detectComputeCapabilityTier"), "pwa_hardware.js must export detectComputeCapabilityTier");
+  assert.ok(pwaHtml.includes('id="live-audio-card"'), "index.html must include Live Audio Rooms card");
+  assert.ok(pwaHtml.includes('id="lan-cluster-card"'), "index.html must include Home Wi-Fi Helper Cluster card");
+  assert.ok(pwaHtml.includes('id="miniapps-card"'), "index.html must include Community Mini-Apps card");
+  assert.ok(pwaHtml.includes(">Sponsored<"), "Local Bazaar must render non-removable Sponsored badge");
+  assert.ok(pwaHtml.includes('id="bazaar-live-list"'), "Local Bazaar must render live kind:30405 container");
+  assert.ok(pwaHtml.includes('id="age-gate-card"'), "index.html must include Age & Safety Check card");
+  assert.ok(!pwaHtml.includes('max="2026"'), "age birth year must not hardcode max=2026");
+  assert.ok(pwaHtml.includes('id="social-ai-flag"'), "index.html must include AI-generated checkbox");
+  const pwaAppSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/app.js"), "utf8");
+  assert.ok(pwaAppSrc.includes('surface_id: "horizon_pwa"'), "app.js analytics must send surface_id: horizon_pwa");
+  assert.equal(pwaAppSrc.includes('surface_id: "pwa"'), false, "app.js must not send deprecated surface_id: pwa");
+  assert.ok(pwaAppSrc.includes('setAttribute("sandbox", "allow-scripts")'), "Mini-App iframe must use sandbox=allow-scripts");
+  assert.equal(pwaAppSrc.includes("allow-same-origin"), false, "Mini-App iframe must never include allow-same-origin");
+  assert.equal(pwaAppSrc.includes("iframe.srcdoc"), false, "Mini-App iframe must use external src, not CSP-blocked srcdoc inline scripts");
+  const maHtml = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/miniapps/ward-water-tracker/index.html"), "utf8");
+  assert.match(maHtml, /<script\s+src="app\.js"/i, "Mini-App HTML must load external app.js");
+  const duressCallCount = (pwaAppSrc.match(/triggerDuressCleanup\(\);/g) || []).length;
+  assert.ok(duressCallCount >= 2, `both duress wipe paths must invoke triggerDuressCleanup() (got ${duressCallCount})`);
+  assert.ok(pwaAppSrc.includes('localStorage.removeItem("sion_age_tier_v1")'), "triggerDuressCleanup must clear sion_age_tier_v1");
+  assert.ok(swJs.includes("/wasm/civic_ffi_core_bg.wasm"), "sw.js must precache the WebAssembly engine");
+  assert.ok(swJs.includes("/pwa_frontier.js"), "sw.js must precache pwa_frontier.js");
+  assert.ok(swJs.includes('sion-outbox-sync'), "sw.js must handle sion-outbox-sync background sync");
+  assert.ok(swJs.includes('"/api/"'), "sw.js must skip caching /api/ endpoints");
+
+
+  // My Phone Node & Private Chat mini-apps: hidden by default, reachable from the dock, and every DOM id used by app.js exists.
+  assert.match(pwaHtml, /<section\b[^>]*id="view-node"[^>]*\bhidden\b/i, "My Phone Node view must start hidden");
+  assert.match(pwaHtml, /<section\b[^>]*id="view-chat"[^>]*\bhidden\b/i, "Private Chat view must start hidden");
+  assert.ok(dockMatch[0].includes('data-view="node"'), ".horizon-dock must include data-view=\"node\"");
+  assert.ok(dockMatch[0].includes('data-view="chat"'), ".horizon-dock must include data-view=\"chat\"");
+  const appJsSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/app.js"), "utf8");
+  const referencedIds = new Set([...appJsSrc.matchAll(/\$\("([a-zA-Z0-9_-]+)"\)/g)].map((m) => m[1]));
+  for (const id of referencedIds) {
+    assert.ok(pwaHtml.includes(`id="${id}"`), `app.js references #${id} but index.html does not define it`);
+  }
+
+  // CSP: WebAssembly allowed, JS eval / inline scripts still forbidden.
+  const csp = fs.readFileSync(path.resolve(__dirname, "../../deploy/docker/nginx-security-headers.conf"), "utf8");
+  assert.ok(csp.includes("script-src 'self' 'wasm-unsafe-eval';"), "CSP script-src must be 'self' 'wasm-unsafe-eval' only");
+  assert.equal(csp.split("script-src")[1].split(";")[0].includes("unsafe-inline"), false, "script-src must not allow unsafe-inline");
+
+  const appJs = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/app.js"), "utf8");
+  assert.equal(/\binnerHTML\b/.test(appJs), false, "app.js must never assign innerHTML");
+  const frontierJs = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/pwa_frontier.js"), "utf8");
+  assert.equal(/\binnerHTML\b/.test(frontierJs), false, "pwa_frontier.js must never assign innerHTML");
+  const dpadJs = fs.readFileSync(path.resolve(__dirname, "../vmn-captive-featurephone-ui/public/dpad_app.js"), "utf8");
+  assert.equal(/\binnerHTML\b/.test(dpadJs), false, "dpad_app.js must never assign innerHTML");
+}
+
+// 10. Real compiled Rust WebAssembly engine (all 13 phone-side crates) executed under Node
+{
+  const wasmDir = path.resolve(__dirname, "../web-pwa-nsite/public/wasm");
+  const jsPath = path.join(wasmDir, "civic_ffi_core.js");
+  const wasmPath = path.join(wasmDir, "civic_ffi_core_bg.wasm");
+  assert.ok(
+    fs.existsSync(jsPath) && fs.existsSync(wasmPath),
+    "WASM engine missing: build civic-ffi-core for wasm32-unknown-unknown"
+  );
+  const wasmBytes = fs.readFileSync(wasmPath);
+  assert.ok(wasmBytes.length < 4 * 1024 * 1024, "WASM engine must stay under 4 MB");
+  const mod = await import(pathToFileURL(jsPath).href);
+  mod.initSync({ module: wasmBytes });
+  const call = (client, cmd) => JSON.parse(client.dispatch(JSON.stringify(cmd)));
+  const NOW = 1_766_041_200;
+
+  const c1 = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  const diag = call(c1, { op: "run_self_diagnostics", now_utc: NOW });
+  const failing = diag.engines.filter((e) => !e.passed).map((e) => `${e.crate_name}: ${e.detail}`);
+  assert.deepEqual(failing, [], "all engines must pass on-device self-test");
+  assert.equal(diag.total_engines, 14);
+  assert.equal(diag.passed_engines, 14);
+  assert.equal(diag.all_passed, true);
+
+  // Endpoint validation fails closed.
+  assert.throws(() => call(c1, { op: "configure_endpoints", relay_url: "javascript:alert(1)", mint_url: null }));
+  call(c1, { op: "configure_endpoints", relay_url: "wss://relay.example.org/relay", mint_url: null });
+
+  // Vault: provision, persist, duress wipe, restart -> primary PIN permanently dead.
+  const t0 = performance.now();
+  call(c1, { op: "provision_vault", primary_pin: "492817", duress_pin: "911000" });
+  const provisionMs = performance.now() - t0;
+  const snap1 = call(c1, { op: "export_vault_snapshot" }).snapshot_json;
+  assert.ok(!snap1.includes("492817") && !snap1.includes("911000"), "snapshot must not contain PINs");
+
+  const c2 = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  call(c2, { op: "import_vault_snapshot", snapshot_json: snap1 });
+  const t1 = performance.now();
+  const primary = call(c2, { op: "unlock_vault", pin: "492817" });
+  const unlockMs = performance.now() - t1;
+  assert.equal(primary.mode, "PRIMARY_CITIZEN");
+  assert.ok(provisionMs + unlockMs < 3000, `vault KDF too slow: provision ${provisionMs | 0} ms + unlock ${unlockMs | 0} ms`);
+
+  // Engine-signed events must verify with the browser's own BIP-340 verifier (producer/consumer agree).
+  const vote = call(c2, { op: "cast_poll_vote", poll_event_id_hex: "aa".repeat(32), option_code: "opt1", now_utc: NOW }).signed_event;
+  assert.equal(verifyNip01Event(vote), true, "browser verifier must accept engine-signed events");
+
+  const c3 = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  call(c3, { op: "import_vault_snapshot", snapshot_json: snap1 });
+  const duress = call(c3, { op: "unlock_vault", pin: "911000" });
+  assert.equal(duress.mode, "DECOY_READ_ONLY");
+  assert.equal(duress.primary_wiped, true);
+  const snap2 = call(c3, { op: "export_vault_snapshot" }).snapshot_json;
+
+  const c4 = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  call(c4, { op: "import_vault_snapshot", snapshot_json: snap2 });
+  assert.throws(() => call(c4, { op: "unlock_vault", pin: "492817" }), "primary PIN must be dead after duress wipe");
+  assert.throws(() => call(c4, { op: "import_vault_snapshot", snapshot_json: "x".repeat(5 * 1024 * 1024) }));
+  // UI contract: the exact JSON shapes that app.js sends must be accepted by the engine.
+  const ui = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  const tick = call(ui, {
+    op: "tick_hardware_governor",
+    telemetry: {
+      sampled_at_utc: NOW,
+      battery_pct: 80,
+      is_charging: false,
+      thermal_celsius_tenths: 300,
+      swarm_ram_used_mb: 90,
+      storage_used_mb: 100,
+      link_type: "OfflineRadioOnly",
+      estimated_task_network_bytes: 0,
+    },
+  });
+  assert.equal(tick.active_transport_stage, 4, "offline must fall back to radio stage 4");
+  const hot = call(ui, { op: "tick_hardware_governor", telemetry: { sampled_at_utc: NOW + 5, battery_pct: 80, is_charging: false, thermal_celsius_tenths: 400, swarm_ram_used_mb: 90, storage_used_mb: 100, link_type: "WifiUnmetered", estimated_task_network_bytes: 0 } });
+  assert.equal(hot.paused_by_governor, true, "hot phone must pause");
+  call(ui, { op: "create_whistleblower_room", room_id: "ui-contract", now_utc: NOW });
+  const frame = call(ui, { op: "encrypt_marmot_message", room_id: "ui-contract", plaintext_utf8: "hello neighbours" });
+  assert.throws(() => call(ui, { op: "decrypt_marmot_message", room_id: "ui-contract", frame }), "replay must be rejected");
+  const audit = call(ui, { op: "audit_stage1_cache_censorship", suspect_endpoint_id: "stage1-swarm-cache", suspect_known_event_ids_hex: [], now_utc: NOW });
+  assert.equal(audit.censorship_confirmed, false);
+  const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.from([12, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.from([4, 0, 0, 0, 0x9d, 0x01, 0x2a, 0x00])]);
+  const rgb = Buffer.alloc(36 * 32 * 3);
+  for (let y = 0; y < 32; y++) for (let x = 0; x < 36; x++) { const d2 = (x - 18) ** 2 + (y - 16) ** 2; const v = d2 < 81 ? 35 + d2 : 180 + ((x * 5 + y * 9) % 30); const o = (y * 36 + x) * 3; rgb[o] = rgb[o + 1] = rgb[o + 2] = v; }
+  const photo = call(ui, { op: "submit_photo_report", statutory_rule_id: "INFRA_SEWAGE_001", title: "t", summary: "s", geohash_7: "tdr1v9q", raw_image_base64: webp.toString("base64"), rgb_width: 36, rgb_height: 32, rgb_preview_base64: rgb.toString("base64"), now_utc: NOW });
+  assert.equal(photo.action, "CREATED_CANONICAL_ISSUE");
+  const dup = call(ui, { op: "submit_photo_report", statutory_rule_id: "INFRA_SEWAGE_001", title: "t2", summary: "s2", geohash_7: "tdr1v9w", raw_image_base64: webp.toString("base64"), rgb_width: 36, rgb_height: 32, rgb_preview_base64: rgb.toString("base64"), now_utc: NOW + 10 });
+  assert.equal(dup.action, "PROMPT_ONE_TAP_COSIGN", "nearby duplicate must be caught");
+  const audioBytes = Buffer.from(Array.from({ length: 600 }, (_, i) => ((i * 97) % 251) | 0x80));
+  const voice = call(ui, { op: "submit_voice_report", bcp47_lang: "hi-IN", geohash_7: "tdr1v9q", duration_ms: 5000, audio_mime_type: "audio/webm", audio_base64: audioBytes.toString("base64"), transcript_hint: "मुख्य सड़क पर बड़ा गड्ढा है", now_utc: NOW + 20 });
+  assert.equal(voice.issue.statutory_rule_id, "INFRA_POTHOLE_002");
+
+  // 2-phone encrypted group chat (Marmot MLS invite -> join -> encrypt -> decrypt -> replay block)
+  const phoneA = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  const phoneB = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  const kpB = call(phoneB, { op: "create_marmot_key_package", now_utc: NOW });
+  call(phoneA, { op: "create_whistleblower_room", room_id: "ward-safe-chat", now_utc: NOW });
+  const inv = call(phoneA, { op: "invite_marmot_member", room_id: "ward-safe-chat", key_package_public_json: kpB.key_package_public_json, now_utc: NOW + 1 });
+  const joined = call(phoneB, { op: "join_marmot_room_from_welcome", welcome_frame: inv.welcome_frame });
+  assert.equal(joined.room_id, "ward-safe-chat");
+  assert.equal(joined.member_count, 2);
+  const msgAB = call(phoneA, { op: "encrypt_marmot_message", room_id: "ward-safe-chat", plaintext_utf8: "Meet at park gate 7pm" });
+  const decB = call(phoneB, { op: "decrypt_marmot_message", room_id: "ward-safe-chat", frame: msgAB });
+  assert.equal(decB.plaintext_utf8, "Meet at park gate 7pm");
+  assert.throws(() => call(phoneB, { op: "decrypt_marmot_message", room_id: "ward-safe-chat", frame: msgAB }));
+  const msgBA = call(phoneB, { op: "encrypt_marmot_message", room_id: "ward-safe-chat", plaintext_utf8: "On my way" });
+  const decA = call(phoneA, { op: "decrypt_marmot_message", room_id: "ward-safe-chat", frame: msgBA });
+  assert.equal(decA.plaintext_utf8, "On my way");
+
+  // Persistent duplicate-photo history across reload
+  const dedupIdx = call(ui, { op: "export_dedup_index" }).index_json;
+  const reloaded = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  assert.equal(call(reloaded, { op: "import_dedup_index", index_json: dedupIdx }).imported_count, 2);
+  const dupAfterReload = call(reloaded, { op: "submit_photo_report", statutory_rule_id: "INFRA_SEWAGE_001", title: "t3", summary: "s3", geohash_7: "tdr1v9w", raw_image_base64: webp.toString("base64"), rgb_width: 36, rgb_height: 32, rgb_preview_base64: rgb.toString("base64"), now_utc: NOW + 30 });
+  assert.equal(dupAfterReload.action, "PROMPT_ONE_TAP_COSIGN", "duplicate check must survive reload");
+
+  // Strong passphrase + remote Guardian vault leaves ZERO Share #2 in browser snapshot
+  const rem = call(reloaded, { op: "provision_vault_remote", primary_pin: "Morning-Park-Chai-2026-Strong!", duress_pin: "Quiet-Grocery-List-2026-Safe!" });
+  assert.equal(rem.enroll_sig_hex.length, 128, "enroll_sig_hex must be 64-byte BIP-340 proof-of-possession");
+  const share2Hex = Buffer.from(rem.cloud_share.secret_share_bytes).toString("hex");
+  const remSnap = call(reloaded, { op: "export_vault_snapshot" }).snapshot_json;
+  assert.equal(remSnap.includes(share2Hex), false, "Share #2 must never appear in browser snapshot");
+  assert.equal(JSON.parse(remSnap).frostr_cloud_share, null, "frostr_cloud_share must be null");
+
+  // Wave 1 WASM ops: statutory rule IDs, real Chaum-Pedersen DLEQ, NIP-44 v2 + NIP-17 gift wrap, ward CHI, decoy guards
+  for (const st of ["KA", "MH", "DL", "TN", "UP", "WB"]) {
+    const r = call(ui, { op: "resolve_statutory_rule_id", state_code: st, category: "pothole" });
+    assert.ok(r.rule_id && r.rule_id.length >= 6, `resolve_statutory_rule_id failed for ${st}`);
+  }
+  const dleqProof = call(ui, { op: "generate_residency_dleq_proof", ward_id: "IN-KA-BLR-W148", scope_id: "issue-wave1" });
+  assert.equal(dleqProof.ultraplonk_proof_hex.length, 1424, "ResidencyMerkleDleqProof must be 712 bytes (1424 hex chars)");
+  assert.notEqual(dleqProof.ultraplonk_proof_hex, "aa".repeat(64));
+
+  const peerA = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  const peerB = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+  const pkA = call(peerA, { op: "get_protocol_info" }).active_npub_hex;
+  const pkB = call(peerB, { op: "get_protocol_info" }).active_npub_hex;
+  const ct = call(peerA, { op: "nip44_encrypt", recipient_xonly_pk_hex: pkB, plaintext: "Wave 1 NIP-44 v2 encrypted hello" }).ciphertext_b64;
+  const pt = call(peerB, { op: "nip44_decrypt", sender_xonly_pk_hex: pkA, payload_b64: ct }).plaintext;
+  assert.equal(pt, "Wave 1 NIP-44 v2 encrypted hello");
+
+  const skA = "11".repeat(32);
+  const skB = "22".repeat(32);
+  const pubB = getPublicKeyHex(skB);
+  const pubA = getPublicKeyHex(skA);
+  const wrapped = call(peerA, { op: "nip17_wrap_dm", sender_sk_hex: skA, recipient_xonly_pk_hex: pubB, plaintext: "Secret NIP-17 DM", now_utc: NOW }).gift_wrap;
+  assert.equal(wrapped.kind, 1059);
+  assert.notEqual(wrapped.pubkey, pubA, "gift wrap must use ephemeral pubkey");
+  assert.equal(verifyNip01Event(wrapped), true, "gift wrap signature must verify");
+  const unwrapped = call(peerB, { op: "nip17_unwrap_dm", recipient_sk_hex: skB, gift_wrap: wrapped });
+  assert.equal(unwrapped.sender_pubkey_hex, pubA);
+  assert.equal(unwrapped.content, "Secret NIP-17 DM");
+
+  // DecoyReadOnly mode must fail closed on NIP-44, NIP-17, and DLEQ ops
+  assert.throws(() => call(c3, { op: "nip44_encrypt", recipient_xonly_pk_hex: pkB, plaintext: "blocked" }));
+  assert.throws(() => call(c3, { op: "nip17_wrap_dm", sender_sk_hex: skA, recipient_xonly_pk_hex: pubB, plaintext: "blocked", now_utc: NOW }));
+  assert.throws(() => call(c3, { op: "generate_residency_dleq_proof", ward_id: "IN-KA-BLR-W148", scope_id: "blocked" }));
+
+  const chi = call(ui, { op: "compute_ward_chi", ward_id: "IN-KA-BLR-W148", records: [], population_factor: 1.0, now_utc: NOW });
+  assert.ok(chi.scorecard && chi.scorecard.chi && typeof chi.scorecard.chi.chi_score === "number", "compute_ward_chi must return scorecard.chi.chi_score");
+
+  // Wave 2 WASM ops: SIRA consent gate, offline Vault 2 Edge MCP, shard audit, vault manifest
+  const defConsent = call(ui, { op: "get_sira_consent" }).config;
+  assert.equal(defConsent.public_scraper, false, "public_scraper must default OFF");
+  assert.throws(() => call(ui, { op: "sira_call_edge_mcp", tool_name: "get_person", params: {} }));
+  const gaz = call(ui, { op: "sira_call_edge_mcp", tool_name: "search_gazette_lite", params: { query: "DPDP" } }).result;
+  assert.ok(gaz.count >= 1, "starter offline gazette search must return hits");
+  const auditProof = call(ui, { op: "compute_shard_audit_proof", shard_base64: Buffer.from("shard-1").toString("base64"), nonce_hex: "42".repeat(32) }).proof_hex;
+  assert.equal(call(ui, { op: "verify_shard_audit_proof", shard_base64: Buffer.from("shard-1").toString("base64"), nonce_hex: "42".repeat(32), claimed_proof_hex: auditProof }).valid, true);
+  const v2Manifest = call(ui, { op: "publish_sira_vault_manifest", kind: 33886, vault_id: "v2-test", root_sha256_hex: "ab".repeat(32), shard_count: 35, now_utc: NOW }).signed_event;
+  assert.equal(v2Manifest.kind, 33886);
+  assert.equal(verifyNip01Event(v2Manifest), true);
+
+  console.log(`WASM engine OK (14/14 engines; vault provision ${provisionMs | 0} ms, unlock ${unlockMs | 0} ms)`);
+}
+
+// Wave 7 Self-Attack & Browser-Ceiling Verification (KISS LoRa, OPFS, Relay URLs, Compute Guard, NIP-5A)
+assert.equal(rootBuilt.unsignedEvent.tags.some((t) => t[0] === "path" && t[1] === "/pwa_hardware.js"), true, "NIP-5A root manifest must include /pwa_hardware.js");
+
+// Self-Attack #2: KISS LoRa bounds, escaping (0xC0/0xDB), CRC-16-CCITT, bit-flip, truncated escape
+assert.equal(crc16Ccitt(Buffer.from("123456789")), 0x29b1, "CRC-16-CCITT must match standard 0x29B1 vector");
+const beaconBytes = Buffer.from("CIVIC-IN865-SOLAR-VMN-BEACON");
+const specialBytes = Buffer.concat([Buffer.from([0xc0, 0x01, 0xdb, 0x02]), beaconBytes, Buffer.from([0xdb, 0xc0])]);
+const framedSpecial = kissEncodeFrame(specialBytes);
+assert.equal(framedSpecial[0], 0xc0);
+assert.equal(framedSpecial[1], 0x00);
+assert.equal(framedSpecial[framedSpecial.length - 1], 0xc0);
+assert.deepEqual(Buffer.from(kissDecodeFrame(framedSpecial)), specialBytes);
+assert.throws(() => kissEncodeFrame(new Uint8Array(251)), /out of bounds/, "251 B LoRa payload must reject");
+assert.throws(() => kissEncodeFrame(new Uint8Array(0)), /out of bounds/, "empty LoRa payload must reject");
+const flipped = new Uint8Array(framedSpecial);
+flipped[Math.floor(flipped.length / 2)] ^= 0x01;
+assert.throws(() => kissDecodeFrame(flipped), /CRC-16|escape|header/, "1-bit flip must fail KISS decode");
+assert.throws(() => kissDecodeFrame(new Uint8Array([0xc0, 0x00, 0x01, 0x02, 0xdb, 0xc0])), /Truncated/, "truncated 0xDB escape must fail");
+
+// Self-Attack #1: OPFS traversal, SHA-256 mismatch on put, tamper detection & eviction on get, LRU cap
+const chunkStore = new OpfsChunkStore({ maxChunks: 2 });
+const chunkA = Buffer.from("public-gazette-chunk-A");
+const shaA = await sha256HexAsync(chunkA);
+await assert.rejects(() => chunkStore.put("../evil", chunkA), /SHA-256/);
+await assert.rejects(() => chunkStore.put(shaA, Buffer.from("wrong-bytes")), /mismatch/);
+await chunkStore.put(shaA, chunkA);
+assert.deepEqual(Buffer.from(await chunkStore.get(shaA)), chunkA);
+chunkStore.memory.get(shaA)[0] ^= 0xff; // simulate on-disk tampering
+await assert.rejects(() => chunkStore.get(shaA), /integrity failure/);
+assert.equal(await chunkStore.get(shaA), null, "tampered chunk must be evicted");
+const c1 = Buffer.from("c1"); const c2 = Buffer.from("c2"); const c3 = Buffer.from("c3");
+await chunkStore.put(await sha256HexAsync(c1), c1);
+await chunkStore.put(await sha256HexAsync(c2), c2);
+await chunkStore.put(await sha256HexAsync(c3), c3);
+assert.equal(chunkStore.stats().chunks, 2, "OPFS LRU must evict oldest entry above maxChunks");
+assert.equal(await chunkStore.get(await sha256HexAsync(c1)), null, "oldest chunk must be evicted");
+await chunkStore.wipeAll();
+assert.equal(chunkStore.stats().chunks, 0, "wipeAll must clear all chunks");
+
+// Self-Attack #3: Relay URL SSRF / downgrade / credentials / minor lock (fail-closed defaults)
+assert.throws(() => validateRelayUrl("wss://relay.example.org/"), /18\+|locked|verified/, "omitted isMinor must fail closed");
+assert.equal(validateRelayUrl("wss://relay.example.org/", { isMinor: false }), "wss://relay.example.org");
+assert.equal(validateRelayUrl("ws://127.0.0.1:7777", { isMinor: false, expectedProtocol: "ws:" }), "ws://127.0.0.1:7777");
+assert.throws(() => validateRelayUrl("javascript:alert(1)", { isMinor: false }));
+assert.throws(() => validateRelayUrl("http://x.test", { isMinor: false }));
+assert.throws(() => validateRelayUrl("ws://evil.test/relay", { isMinor: false }));
+assert.throws(() => validateRelayUrl("wss://user:pass@relay.test", { isMinor: false }));
+assert.throws(() => validateRelayUrl("wss://:@relay.test", { isMinor: false }), /credentials/);
+assert.throws(() => validateRelayUrl("wss://relay.example.", { isMinor: false }), /trailing dot/);
+assert.throws(() => validateRelayUrl("wss://169.254.169.254/relay", { isMinor: false }), /public DNS/);
+assert.throws(() => validateRelayUrl("wss://10.0.0.1/relay", { isMinor: false }), /public DNS/);
+assert.throws(() => validateRelayUrl("wss://1.1.1.1/relay", { isMinor: false }), /public DNS/);
+assert.throws(() => validateRelayUrl("wss://[::ffff:127.0.0.1]/relay", { isMinor: false }), /public DNS/);
+assert.throws(() => validateRelayUrl("wss://[::ffff:169.254.169.254]/relay", { isMinor: false }), /public DNS/);
+assert.throws(() => validateRelayUrl("wss://[::ffff:10.0.0.1]/relay", { isMinor: false }), /public DNS/);
+assert.throws(() => validateRelayUrl("wss://[fe90::1]/relay", { isMinor: false }), /public DNS/);
+assert.throws(() => validateRelayUrl("wss://relay.local/relay", { isMinor: false }), /public DNS/);
+assert.throws(() => validateRelayUrl("ws://127.0.0.1:8080/relay", { isMinor: true, originHost: "127.0.0.1:8080", expectedProtocol: "wss:" }), /scheme/);
+assert.throws(() => validateRelayUrl("wss://127.0.0.1:8080/not-relay?x=1", { isMinor: true, originHost: "127.0.0.1:8080", expectedProtocol: "wss:" }), /Only the origin/);
+assert.throws(() => validateRelayUrl("wss://relay.example", { isMinor: true, originHost: "203.0.113.10:8443", expectedProtocol: "wss:" }));
+assert.equal(validateRelayUrl("wss://203.0.113.10:8443/relay", { isMinor: true, originHost: "203.0.113.10:8443", expectedProtocol: "wss:" }), "wss://203.0.113.10:8443/relay");
+
+// R373 Round 2 Regression: OpfsChunkStore reload hydration + wipeAll() clears persisted entries
+{
+  const fakeDisk = new Map();
+  const makeMockDir = () => ({
+    async getFileHandle(name, { create } = {}) {
+      if (!fakeDisk.has(name)) {
+        if (!create) throw new Error("NotFound");
+        fakeDisk.set(name, new Uint8Array());
+      }
+      return {
+        async createWritable() {
+          let buf = new Uint8Array();
+          return {
+            async write(d) { buf = new Uint8Array(d); },
+            async close() { fakeDisk.set(name, buf); },
+            async abort() {},
+          };
+        },
+        async getFile() {
+          const data = fakeDisk.get(name);
+          return { size: data.byteLength, async arrayBuffer() { return data.slice().buffer; } };
+        },
+      };
+    },
+    async removeEntry(name) { fakeDisk.delete(name); },
+    async *entries() {
+      for (const [k, v] of fakeDisk.entries()) {
+        yield [k, { async getFile() { return { size: v.byteLength }; } }];
+      }
+    },
+    async *keys() { for (const k of fakeDisk.keys()) yield k; },
+  });
+  const s1 = new OpfsChunkStore({ rootDir: makeMockDir(), maxChunks: 2 });
+  const payload = Buffer.from("persist-across-reload");
+  const pSha = await sha256HexAsync(payload);
+  await s1.put(pSha, payload);
+  assert.equal(fakeDisk.size, 1);
+  const s2 = new OpfsChunkStore({ rootDir: makeMockDir(), maxChunks: 2 });
+  await s2.wipeAll();
+  assert.equal(fakeDisk.size, 0, "wipeAll after reload must delete persisted OPFS entries");
+}
+
+// Self-Attack #4: On-device compute privacy, strict booleans, toJSON TOCTOU, decoy & size bounds
+await assert.rejects(() => runOnDeviceComputeTask({ classification: "PrivateUserData", items: ["x"], consentEnabled: true, decoyMode: false }));
+await assert.rejects(() => runOnDeviceComputeTask({ classification: "PublicPublishedVerified", items: ["x"], consentEnabled: true, decoyMode: true }));
+await assert.rejects(() => runOnDeviceComputeTask({ classification: "PublicPublishedVerified", items: ["x"], consentEnabled: true })); // omitted decoyMode
+await assert.rejects(() => runOnDeviceComputeTask({ classification: "PublicPublishedVerified", items: ["x"], consentEnabled: "false", decoyMode: false })); // string truthy
+await assert.rejects(() => runOnDeviceComputeTask({ classification: "PublicPublishedVerified", items: ["x"], consentEnabled: false, decoyMode: false }));
+await assert.rejects(() => runOnDeviceComputeTask({ classification: "PublicPublishedVerified", items: ["A".repeat(70000)], consentEnabled: true, decoyMode: false }));
+let toJsonCalls = 0;
+const toctouItem = { toJSON() { toJsonCalls += 1; return toJsonCalls === 1 ? "ok" : "X".repeat(100_000); } };
+await runOnDeviceComputeTask({ classification: "PublicPublishedVerified", items: [toctouItem], consentEnabled: true, decoyMode: false });
+assert.equal(toJsonCalls, 1, "items must be serialized exactly once to prevent toJSON TOCTOU");
+const computeOut = await runOnDeviceComputeTask({
+  classification: "PublicPublishedVerified",
+  items: ["DPDP summary", "RTI guide"],
+  consentEnabled: true,
+  decoyMode: false,
+});
+assert.equal(computeOut.processedCount, 2);
+assert.match(computeOut.digestHex, /^[0-9a-f]{64}$/);
+
+// R373 Round 2 Regression: RadioBridgeController overflow discard & listener error isolation
+{
+  const rb = new RadioBridgeController();
+  let got = 0;
+  rb.onFrame(() => { got += 1; });
+  const tail = kissEncodeFrame(Buffer.from("HI"));
+  rb._emitBytes(new Uint8Array([...new Array(521).fill(0x41), ...tail.slice(1)]));
+  assert.equal(got, 0, "overflow tail without leading FEND must be discarded");
+  rb._emitBytes(tail);
+  assert.equal(got, 1, "next valid framed packet after FEND must decode");
+
+  let secondCalled = false;
+  const rb2 = new RadioBridgeController();
+  rb2.onFrame(() => { throw new Error("boom"); });
+  rb2.onFrame(() => { secondCalled = true; });
+  rb2._emitBytes(tail);
+  assert.equal(secondCalled, true, "throwing listener must not suppress subsequent listeners");
+}
+
+// R373 Round 2 Regression: WakeLockController disable() race releases pending sentinel
+{
+  const origNav = globalThis.navigator;
+  let released = false;
+  let resolveReq;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      wakeLock: {
+        request: () => new Promise((res) => { resolveReq = res; }),
+      },
+    },
+  });
+  try {
+    const wl = new WakeLockController();
+    const p = wl.enable();
+    await wl.disable();
+    resolveReq({ released: false, addEventListener() {}, async release() { released = true; } });
+    await p;
+    assert.equal(released, true, "pending sentinel resolved after disable() must be released");
+    assert.equal(wl.sentinel, null);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
+  }
+}
+console.log(`Wave 7 browser-ceiling OK (KISS/CRC-16, OPFS tamper+reload+LRU, Relay URLs, Compute guard, Radio overflow, WakeLock race via ${computeOut.backend})`);
+
+// Verify sw.js bumped to sion-web-v16 and caches pwa_hardware.js & horizon_spec.js, plus zero unsafe DOM sinks
+const swSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/sw.js"), "utf8");
+assert.ok(/const\s+CACHE_NAME\s*=\s*"sion-web-v(1[6-9]|[2-9]\d)"/.test(swSrc) && swSrc.includes('"/pwa_hardware.js"') && swSrc.includes('"/horizon_spec.js"') && swSrc.includes('periodicsync'), "sw.js must be >= v16 with pwa_hardware.js, horizon_spec.js & periodicsync");
+const unsafeDomRe = /(\.innerHTML|\bouterHTML\b|insertAdjacentHTML|document\.write)/;
+const appSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/app.js"), "utf8");
+assert.equal(unsafeDomRe.test(appSrc), false, "app.js must never use unsafe DOM sinks");
+const horizonSpecSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/horizon_spec.js"), "utf8");
+assert.equal(unsafeDomRe.test(horizonSpecSrc), false, "horizon_spec.js must never use unsafe DOM sinks");
+
+// Verify shared/ui-spec/ parity with generated horizon_spec.js
+const horizonSpec = await import("../web-pwa-nsite/public/horizon_spec.js");
+const specTokens = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../shared/ui-spec/tokens.json"), "utf8"));
+const specModules = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../shared/ui-spec/modules.json"), "utf8")).modules;
+const specScreens = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../shared/ui-spec/screens.json"), "utf8")).screens;
+assert.deepEqual(horizonSpec.HORIZON_TOKENS, specTokens, "horizon_spec.js tokens drifted from shared/ui-spec/tokens.json");
+assert.deepEqual(horizonSpec.HORIZON_MODULES, specModules, "horizon_spec.js modules drifted from shared/ui-spec/modules.json");
+assert.deepEqual(horizonSpec.HORIZON_SCREENS, specScreens, "horizon_spec.js screens drifted from shared/ui-spec/screens.json");
+assert.ok(horizonSpec.HORIZON_MODULES.some((m) => m.id === "social_feed" && m.required === true));
+assert.ok(horizonSpec.HORIZON_MODULES.some((m) => m.id === "background_relay" && m.requiresMicroRelay === true && m.defaultEnabled === false));
+
+// Wave 21 (#87 + #83): Undo Repost, 5 Constructive Civic Reactions across all 23 languages, and 16 kbps Opus
+const requiredReactionKeys = ["undoRepostBtn", "reactSupport", "reactImpact", "reactUrgent", "reactHelpful", "reactCare"];
+for (const lang of LANGUAGES) {
+  for (const key of requiredReactionKeys) {
+    assert.ok(
+      typeof TRANSLATIONS[lang.code]?.[key] === "string" && TRANSLATIONS[lang.code][key].trim().length > 0,
+      `Missing i18n key ${lang.code}.${key}`
+    );
+  }
+}
+assert.ok(appSrc.includes("CIVIC_REACTIONS") && appSrc.includes("parseCivicReactionFromEvent"), "app.js missing 5 civic reactions allowlist");
+assert.ok(appSrc.includes("undoRepostBtn") && appSrc.includes("repostEventIds"), "app.js missing Undo Repost");
+assert.ok(appSrc.includes("audioBitsPerSecond: 16000") && appSrc.includes("audio/ogg;codecs=opus"), "app.js missing 16 kbps Opus capture");
+assert.equal(appSrc.includes("😡"), false, "app.js must never ship rage-bait angry reaction");
+
+// Wave 22 (#77 + #78 + #80): Earnings Advisor, Pricing Epoch, Egress Offload & 8 Anti-Sybil Switches
+const pwaHtmlSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/index.html"), "utf8");
+assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("capped_4g") && appSrc.includes("wireEarningsAdvisor"), "PWA missing Earnings Advisor & Capped-4G guard");
+
+// Wave 27 (#96): OpfsFeedIndex 2,000-post offline search benchmark & duress wipe
+{
+  const { OpfsFeedIndex } = await import("../web-pwa-nsite/public/pwa_hardware.js");
+  const idx = new OpfsFeedIndex({ maxPosts: 5000, flushBatchSize: 64, flushIntervalMs: 30000 });
+  const rawList = [];
+  for (let i = 0; i < 2000; i++) {
+    const special = i % 100 === 42;
+    const rec = {
+      id: `ev-${String(i).padStart(4, "0")}`,
+      createdAt: 1800000000 + i,
+      text: special ? `Transformer outage reported near ward ${i}` : `Routine streetlight note ${i}`,
+      tags: special ? "IN-KA-BLR-W042 civic" : "IN-MH-MUM-W011 civic",
+    };
+    idx.upsert(rec);
+    rawList.push(rec);
+  }
+  const tIdx0 = performance.now();
+  const idxHits = idx.search("transformer IN-KA-BLR-W042", 50);
+  const idxMs = performance.now() - tIdx0;
+  const tLin0 = performance.now();
+  const linHits = rawList.filter((r) => `${r.text} ${r.tags}`.toLowerCase().includes("transformer") && `${r.text} ${r.tags}`.toLowerCase().includes("in-ka-blr-w042"));
+  const linMs = performance.now() - tLin0;
+  assert.equal(idxHits.length, 20);
+  assert.equal(linHits.length, 20);
+  assert.ok(idxMs < 15, `OpfsFeedIndex search too slow: ${idxMs.toFixed(2)} ms`);
+  console.log(`BENCH_PWA_OPFS_INDEX_2000: indexed=${idxMs.toFixed(3)}ms linear=${linMs.toFixed(3)}ms hits=${idxHits.length}`);
+  // R373 Round 1 regressions: NaN bounds, Devanagari UTF-8 quota, Indic tokenization, 4096-char tags
+  const nanIdx = new OpfsFeedIndex({ maxPosts: NaN, maxBytes: NaN });
+  assert.equal(nanIdx.maxPosts, 5000);
+  assert.equal(nanIdx.maxBytes, 16 * 1024 * 1024);
+  const quotaIdx = new OpfsFeedIndex({ maxPosts: 10, maxBytes: 4096 });
+  quotaIdx.upsert({ id: "ind1", createdAt: 1, text: "सड़क".repeat(400), tags: "IN-DL-W001" });
+  await assert.rejects(() => quotaIdx.flushIfDue(true), /UTF-8 byte quota/);
+  const longIdx = new OpfsFeedIndex();
+  longIdx.upsert({ id: "long1", createdAt: 1, text: "a".repeat(4096), tags: "ward42tag बेंगलुरु" });
+  assert.equal(longIdx.search("ward42tag", 10).length, 1);
+  assert.equal(longIdx.search("बेंगलुरु", 10).length, 1);
+  // Regression test: wipeAll() racing with suspended writable.close() leaves zero files behind
+  {
+    const prevNav = globalThis.navigator;
+    const files = new Map();
+    let releaseClose;
+    let closeEntered;
+    const closeReady = new Promise((r) => { closeEntered = r; });
+    const mockRoot = {
+      async getFileHandle(name) {
+        let pending = "";
+        return {
+          async createWritable() {
+            return {
+              async write(data) { pending = data; },
+              async abort() { pending = ""; },
+              async close() {
+                closeEntered();
+                await new Promise((r) => { releaseClose = r; });
+                files.set(name, pending);
+              },
+            };
+          },
+        };
+      },
+      async removeEntry(name) { files.delete(name); },
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { storage: { getDirectory: async () => mockRoot } },
+    });
+    try {
+      const raceIdx = new OpfsFeedIndex();
+      raceIdx.upsert({ id: "prewipe", createdAt: 1, text: "PRE-WIPE-DATA", tags: "" });
+      const flushP = raceIdx.flushIfDue(true);
+      await closeReady;
+      const wipeP = raceIdx.wipeAll();
+      releaseClose();
+      const [flushRes] = await Promise.all([flushP, wipeP]);
+      assert.equal(flushRes, false, "flush interrupted by wipeAll must return false");
+      assert.equal(files.size, 0, `duress wipeAll left pre-wipe file behind: ${[...files.keys()]}`);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNav });
+    }
+  }
+  await idx.wipeAll();
+  assert.equal(idx.search("transformer", 50).length, 0);
+}
+
+// Wave 30 (#101): PasskeyPrfVault round-trip, tamper reject, all-zero PRF reject, unsupported fallback
+{
+  const { PasskeyPrfVault } = await import("../web-pwa-nsite/public/pwa_hardware.js");
+  const prevNav = globalThis.navigator;
+  const fakePrf = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) fakePrf[i] = (i * 13 + 5) & 0xff;
+  const fakeRawId = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  let mode = "ok";
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      credentials: {
+        async create() {
+          if (mode === "no_prf") return { rawId: fakeRawId.buffer, getClientExtensionResults: () => ({}) };
+          if (mode === "zero_prf") return { rawId: fakeRawId.buffer, getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(32).buffer } } }) };
+          return { rawId: fakeRawId.buffer, getClientExtensionResults: () => ({ prf: { results: { first: fakePrf.slice().buffer } } }) };
+        },
+        async get() {
+          if (mode === "no_prf") return { getClientExtensionResults: () => ({}) };
+          return { getClientExtensionResults: () => ({ prf: { results: { first: fakePrf.slice().buffer } } }) };
+        },
+      },
+    },
+  });
+  try {
+    const t0 = performance.now();
+    const secret = new TextEncoder().encode("sion-pwa-frostr-share-1");
+    const enrolled = await PasskeyPrfVault.enrollAndWrap(secret, "sion.sira.org", "asha");
+    assert.equal(enrolled.ok, true);
+    const unlocked = await PasskeyPrfVault.unlockAndUnwrap(enrolled.wrapped, "sion.sira.org");
+    assert.equal(unlocked.ok, true);
+    assert.equal(new TextDecoder().decode(unlocked.plaintext), "sion-pwa-frostr-share-1");
+    console.log(`BENCH_PASSKEY_PRF_ROUNDTRIP_MS: ${(performance.now() - t0).toFixed(2)}ms`);
+
+    // Wrong rpId (AAD mismatch) -> fallback required
+    const wrongRp = await PasskeyPrfVault.unlockAndUnwrap(enrolled.wrapped, "evil.example");
+    assert.equal(wrongRp.ok, false);
+    assert.equal(wrongRp.fallbackRequired, "pin_or_guardian");
+
+    // 1-byte tamper in ciphertext, iv, and salt -> fallback required
+    const flipFirstByteB64 = (b64) => {
+      const b = Buffer.from(b64, "base64url");
+      b[0] ^= 0x01;
+      return b.toString("base64url");
+    };
+    assert.equal((await PasskeyPrfVault.unlockAndUnwrap({ ...enrolled.wrapped, ciphertextB64: flipFirstByteB64(enrolled.wrapped.ciphertextB64) }, "sion.sira.org")).ok, false);
+    assert.equal((await PasskeyPrfVault.unlockAndUnwrap({ ...enrolled.wrapped, ivB64: flipFirstByteB64(enrolled.wrapped.ivB64) }, "sion.sira.org")).ok, false);
+    assert.equal((await PasskeyPrfVault.unlockAndUnwrap({ ...enrolled.wrapped, saltB64: flipFirstByteB64(enrolled.wrapped.saltB64) }, "sion.sira.org")).ok, false);
+
+    // Corrupt base64url ("%%%") rejected without throwing
+    const badB64 = await PasskeyPrfVault.unlockAndUnwrap({ ...enrolled.wrapped, ciphertextB64: "%%%" }, "sion.sira.org");
+    assert.equal(badB64.ok, false);
+    assert.equal(badB64.fallbackRequired, "pin_or_guardian");
+
+    // rpId containing delimiter "|" rejected
+    const pipedEnroll = await PasskeyPrfVault.enrollAndWrap(secret, "sion.sira.org|evil", "asha");
+    assert.equal(pipedEnroll.ok, false);
+    assert.equal(pipedEnroll.reason, "invalid_rp_id");
+    const pipedUnlock = await PasskeyPrfVault.unlockAndUnwrap(enrolled.wrapped, "sion.sira.org|evil");
+    assert.equal(pipedUnlock.ok, false);
+    assert.equal(pipedUnlock.reason, "invalid_metadata");
+
+    // Short PRF (<32 bytes) rejected
+    mode = "short_prf";
+    const origCreate = globalThis.navigator.credentials.create;
+    globalThis.navigator.credentials.create = async () => ({
+      rawId: fakeRawId.buffer,
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(16).fill(7).buffer } } }),
+    });
+    const shortRes = await PasskeyPrfVault.enrollAndWrap(secret, "sion.sira.org", "asha");
+    globalThis.navigator.credentials.create = origCreate;
+    assert.equal(shortRes.ok, false);
+    assert.equal(shortRes.fallbackRequired, "pin_or_guardian");
+
+    // All-zero PRF rejected
+    mode = "zero_prf";
+    const zeroRes = await PasskeyPrfVault.enrollAndWrap(secret, "sion.sira.org", "asha");
+    assert.equal(zeroRes.ok, false);
+    assert.equal(zeroRes.fallbackRequired, "pin_or_guardian");
+
+    // Missing PRF extension falls back cleanly to PIN/Guardian
+    mode = "no_prf";
+    const noPrf = await PasskeyPrfVault.enrollAndWrap(secret, "sion.sira.org", "asha");
+    assert.equal(noPrf.ok, false);
+    assert.equal(noPrf.fallbackRequired, "pin_or_guardian");
+
+    // Unavailable WebAuthn falls back cleanly
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: {} });
+    const unavail = await PasskeyPrfVault.enrollAndWrap(secret, "sion.sira.org", "asha");
+    assert.equal(unavail.ok, false);
+    assert.equal(unavail.reason, "webauthn_unavailable");
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNav });
+  }
+}
+
+// #92: Verify trust_config.js exposes a valid public Ed25519 SPKI key loaded before pwa_frontier.js
+{
+  const trustCfgSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/trust_config.js"), "utf8");
+  const keyMatch = trustCfgSrc.match(/window\.__SION_TRUST_PUBKEY_SPKI_B64__\s*=\s*"([A-Za-z0-9+/=]+)"/);
+  assert.ok(keyMatch, "trust_config.js must define window.__SION_TRUST_PUBKEY_SPKI_B64__");
+  const spkiBytes = Buffer.from(keyMatch[1], "base64");
+  assert.equal(spkiBytes.length, 44, "Ed25519 SPKI DER key must be 44 bytes");
+  await globalThis.crypto.subtle.importKey("spki", spkiBytes, { name: "Ed25519" }, false, ["verify"]);
+  const idxTrust = pwaHtmlSrc.indexOf('src="trust_config.js"');
+  const idxFrontier = pwaHtmlSrc.indexOf('src="pwa_frontier.js"');
+  assert.ok(idxTrust > 0 && idxFrontier > idxTrust, "index.html must load trust_config.js before pwa_frontier.js");
+  assert.ok(swSrc.includes('"/trust_config.js"'), "sw.js must precache /trust_config.js");
+}
+
+console.log("All Module 10 & SION Horizon assertions passed!");

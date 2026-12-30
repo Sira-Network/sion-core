@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=2.0" />
+  <title>SiON Air · Mesh &amp; Low-Data</title>
+  <link rel="stylesheet" href="/captive.css" />
+</head>
+<body>
+  <header class="hdr">
+    <div class="hdr-top">
+      <strong id="lbl-title">SiON Air · Mesh &amp; Low-Data</strong>
+      <span id="lora-pill" class="rf-ok">LOCAL MESH READY</span>
+    </div>
+    <div class="air-nav" role="navigation" aria-label="SiON Air sections">
+      <button type="button" class="focusable air-tab active" data-air="feed">[1] Feed</button>
+      <button type="button" class="focusable air-tab" data-air="civic">[2] Civic</button>
+      <button type="button" class="focusable air-tab" data-air="polls">[3] Polls</button>
+      <button type="button" class="focusable air-tab" data-air="shops">[4] Shops</button>
+      <button type="button" class="focusable air-tab" data-air="chat">[5] Help</button>
+    </div>
+    <div class="lang-row">
+      <div class="lang-bar" role="navigation" aria-label="Quick Language Keypad">
+        <button type="button" class="focusable lang-btn active" data-lang="en">EN</button>
+        <button type="button" class="focusable lang-btn" data-lang="hi">हिन्दी</button>
+        <button type="button" class="focusable lang-btn" data-lang="kn">ಕನ್ನಡ</button>
+        <button type="button" class="focusable lang-btn" data-lang="ta">தமிழ்</button>
+        <button type="button" class="focusable lang-btn" data-lang="te">తెలుగు</button>
+        <button type="button" class="focusable lang-btn" data-lang="bn">বাংলা</button>
+        <button type="button" class="focusable lang-btn" data-lang="mr">मराठी</button>
+        <button type="button" id="btn-big-text" class="focusable lang-btn">[8] Aa+</button>
+      </div>
+      <select id="sel-lang-all" class="focusable lang-all" aria-label="All 23 Languages"></select>
+    </div>
+  </header>
+
+  <main class="main-wrap">
+    <div id="status-box" class="status-box" role="status">
+      Text-only low-data mode (images off). Works in city outages &amp; rural low signal. Press [#] to Support · [*] SMS Backup · [8] Big Text.
+    </div>
+
+    <!-- [1] Main Text-Only Social Feed -->
+    <section id="air-sec-feed" class="panel">
+      <h2 id="lbl-open-issues">Live Community Feed (Text-Only)</h2>
+      <ul id="air-feed-list" class="ticket-list"></ul>
+    </section>
+
+    <!-- [2] Civic Issues & Quick Report -->
+    <section id="air-sec-civic" class="panel hidden">
+      <h2>Neighborhood Issues (# to Support)</h2>
+      <ul id="ticket-list" class="ticket-list"></ul>
+      <h2 id="lbl-new-report" style="margin-top:8px;">Report Street Problem</h2>
+      <form id="vmn-form">
+        <label id="lbl-state" for="sel-state">State / Union Territory</label>
+        <select id="sel-state" class="focusable"></select>
+
+        <label id="lbl-area" for="inp-area">City / Town / Ward</label>
+        <input id="inp-area" class="focusable" type="text" value="Bengaluru · Ward 148" maxlength="40" required />
+
+        <label id="lbl-role" for="sel-role">Your Connection Here</label>
+        <select id="sel-role" class="focusable">
+          <option value="resident">I live here (Resident)</option>
+          <option value="visitor">Visiting / Traveling / Reporter</option>
+        </select>
+
+        <label id="lbl-cat" for="sel-rule">Type of Report</label>
+        <select id="sel-rule" class="focusable">
+          <option value="INFRA_SEWAGE_001">Sewage / Water Leak (3-Day Target)</option>
+          <option value="INFRA_POTHOLE_002">Broken Road / Pothole (4-Day Target)</option>
+        </select>
+
+        <label id="lbl-desc" for="inp-sum">Short Description (up to 52 letters for radio/SMS)</label>
+        <input id="inp-sum" class="focusable" type="text" maxlength="52" placeholder="Drain overflowing near school gate" required />
+
+        <button id="btn-submit-lora" type="submit" class="focusable btn-submit">
+          [0 / OK] Send Local Report
+        </button>
+      </form>
+
+      <div id="sms-box" class="sms-box hidden">
+        <strong>Offline SMS Backup Text (send via phone SMS):</strong>
+        <code id="sms-payload"></code>
+      </div>
+    </section>
+
+    <!-- [3] Polls -->
+    <section id="air-sec-polls" class="panel hidden">
+      <h2>Neighborhood Polls (Text-Only)</h2>
+      <p class="air-note">Open the full smartphone app when online to cast verified votes, or read active ward updates here during low-data/blackout periods.</p>
+      <ul class="ticket-list">
+        <li class="ticket-item">Ward 148 · Evening street light timer adjustment (Open)</li>
+        <li class="ticket-item">City-wide · Weekend water supply timing feedback (Open)</li>
+      </ul>
+    </section>
+
+    <!-- [4] Local Shops -->
+    <section id="air-sec-shops" class="panel hidden">
+      <h2>Local Shops &amp; Essential Services</h2>
+      <ul class="ticket-list">
+        <li class="ticket-item"><strong>Lakshmi General &amp; Pharmacy</strong> — Open till 10:30 PM · Medicine delivery</li>
+        <li class="ticket-item"><strong>Shakti Cycle &amp; EV Repair</strong> — Station Road · Puncture &amp; battery check</li>
+      </ul>
+    </section>
+
+    <!-- [5] Zero-Internet Access Help -->
+    <section id="air-sec-chat" class="panel hidden">
+      <h2>How to Use SiON Air With Zero Internet</h2>
+      <ul class="ticket-list">
+        <li class="ticket-item"><strong>1. Local Wi-Fi Popup:</strong> Join a nearby open <code>SiON-Air</code> Wi-Fi hotspot (shop router, Solar box, or neighbor phone). This page opens automatically — no mobile data or app store needed.</li>
+        <li class="ticket-item"><strong>2. 2G SMS Backup:</strong> Press <code>[*]</code> to generate a short text report you can send over normal SMS.</li>
+        <li class="ticket-item"><strong>3. Full App:</strong> When fast internet returns, open the main SiON app (port <code>8443</code>) for photos, private chat, shops &amp; encrypted backups.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="softkeys">
+    <span id="sk-left">[*] SMS Backup</span>
+    <span id="sk-center">[1-5] Switch</span>
+    <span id="sk-right">[#] +1 Support</span>
+  </footer>
+
+  <script src="/dpad_app.js"></script>
+</body>
+</html>

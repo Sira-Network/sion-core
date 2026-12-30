@@ -1,0 +1,21 @@
+[package]
+name = "civic-accountability-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic execution of the 5 Behavioral Accountability Traps, BLE RSSI Proof-of-Presence corroboration, and 128-byte Merkle co-sign aggregation."
+
+[lints]
+workspace = true
+
+[dependencies]
+civic-types.workspace = true
+civic-dedup-media.workspace = true
+civic-crypto-frostr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+k256.workspace = true

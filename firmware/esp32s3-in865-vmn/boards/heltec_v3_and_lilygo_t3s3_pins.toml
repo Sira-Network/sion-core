@@ -1,0 +1,31 @@
+# Verified ESP32-S3 + Semtech SX1262 Board Pinouts for Indian IN865 Solar Village Mesh Nodes
+
+[heltec_wifi_lora_32_v3]
+mcu = "ESP32-S3FN8"
+radio = "Semtech SX1262 (1.8V TCXO via DIO3)"
+spi_sck_gpio = 9
+spi_miso_gpio = 11
+spi_mosi_gpio = 10
+sx1262_nss_cs_gpio = 8
+sx1262_busy_gpio = 13
+sx1262_rst_gpio = 12
+sx1262_dio1_irq_gpio = 14
+vext_power_ctrl_gpio = 36
+uart0_tx_to_pi_gpio = 43
+uart0_rx_from_pi_gpio = 44
+vbatt_adc_gpio = 1
+adc_ctrl_gpio = 37
+
+[lilygo_t3_s3_sx1262]
+mcu = "ESP32-S3FH4R2"
+radio = "Semtech SX1262"
+spi_sck_gpio = 5
+spi_miso_gpio = 3
+spi_mosi_gpio = 6
+sx1262_nss_cs_gpio = 7
+sx1262_busy_gpio = 34
+sx1262_rst_gpio = 8
+sx1262_dio1_irq_gpio = 33
+uart0_tx_to_pi_gpio = 43
+uart0_rx_from_pi_gpio = 44
+vbatt_adc_gpio = 1

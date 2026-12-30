@@ -1,0 +1,204 @@
+name: Automated APK Trust & Release Pipeline
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-guards:
+    name: Guards, Brand Hygiene & Permission Self-Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ".node-version"
+      - run: make check
+      - run: bash scripts/verify-apk-flavour.sh --self-test && bash scripts/verify-apk-flavour.sh
+      - run: node scripts/verify-release-trust.mjs --self-test
+
+  release-and-attest:
+    name: Build, Scan (VirusTotal), Attest (SLSA/Sigstore) & Publish
+    needs: verify-guards
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ".node-version"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: "temurin"
+          java-version: "21"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify required release secrets (fail closed)
+        env:
+          HAS_KEYSTORE: ${{ secrets.SION_ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_VT: ${{ secrets.VIRUSTOTAL_API_KEY != '' }}
+          HAS_TRUST_KEY: ${{ secrets.SION_TRUST_SIGNING_KEY_PEM != '' }}
+        run: |
+          if [[ "$HAS_KEYSTORE" != "true" ]]; then
+            echo "FAIL: missing SION_ANDROID_KEYSTORE_BASE64 secret" >&2
+            exit 1
+          fi
+          if [[ "$HAS_VT" != "true" ]]; then
+            echo "FAIL: missing VIRUSTOTAL_API_KEY secret" >&2
+            exit 1
+          fi
+          if [[ "$HAS_TRUST_KEY" != "true" ]]; then
+            echo "FAIL: missing SION_TRUST_SIGNING_KEY_PEM secret" >&2
+            exit 1
+          fi
+
+      - name: Install verified Gradle 9.4.1 & resolve Android build-tools aapt2
+        run: |
+          curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-9.4.1-bin.zip
+          curl -fsSL -o /tmp/gradle.zip.sha256 https://services.gradle.org/distributions/gradle-9.4.1-bin.zip.sha256
+          echo "$(tr -d '[:space:]' < /tmp/gradle.zip.sha256)  /tmp/gradle.zip" | sha256sum -c -
+          unzip -q /tmp/gradle.zip -d /opt
+          rm -f /tmp/gradle.zip /tmp/gradle.zip.sha256
+          echo "/opt/gradle-9.4.1/bin" >> "$GITHUB_PATH"
+          yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          AAPT2_BIN="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -name aapt2 | sort -V | tail -n 1)"
+          [[ -x "$AAPT2_BIN" ]] || { echo "FAIL: aapt2 not found in ANDROID_HOME/build-tools" >&2; exit 1; }
+          echo "AAPT2_BIN=$AAPT2_BIN" >> "$GITHUB_ENV"
+
+      - name: Decode signing secrets into 0600 temp files
+        env:
+          SION_ANDROID_KEYSTORE_BASE64: ${{ secrets.SION_ANDROID_KEYSTORE_BASE64 }}
+          SION_TRUST_SIGNING_KEY_PEM: ${{ secrets.SION_TRUST_SIGNING_KEY_PEM }}
+        run: |
+          umask 077
+          printf '%s' "$SION_ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          printf '%s\n' "$SION_TRUST_SIGNING_KEY_PEM" > "$RUNNER_TEMP/trust-signing.pem"
+          chmod 0600 "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/trust-signing.pem"
+
+      - name: Build Rust civic-ffi-core (arm64-v8a) & UniFFI Kotlin bindings
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          rustup target add aarch64-linux-android
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -n 1)}}"
+          [[ -d "$NDK_DIR" ]] || { echo "FAIL: Android NDK not found" >&2; exit 1; }
+          NDK_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android26-clang"
+          export CC_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="${NDK_BIN}/llvm-ar"
+          export RANLIB_aarch64_linux_android="${NDK_BIN}/llvm-ranlib"
+          JNI_OUT="apps/mobile-client/android/app/src/main/jniLibs/arm64-v8a"
+          KT_OUT="apps/mobile-client/android/app/src/main/java"
+          cargo build -p civic-ffi-core --release --features uniffi-bindings --target aarch64-linux-android
+          mkdir -p "$JNI_OUT"
+          cp "target/aarch64-linux-android/release/libcivic_ffi_core.so" "${JNI_OUT}/libcivic_ffi_core.so"
+          cargo build -p civic-ffi-core --features uniffi-bindings --lib
+          mkdir -p "$KT_OUT"
+          cargo run -p civic-ffi-core --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library "target/debug/libcivic_ffi_core.so" \
+            --language kotlin --out-dir "$KT_OUT" --no-format
+          test -f "${KT_OUT}/org/nostrcivic/core/civic_core.kt"
+
+      - name: Build deterministic release APKs & enforce aapt2 permission + SDK + brand guards on ALL APKs
+        env:
+          SION_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          SION_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.SION_ANDROID_KEYSTORE_PASSWORD }}
+          SION_ANDROID_KEY_ALIAS: ${{ secrets.SION_ANDROID_KEY_ALIAS }}
+          SION_ANDROID_KEY_PASSWORD: ${{ secrets.SION_ANDROID_KEY_PASSWORD }}
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          mkdir -p "$RUNNER_TEMP/release-artifacts"
+          gradle --no-daemon -p apps/mobile-client/android \
+            :app:assembleCivicPlayRelease \
+            :app:assembleCivicFlossRelease \
+            :app:assembleCivicFullOpenRelease
+          cp apps/mobile-client/android/app/build/outputs/apk/*/release/*.apk "$RUNNER_TEMP/release-artifacts/"
+          for flavour in civicPlay civicFloss civicFullOpen; do
+            mapfile -t apks < <(find "$RUNNER_TEMP/release-artifacts" -name "*${flavour}*.apk" | sort)
+            [[ "${#apks[@]}" -ge 1 ]] || { echo "FAIL: missing APK for $flavour" >&2; exit 1; }
+            for apk in "${apks[@]}"; do
+              "$AAPT2_BIN" dump permissions "$apk" | node scripts/verify-release-trust.mjs --check-manifest "$flavour" --deps apps/mobile-client/android/app/build.gradle.kts
+              "$AAPT2_BIN" dump badging "$apk" | node scripts/verify-release-trust.mjs --check-manifest "$flavour" --deps apps/mobile-client/android/app/build.gradle.kts
+            done
+          done
+          (cd "$RUNNER_TEMP/release-artifacts" && sha256sum *.apk > SHA256SUMS.txt)
+
+      - name: VirusTotal v3 multi-AV scan ALL APKs & emit signed trust-manifest.json
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          for apk in "$RUNNER_TEMP/release-artifacts"/*.apk; do
+            sha="$(sha256sum "$apk" | awk '{print $1}')"
+            vt_json="$RUNNER_TEMP/vt-report.json"
+            code="$(curl -sS --max-time 30 -o "$vt_json" -w '%{http_code}' -H "x-apikey: ${VIRUSTOTAL_API_KEY}" "https://www.virustotal.com/api/v3/files/${sha}")"
+            if [[ "$code" == "404" ]]; then
+              apk_size="$(stat -c '%s' "$apk")"
+              upload_url="https://www.virustotal.com/api/v3/files"
+              if (( apk_size >= 33554432 )); then
+                upload_url="$(curl -fsS --max-time 30 -H "x-apikey: ${VIRUSTOTAL_API_KEY}" "https://www.virustotal.com/api/v3/files/upload_url" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.data || "");')"
+                [[ "$upload_url" == https://* ]] || { echo "FAIL: invalid VirusTotal large-file upload_url" >&2; exit 1; }
+              fi
+              echo "Unseen APK $(basename "$apk") (${apk_size} B); uploading to VirusTotal..." >&2
+              curl -fsS --max-time 120 -H "x-apikey: ${VIRUSTOTAL_API_KEY}" -F "file=@${apk}" "$upload_url" > /dev/null
+              for _ in $(seq 1 20); do
+                sleep 30
+                code="$(curl -sS --max-time 30 -o "$vt_json" -w '%{http_code}' -H "x-apikey: ${VIRUSTOTAL_API_KEY}" "https://www.virustotal.com/api/v3/files/${sha}")"
+                if [[ "$code" == "200" ]]; then
+                  total="$(node -e 'try { const s = JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))?.data?.attributes?.last_analysis_stats || {}; console.log((s.malicious||0)+(s.suspicious||0)+(s.undetected||0)+(s.harmless||0)); } catch { console.log(0); }' "$vt_json")"
+                  (( total > 0 )) && break
+                fi
+              done
+            fi
+            [[ "$code" == "200" ]] || { echo "FAIL: VirusTotal report unavailable for $(basename "$apk") (HTTP $code)" >&2; exit 1; }
+            verdict_file="${apk}.vt.json"
+            node scripts/verify-release-trust.mjs --eval-vt "$vt_json" "$sha" > "$verdict_file"
+            if [[ "$(basename "$apk")" == *"civicFullOpen"* && ! -f "$RUNNER_TEMP/release-artifacts/trust-manifest.json" ]]; then
+              node scripts/verify-release-trust.mjs --build-trust-manifest \
+                "org.sira.sion.node" "$VERSION" "civicFullOpen" "$sha" \
+                "$verdict_file" "$RUNNER_TEMP/trust-signing.pem" \
+                "$RUNNER_TEMP/release-artifacts/trust-manifest.json"
+            fi
+          done
+          [[ -s "$RUNNER_TEMP/release-artifacts/trust-manifest.json" ]] || { echo "FAIL: trust-manifest.json not generated" >&2; exit 1; }
+
+      - name: Sign keyless Sigstore Cosign bundles
+        run: |
+          for apk in "$RUNNER_TEMP/release-artifacts"/*.apk; do
+            cosign sign-blob --yes --bundle "${apk}.sigstore.json" "$apk"
+          done
+
+      - name: Emit GitHub SLSA Level 3 Artifact Attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "${{ runner.temp }}/release-artifacts/*.apk"
+
+      - name: Publish verified release assets & Obtainium metadata
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          files: |
+            ${{ runner.temp }}/release-artifacts/*.apk
+            ${{ runner.temp }}/release-artifacts/*.sigstore.json
+            ${{ runner.temp }}/release-artifacts/*.vt.json
+            ${{ runner.temp }}/release-artifacts/SHA256SUMS.txt
+            ${{ runner.temp }}/release-artifacts/trust-manifest.json
+            deploy/stores/obtainium.json
+
+      - name: Wipe decoded signing secrets unconditionally
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/trust-signing.pem" "$RUNNER_TEMP/vt-report.json"

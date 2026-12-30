@@ -1,0 +1,10 @@
+{
+  "name": "SION Horizon",
+  "short_name": "SION",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#6366f1",
+  "description": "Social neighborhood stream, voice stories, and mini-apps for community action.",
+  "icons": []
+}

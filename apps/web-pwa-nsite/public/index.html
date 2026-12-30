@@ -1,0 +1,943 @@
+<!DOCTYPE html>
+<html lang="en-IN" dir="ltr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f17" />
+  <title>SION</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="theme-dark">
+  <!-- Safe Decoy Lock Screen -->
+  <section id="decoy-shell" class="decoy-shell" hidden>
+    <div class="decoy-card">
+      <div class="decoy-header">
+        <div>
+          <h1>Daily Household Ledger</h1>
+          <p class="decoy-sub">Monthly Grocery &amp; Utility Estimate</p>
+        </div>
+        <span class="decoy-badge">Synced</span>
+      </div>
+      <ul class="decoy-list">
+        <li><span>Rice &amp; Wheat Flour (10 kg)</span><strong>Rs 640</strong></li>
+        <li><span>Milk &amp; Dairy (Weekly)</span><strong>Rs 490</strong></li>
+        <li><span>Cooking Oil &amp; Pulses</span><strong>Rs 520</strong></li>
+        <li><span>Fresh Vegetables &amp; Fruits</span><strong>Rs 380</strong></li>
+        <li><span>Cooking Gas &amp; Electricity</span><strong>Rs 1,240</strong></li>
+      </ul>
+      <div class="decoy-unlock">
+        <input id="unlock-pin-input" type="password" maxlength="128" placeholder="Enter PIN or passphrase" autocomplete="off" />
+        <button id="btn-unlock-pin" type="button" class="btn-horizon-primary">Unlock</button>
+      </div>
+      <div class="decoy-passkey-row">
+        <button id="btn-unlock-passkey" type="button" class="btn-back-pill" hidden>Unlock with Passkey</button>
+      </div>
+      <p id="decoy-error" class="decoy-error" hidden>Incorrect PIN</p>
+    </div>
+  </section>
+
+  <!-- Primary SION Horizon Application -->
+  <div id="app-shell" class="horizon-shell">
+    <!-- Optional HTTPS hint for camera/mic on plain HTTP -->
+    <div id="https-banner" class="https-banner" hidden>
+      <span id="https-banner-text">Open secure HTTPS (:8443) for camera &amp; microphone access.</span>
+      <a id="https-open-btn" href="#" class="https-open-btn">Open HTTPS</a>
+    </div>
+
+    <!-- Centered Frosted Glass Top Pill Header (Zero Sidebars) -->
+    <header class="horizon-header">
+      <div class="header-inner">
+        <div class="brand-group">
+          <button type="button" id="btn-brand-home" class="brand-btn" data-view="feed" aria-label="SION Home">
+            <span class="brand-tile" aria-hidden="true">S</span>
+            <span class="brand-text-wrap">
+              <strong id="brand-title">SION</strong>
+              <span id="relay-status" class="status-pill status-offline">Offline</span>
+            </span>
+          </button>
+        </div>
+
+        <nav class="horizon-pill-nav" aria-label="Primary Views">
+          <button type="button" class="pill-tab active" data-view="feed" id="nav-feed">Feed</button>
+          <button type="button" class="pill-tab" data-view="explore" id="nav-explore">Explore</button>
+          <button type="button" class="pill-tab" data-view="apps" id="nav-apps">Apps</button>
+        </nav>
+
+        <div class="header-controls">
+          <button type="button" id="btn-air-mode" class="icon-pill-btn" aria-pressed="false" title="SiON Air Text-Only Low-Data Mode">Air</button>
+          <button type="button" id="btn-easy-view" class="icon-pill-btn" aria-pressed="false" title="Larger Text &amp; Buttons">Aa+</button>
+          <button type="button" id="btn-theme" class="icon-pill-btn" aria-pressed="true" title="Switch Light / Dark Theme">Theme</button>
+          <select id="sel-language" class="lang-select" aria-label="Language"></select>
+          <button type="button" id="btn-open-account" class="avatar-pill-btn" aria-label="Account &amp; Safety Lock">
+            <span id="header-avatar-initials">GD</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Single-Column Centered Content Stream -->
+    <main class="horizon-main">
+      <!-- VIEW 1: SOCIAL FEED -->
+      <section id="view-feed" class="view-section">
+        <!-- 15s Voice & Photo Story Rings -->
+        <section id="story-strip" class="horizon-card story-card" aria-label="Voice and Photo Stories">
+          <div class="card-head-row">
+            <span id="stories-heading" class="eyebrow-label">Voice &amp; Photo Stories</span>
+            <span class="micro-muted">15s Voice · Photos</span>
+          </div>
+          <div id="story-rings" class="story-rings-row">
+            <button type="button" id="btn-add-story" class="story-ring-btn">
+              <span class="ring-outer ring-add">
+                <span class="ring-inner">+</span>
+              </span>
+              <span id="add-story-label" class="story-name">Add Story</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Quick Floating Pill Social Composer (Zero Location Dropdowns) -->
+        <form id="social-composer-form" class="horizon-card composer-card">
+          <div class="composer-top">
+            <div id="social-avatar" class="user-avatar-sm" aria-hidden="true">GD</div>
+            <div class="composer-input-wrap">
+              <textarea id="social-text" class="composer-textarea" rows="2" maxlength="500" placeholder="What's happening nearby?"></textarea>
+            </div>
+          </div>
+          <div id="social-attach-row" class="attach-preview-row" hidden>
+            <span id="social-attach-pill" class="attach-chip"></span>
+            <button type="button" id="btn-social-clear-attach" class="chip-clear-btn" aria-label="Remove attachment">x</button>
+          </div>
+          <label class="role-pill node-toggle">
+            <input id="social-ai-flag" type="checkbox" />
+            <span>Mark as AI-generated / edited</span>
+          </label>
+          <div class="composer-actions">
+            <div class="media-btn-group">
+              <button type="button" id="btn-social-camera" class="media-pill-btn">Camera</button>
+              <button type="button" id="btn-social-photo" class="media-pill-btn">Add Photo</button>
+              <input id="social-photo-input" type="file" accept="image/*" hidden />
+              <button type="button" id="btn-social-voice" class="media-pill-btn">Record Voice (15s)</button>
+            </div>
+            <button type="submit" id="btn-social-submit" class="btn-horizon-primary">Post</button>
+          </div>
+        </form>
+
+        <!-- Feed Sub-Filter Tabs -->
+        <div class="feed-subtabs" role="tablist" aria-label="Stream Filter">
+          <button type="button" class="subtab-btn active" data-feed-filter="all" id="subtab-foryou">For You</button>
+          <button type="button" class="subtab-btn" data-feed-filter="following" id="subtab-following">Following</button>
+          <button type="button" class="subtab-btn" data-feed-filter="area" id="subtab-nearby">Nearby</button>
+        </div>
+
+        <!-- Stream Cards -->
+        <div id="social-feed-list" class="feed-stack" aria-live="polite"></div>
+      </section>
+
+      <!-- VIEW 2: EXPLORE -->
+      <section id="view-explore" class="view-section" hidden>
+        <div class="horizon-card">
+          <input id="feed-search" type="search" class="horizon-search-input" placeholder="Search neighborhood updates, topics..." />
+          <div class="trending-block">
+            <div id="trending-heading" class="eyebrow-label">Trending in Your City</div>
+            <div id="trending-chips" class="chip-wrap">
+              <button type="button" class="trend-chip" data-trend="traffic">#MorningTraffic</button>
+              <button type="button" class="trend-chip" data-trend="bazaar">#LocalBazaar</button>
+              <button type="button" class="trend-chip" data-trend="park">#EveningParkWalk</button>
+              <button type="button" class="trend-chip" data-trend="water">#WaterSupply</button>
+              <button type="button" class="trend-chip" data-trend="monsoon">#MonsoonPrep</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="horizon-card scorecard-strip">
+          <div>
+            <span id="explore-area-label" class="eyebrow-label">Area Score</span>
+            <p id="explore-area-subtitle" class="micro-muted">Active neighborhood updates today</p>
+          </div>
+          <strong id="explore-area-score" class="score-badge">91 / 100</strong>
+        </div>
+
+        <div id="explore-feed-list" class="feed-stack" aria-live="polite"></div>
+      </section>
+
+      <!-- VIEW 3: MINI-APPS HUB -->
+      <section id="view-apps" class="view-section" hidden>
+        <div class="apps-grid">
+          <button type="button" id="card-app-civic" class="mini-app-card" data-view="civic-fix">
+            <span class="mini-app-icon icon-indigo" aria-hidden="true">!</span>
+            <span class="mini-app-meta">
+              <strong id="app-civic-name">Civic Fix</strong>
+              <span id="app-civic-sub">Report potholes, water, streetlights &amp; download RTI letters</span>
+            </span>
+          </button>
+
+          <button type="button" id="card-app-polls" class="mini-app-card" data-view="polls">
+            <span class="mini-app-icon icon-emerald" aria-hidden="true">%</span>
+            <span class="mini-app-meta">
+              <strong id="app-polls-name">City Polls</strong>
+              <span id="app-polls-sub">Vote on local neighborhood priorities</span>
+            </span>
+          </button>
+
+          <button type="button" id="card-app-bazaar" class="mini-app-card" data-view="bazaar">
+            <span class="mini-app-icon icon-amber" aria-hidden="true">B</span>
+            <span class="mini-app-meta">
+              <strong id="app-bazaar-name">Local Bazaar</strong>
+              <span id="app-bazaar-sub">Nearby shops, trusted services &amp; community notices</span>
+            </span>
+          </button>
+
+          <button type="button" id="card-app-node" class="mini-app-card" data-view="node">
+            <span class="mini-app-icon icon-teal" aria-hidden="true">N</span>
+            <span class="mini-app-meta">
+              <strong id="app-node-name">My Phone Node</strong>
+              <span id="app-node-sub">Test the community engines running on your phone</span>
+            </span>
+          </button>
+
+          <button type="button" id="card-app-chat" class="mini-app-card" data-view="chat">
+            <span class="mini-app-icon icon-indigo" aria-hidden="true">C</span>
+            <span class="mini-app-meta">
+              <strong id="app-chat-name">Private Chat</strong>
+              <span id="app-chat-sub">Locked group chats with invite codes</span>
+            </span>
+          </button>
+
+          <button type="button" id="card-app-official" class="mini-app-card" data-view="official-desk">
+            <span class="mini-app-icon icon-emerald" aria-hidden="true">O</span>
+            <span class="mini-app-meta">
+              <strong>Official &amp; Steward Desk</strong>
+              <span>Govt officers &amp; RWAs verify fixes + propose missing wards</span>
+            </span>
+          </button>
+
+          <a id="link-captive-portal" href="#" class="mini-app-card">
+            <span class="mini-app-icon icon-slate" aria-hidden="true">#</span>
+            <span class="mini-app-meta">
+              <strong id="app-featurephone-name">SiON Air · Mesh &amp; Low-Data</strong>
+              <span id="app-featurephone-sub">Text-only blackout &amp; feature-phone mode (&lt;25 KB)</span>
+            </span>
+          </a>
+        </div>
+
+        <div class="horizon-card scorecard-strip">
+          <div>
+            <span id="wallet-label" class="eyebrow-label">Community Credits</span>
+            <p class="micro-muted">Earned by sharing verified neighborhood updates</p>
+          </div>
+          <strong id="wallet-sats" class="score-badge">120 pts</strong>
+        </div>
+
+        <div id="feature-toggles-card" class="horizon-card node-card">
+          <strong id="feature-toggles-heading" class="eyebrow-label">Choose Your SiON Features</strong>
+          <p class="micro-muted">Turn optional modules on or off anytime. Feed and Explore always stay ready.</p>
+          <div id="feature-toggles-list" class="diag-list" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: CIVIC FIX MINI-APP (Strictly Isolated, Hidden by Default) -->
+      <section id="view-civic-fix" class="view-section" hidden>
+        <div class="miniapp-topbar">
+          <button type="button" id="btn-civic-back" class="btn-back-pill" data-view="feed">Back to Feed</button>
+          <strong id="civic-app-heading" class="miniapp-title">Civic Fix</strong>
+        </div>
+
+        <form id="civic-report-form" class="horizon-card civic-form-card">
+          <div class="role-toggle-row">
+            <button type="button" id="role-resident-btn" class="role-pill active" data-role="resident">I Live Here</button>
+            <button type="button" id="role-visitor-btn" class="role-pill" data-role="visitor">Travelling / Reporting Another Area</button>
+          </div>
+
+          <div class="loc-grid">
+            <label class="field-group">
+              <span id="lbl-state">State / UT</span>
+              <select id="loc-state" class="horizon-select"></select>
+            </label>
+            <label class="field-group">
+              <span id="lbl-city">City / District</span>
+              <select id="loc-city" class="horizon-select"></select>
+            </label>
+            <label class="field-group">
+              <span id="lbl-ward">Ward / Locality</span>
+              <select id="loc-ward" class="horizon-select"></select>
+            </label>
+          </div>
+
+          <div id="custom-loc-row" class="loc-custom-grid" hidden>
+            <input id="loc-custom-city" type="text" class="horizon-input" placeholder="Town or village name" />
+            <input id="loc-custom-ward" type="text" class="horizon-input" placeholder="Ward, street, or landmark" />
+          </div>
+
+          <label class="field-group">
+            <span id="lbl-category">Issue Type</span>
+            <select id="issue-category" class="horizon-select">
+              <option value="sewage" id="opt-sewage">Drain / Water Leak (3 days)</option>
+              <option value="road" id="opt-road">Road Pothole / Damage (4 days)</option>
+              <option value="garbage" id="opt-garbage">Garbage / Sanitation</option>
+              <option value="light" id="opt-light">Streetlight Out</option>
+              <option value="safety" id="opt-safety">Public Safety / Other</option>
+            </select>
+          </label>
+
+          <input id="issue-title" type="text" class="horizon-input" maxlength="100" placeholder="Short headline (e.g., Broken pipe near Gandhi Chowk)" />
+          <textarea id="issue-description" class="horizon-textarea" rows="3" maxlength="500" placeholder="Describe the problem and nearest landmark..."></textarea>
+
+          <div id="dup-prompt" class="dup-banner" hidden>
+            <p id="dup-summary"></p>
+            <button type="button" id="btn-dup-metoo" class="btn-secondary-sm">Me Too (+1)</button>
+          </div>
+
+          <div id="civic-attach-row" class="attach-preview-row" hidden>
+            <span id="civic-attach-pill" class="attach-chip"></span>
+            <button type="button" id="btn-civic-clear-attach" class="chip-clear-btn" aria-label="Remove attachment">x</button>
+          </div>
+
+          <div class="composer-actions">
+            <div class="media-btn-group">
+              <button type="button" id="btn-civic-camera" class="media-pill-btn">Camera</button>
+              <button type="button" id="btn-civic-photo" class="media-pill-btn">Add Photo</button>
+              <input id="civic-photo-input" type="file" accept="image/*" hidden />
+              <button type="button" id="btn-civic-voice" class="media-pill-btn">Record Voice (15s)</button>
+            </div>
+            <button type="submit" id="btn-civic-submit" class="btn-horizon-primary">Send Report</button>
+          </div>
+
+          <p id="civic-photo-note" class="micro-muted">Any photo works — we automatically optimize size &amp; remove hidden location tags.</p>
+
+          <details class="tech-details">
+            <summary>Technical Record Info</summary>
+            <p>Signed locally with browser cryptographic keys before publishing to the relay.</p>
+          </details>
+        </form>
+
+        <div id="civic-issues-list" class="feed-stack" aria-live="polite"></div>
+      </section>
+
+      <!-- VIEW 5: CITY POLLS MINI-APP -->
+      <section id="view-polls" class="view-section" hidden>
+        <div class="miniapp-topbar">
+          <button type="button" id="btn-polls-back" class="btn-back-pill" data-view="feed">Back to Feed</button>
+          <strong id="poll-heading" class="miniapp-title">City Polls</strong>
+        </div>
+
+        <div class="horizon-card poll-card">
+          <h2 id="poll-question" class="poll-question">Which local fix first this week?</h2>
+          <div class="poll-options">
+            <button type="button" class="poll-option-btn" data-poll-opt="1">
+              <span id="poll-opt-1-label">School Drain Repair</span>
+              <strong id="poll-count-1">42 votes</strong>
+            </button>
+            <button type="button" class="poll-option-btn" data-poll-opt="2">
+              <span id="poll-opt-2-label">Main Road Potholes</span>
+              <strong id="poll-count-2">37 votes</strong>
+            </button>
+          </div>
+        </div>
+
+        <div class="horizon-card scorecard-strip">
+          <div>
+            <span id="area-health-label" class="eyebrow-label">Area Score</span>
+            <p class="micro-muted">Calculated live from local reports and deadlines</p>
+          </div>
+          <strong id="polls-score-value" class="score-badge">100 / 100</strong>
+        </div>
+
+        <form id="poll-create-form" class="horizon-card node-card">
+          <strong class="eyebrow-label">Start a Neighborhood Poll</strong>
+          <input id="poll-new-question" type="text" class="horizon-input" maxlength="120" placeholder="Ask your neighborhood a question..." />
+          <div class="loc-custom-grid">
+            <input id="poll-new-opt1" type="text" class="horizon-input" maxlength="50" placeholder="Option 1" />
+            <input id="poll-new-opt2" type="text" class="horizon-input" maxlength="50" placeholder="Option 2" />
+          </div>
+          <button type="submit" id="btn-poll-create" class="btn-horizon-primary">Publish Poll</button>
+        </form>
+        <div id="poll-dynamic-list" class="feed-stack" aria-live="polite"></div>
+      </section>
+
+      <!-- VIEW 6: LOCAL BAZAAR MINI-APP -->
+      <section id="view-bazaar" class="view-section" hidden>
+        <div class="miniapp-topbar">
+          <button type="button" id="btn-bazaar-back" class="btn-back-pill" data-view="feed">Back to Feed</button>
+          <strong id="sponsor-heading" class="miniapp-title">Local Bazaar</strong>
+        </div>
+
+        <div id="local-ad-slot" class="horizon-card bazaar-card">
+          <div id="bazaar-live-list" aria-live="polite"></div>
+          <div class="bazaar-item">
+            <div>
+              <span class="badge-soft">Sponsored</span>
+              <strong>Lakshmi General &amp; Pharmacy</strong>
+              <p class="micro-muted">Ward 114 · Open till 10:30 PM · Medicine home delivery</p>
+            </div>
+            <button type="button" id="btn-sponsor-cta" class="btn-horizon-primary">Support (+40)</button>
+          </div>
+          <div class="bazaar-item">
+            <div>
+              <strong>Shakti Cycle &amp; EV Repair</strong>
+              <p class="micro-muted">Station Road · Instant puncture &amp; battery check</p>
+            </div>
+            <span class="score-badge">Verified</span>
+          </div>
+          <div class="bazaar-footer">
+            <a id="link-merchant-portal" href="#bazaar-promote" class="btn-back-pill">Promote My Shop</a>
+          </div>
+        </div>
+
+        <!-- Integrated Promote My Shop (replaces standalone :8445 portal) -->
+        <div id="bazaar-promote" class="horizon-card node-card">
+          <strong>Promote My Shop in Your Neighborhood</strong>
+          <p class="micro-muted">Zero tracking. Fair split: 40% verified neighbors · 40% helper phones · 20% street repairs.</p>
+          <form id="w15-promote-form" class="vault-stack">
+            <label class="field-group"><span>Shop or Business Name</span><input id="w15-shop-name" type="text" class="horizon-input" maxlength="80" required placeholder="Indiranagar Filter Coffee" /></label>
+            <label class="field-group"><span>Offer Headline</span><input id="w15-shop-offer" type="text" class="horizon-input" maxlength="120" required placeholder="15% off morning coffee — 20% funds street repair" /></label>
+            <label class="field-group"><span>Total Budget (INR)</span><input id="w15-shop-budget" type="number" class="horizon-input" min="500" max="500000" step="500" value="5000" required /></label>
+            <p id="w15-split-preview" class="micro-muted">Split: ₹2,000 Neighbors · ₹2,000 Helper Phones · ₹1,000 Street Repair</p>
+            <button type="submit" class="btn-horizon-primary">Publish Local Notice (Test Mode)</button>
+            <p id="w15-promote-status" class="micro-muted" aria-live="polite"></p>
+          </form>
+        </div>
+      </section>
+
+      <!-- VIEW 7: MY PHONE NODE (13 on-device engines, live self-test) -->
+      <section id="view-node" class="view-section" hidden>
+        <div class="miniapp-topbar">
+          <button type="button" id="btn-node-back" class="btn-back-pill" data-view="feed">Back to Feed</button>
+          <strong id="node-app-heading" class="miniapp-title">My Phone Node</strong>
+        </div>
+
+        <div class="horizon-card node-card">
+          <div class="scorecard-strip">
+            <span id="wasm-engine-badge" class="score-badge">Checking engines...</span>
+            <button type="button" id="btn-run-diagnostics" class="btn-horizon-primary">Check all 14 engines</button>
+          </div>
+          <ul id="diagnostics-results" class="diag-list" aria-live="polite"></ul>
+          <p id="node-hw-summary" class="micro-muted" aria-live="polite">Reading device battery, network, and storage...</p>
+          <div class="scorecard-strip">
+            <span id="offline-outbox-badge" class="micro-muted" aria-live="polite">Queued to send when online: 0</span>
+            <button type="button" id="btn-flush-outbox" class="btn-secondary-sm">Send Queued Now</button>
+          </div>
+        </div>
+
+        <div class="horizon-card node-card">
+          <label class="field-group">
+            <span id="lbl-node-battery">Battery</span>
+            <input id="slider-battery" type="range" min="20" max="100" value="80" />
+            <output id="out-battery">80%</output>
+          </label>
+          <label class="field-group">
+            <span id="lbl-node-storage">Storage used</span>
+            <input id="slider-storage" type="range" min="0" max="500" value="100" />
+            <output id="out-storage">100 MB</output>
+          </label>
+          <label class="field-group">
+            <span id="lbl-node-temp">Phone heat</span>
+            <input id="slider-temp" type="range" min="200" max="390" value="300" />
+            <output id="out-temp">30.0 C</output>
+          </label>
+          <label class="role-pill node-toggle">
+            <input id="toggle-offline-sim" type="checkbox" />
+            <span id="lbl-node-offline">Pretend internet is off</span>
+          </label>
+          <button type="button" id="btn-apply-governor" class="btn-horizon-primary">Apply</button>
+          <p id="governor-status" class="micro-muted" aria-live="polite"></p>
+        </div>
+
+        <div class="horizon-card node-card" id="earnings-advisor-card">
+          <strong class="eyebrow-label">Your Phone Pays for You — Presets &amp; Earnings Advisor</strong>
+          <div class="composer-actions" role="group" aria-label="Node earning preset">
+            <button type="button" class="media-pill-btn preset-btn" data-preset="optimal">Optimal</button>
+            <button type="button" class="media-pill-btn preset-btn" data-preset="high_earning">High-Earning</button>
+            <button type="button" class="media-pill-btn preset-btn" data-preset="custom">Custom</button>
+          </div>
+          <label class="field-group">
+            <span>Data plan</span>
+            <select id="select-data-plan" class="horizon-input">
+              <option value="unlimited_5g">Unlimited 5G</option>
+              <option value="fiber_wifi">Fiber Wi-Fi</option>
+              <option value="capped_4g">Capped 4G (auto-protected)</option>
+            </select>
+          </label>
+          <label class="field-group">
+            <span>Daily data cap</span>
+            <input id="slider-daily-gb" type="range" min="1" max="30" value="5" />
+            <output id="out-daily-gb">5 GB</output>
+          </label>
+          <label class="field-group">
+            <span>Idle hours / day</span>
+            <input id="slider-active-hrs" type="range" min="1" max="16" value="6" />
+            <output id="out-active-hrs">6 hrs</output>
+          </label>
+          <p id="earnings-advisor-readout" class="micro-muted" aria-live="polite">Est. ₹146–₹213/mo (~61% of ₹349 plan)</p>
+          <p id="earnings-advisor-note" class="micro-muted">Hard safety limits always on: max 39.0 C heat, min 20% battery.</p>
+        </div>
+
+        <div class="horizon-card node-card">
+          <div class="composer-actions">
+            <button type="button" id="btn-test-marmot" class="media-pill-btn">Test private group chat</button>
+            <button type="button" id="btn-test-audit" class="media-pill-btn">Check for hidden posts</button>
+          </div>
+          <p id="marmot-status" class="micro-muted" aria-live="polite"></p>
+          <p id="audit-status" class="micro-muted" aria-live="polite"></p>
+          <span id="guardian-status-badge" class="badge-area">Local PIN vault</span>
+        </div>
+
+        <div class="horizon-card node-card">
+          <strong id="p2p-heading" class="eyebrow-label">Direct Phone-to-Phone Link</strong>
+          <div class="scorecard-strip">
+            <span id="p2p-my-code-label" class="micro-muted">Your Pairing Code</span>
+            <strong id="p2p-my-code" class="score-badge">------</strong>
+          </div>
+          <div class="reply-box">
+            <input id="p2p-peer-input" type="text" class="horizon-input" maxlength="16" placeholder="Other phone's code" />
+            <button type="button" id="btn-p2p-connect" class="btn-horizon-primary">Connect</button>
+          </div>
+          <div class="composer-actions">
+            <button type="button" id="btn-p2p-share-posts" class="media-pill-btn">Send Latest Posts</button>
+            <button type="button" id="btn-p2p-loopback" class="media-pill-btn">Test Direct Link</button>
+          </div>
+          <p id="p2p-status" class="micro-muted" aria-live="polite">Waiting for direct phone link</p>
+          <div class="composer-actions">
+            <button type="button" id="btn-connect-radio-serial" class="media-pill-btn">Connect USB Radio</button>
+            <button type="button" id="btn-connect-radio-ble" class="media-pill-btn">Connect Bluetooth Radio</button>
+            <button type="button" id="btn-send-radio-frame" class="media-pill-btn">Send LoRa Beacon</button>
+            <button type="button" id="btn-disconnect-radio" class="btn-secondary-sm" hidden>Disconnect Radio</button>
+          </div>
+          <p id="radio-bridge-status" class="micro-muted" aria-live="polite">Optional nearby radio bridge ready</p>
+        </div>
+
+        <div class="horizon-card node-card" id="offline-gazette-card">
+          <strong>Offline Public Laws &amp; Gazette Search</strong>
+          <p class="micro-muted">Search saved public Indian laws, gazette summaries, and ministry scores right on this device—even without internet.</p>
+          <div class="reply-box">
+            <select id="gazette-search-mode" class="horizon-input" aria-label="Search category">
+              <option value="search_gazette_lite">Public Gazettes</option>
+              <option value="get_statute_lite">Indian Statutes</option>
+              <option value="get_effectiveness">Ministry Scores</option>
+            </select>
+            <input id="gazette-search-input" type="text" class="horizon-input" maxlength="80" placeholder="Search DPDP, RTI, MeitY..." />
+            <button type="button" id="btn-gazette-search" class="btn-horizon-primary">Search</button>
+          </div>
+          <div class="field-group">
+            <label for="gazette-snapshot-file">Import updated public snapshot (JSON)</label>
+            <input id="gazette-snapshot-file" type="file" accept="application/json,.json" />
+          </div>
+          <p id="gazette-status" class="micro-muted" aria-live="polite"></p>
+          <div id="gazette-results-list" class="diag-list" aria-live="polite"></div>
+        </div>
+
+        <div class="horizon-card node-card" id="pwa-frontier-card">
+          <strong>Device Helpers &amp; Backup Sync</strong>
+          <p class="micro-muted">Plain-English check of what this phone or computer can safely help with.</p>
+          <div id="pwa-frontier-list"></div>
+          <label class="role-pill node-toggle">
+            <input id="toggle-wake-lock" type="checkbox" />
+            <span>Keep Phone Node Awake while open</span>
+          </label>
+          <p id="wake-lock-status" class="micro-muted" aria-live="polite"></p>
+          <div class="dialog-actions">
+            <button type="button" id="btn-protect-storage" class="btn-secondary-sm">Protect Saved Copies</button>
+            <button type="button" id="btn-cache-cdn-chunk" class="btn-secondary-sm">Cache &amp; Verify Local CDN Chunk</button>
+            <button type="button" id="btn-run-compute-task" class="btn-secondary-sm">Run On-Device Helper Task</button>
+          </div>
+          <p id="pwa-frontier-msg" class="micro-muted" aria-live="polite"></p>
+          <p id="opfs-cache-status" class="micro-muted" aria-live="polite"></p>
+          <p id="compute-task-status" class="micro-muted" aria-live="polite"></p>
+        </div>
+
+        <div class="horizon-card node-card" id="breaking-alerts-card">
+          <strong>Breaking Alerts &amp; Quiet Hours</strong>
+          <p class="micro-muted">Zero-leakage wake ticks use coarse city buckets only. Your device verifies signed updates directly.</p>
+          <div class="field-group">
+            <label for="alert-scope-select">Alert area</label>
+            <select id="alert-scope-select" class="horizon-input">
+              <option value="my_ward">My Ward</option>
+              <option value="followed_wards">Other Followed Wards</option>
+              <option value="my_city" selected>My City</option>
+              <option value="my_state">My State</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="alert-urgency-select">Alert urgency</label>
+            <select id="alert-urgency-select" class="horizon-input">
+              <option value="emergencies_only">Emergencies Only</option>
+              <option value="important_civic" selected>Important Civic Updates</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+          <label class="role-pill node-toggle">
+            <input id="toggle-quiet-hours" type="checkbox" checked />
+            <span>Quiet Hours (22:30–06:30 IST)</span>
+          </label>
+          <div class="dialog-actions">
+            <button type="button" id="btn-enable-web-push" class="btn-secondary-sm">Notify me about my area</button>
+          </div>
+          <p id="breaking-alerts-status" class="micro-muted" aria-live="polite">On iPhone/iPad Safari, add SiON to your Home Screen first to enable Web Push alerts.</p>
+          <p class="micro-muted">Want background earning? Install SiON Node on Android for full background reliability.</p>
+        </div>
+
+        <div class="horizon-card node-card" id="verified-download-card">
+          <strong>Verified Safe Download (Android)</strong>
+          <p class="micro-muted" id="download-trust-summary" aria-live="polite">Checking latest verified release...</p>
+          <div id="download-trust-badges" class="diag-list" aria-live="polite"></div>
+          <div class="dialog-actions">
+            <button type="button" id="btn-copy-apk-sha256" class="btn-secondary-sm" hidden>Copy SHA-256</button>
+          </div>
+          <p class="micro-muted">VirusTotal is a helpful transparency check, not a cryptographic guarantee — verify SLSA provenance &amp; reproducible builds before installing.</p>
+        </div>
+
+        <div class="horizon-card node-card" id="age-gate-card">
+          <strong>Age &amp; Safety Check</strong>
+          <p class="micro-muted">Helps apply extra safety defaults for under-18 members. We never store your full birthday on public servers.</p>
+          <div class="reply-box">
+            <input id="age-birth-year" type="number" class="horizon-input" min="1900" placeholder="Birth year (e.g. 1998)" aria-label="Birth year" />
+            <button type="button" id="btn-age-check" class="btn-horizon-primary">Check</button>
+          </div>
+          <p id="age-gate-status" class="micro-muted" aria-live="polite"></p>
+        </div>
+
+        <div class="horizon-card node-card" id="live-audio-card">
+          <strong>Live Neighborhood Audio Rooms</strong>
+          <p class="micro-muted">Host or join a voice townhall for your locality.</p>
+          <div class="reply-box">
+            <input id="audio-room-title" type="text" class="horizon-input" maxlength="80" placeholder="Room topic (e.g. Sunday Park Cleanup)" aria-label="Room topic" />
+            <button type="button" id="btn-audio-create" class="btn-horizon-primary">Start Room</button>
+            <button type="button" id="btn-audio-refresh" class="btn-secondary-sm">Refresh Rooms</button>
+          </div>
+          <audio id="audio-remote-sink" autoplay hidden></audio>
+          <div id="audio-active-bar" class="scorecard-strip" hidden>
+            <strong id="audio-active-title">In room</strong>
+            <div class="composer-actions">
+              <button type="button" id="btn-audio-mute" class="btn-secondary-sm">Mute Mic</button>
+              <button type="button" id="btn-audio-leave" class="btn-secondary-sm">Leave Room</button>
+            </div>
+          </div>
+          <p id="audio-room-status" class="micro-muted" aria-live="polite"></p>
+          <ul id="audio-rooms-list" class="diag-list" aria-live="polite"></ul>
+        </div>
+
+        <div class="horizon-card node-card" id="relay-manager-card">
+          <strong>Backup Relays &amp; Mirrors</strong>
+          <p class="micro-muted">Add trusted backup servers so your posts survive if one server goes down. Under-18 accounts stay locked to this server.</p>
+          <div class="reply-box">
+            <input id="relay-url-input" type="url" class="horizon-input" maxlength="256" placeholder="wss://backup-relay.example" aria-label="Backup relay URL" />
+            <button type="button" id="btn-relay-add" class="btn-horizon-primary">Add Backup Relay</button>
+          </div>
+          <div class="dialog-actions">
+            <button type="button" id="btn-relay-publish-nip65" class="btn-secondary-sm">Save Relay List</button>
+          </div>
+          <p id="relay-manager-status" class="micro-muted" aria-live="polite"></p>
+          <ul id="relay-list" class="diag-list" aria-live="polite"></ul>
+        </div>
+
+        <div class="horizon-card node-card" id="transparency-card">
+          <strong>Public Transparency &amp; Takedown Log</strong>
+          <p class="micro-muted">Live count of legal requests, content holds, and appeals handled by this server.</p>
+          <div class="dialog-actions">
+            <button type="button" id="btn-refresh-transparency" class="btn-secondary-sm">Refresh Public Log</button>
+          </div>
+          <p id="transparency-summary" class="micro-muted" aria-live="polite"></p>
+          <ul id="transparency-list" class="diag-list" aria-live="polite"></ul>
+        </div>
+
+        <div class="horizon-card node-card" id="creator-ledger-card">
+          <strong>My Contributions &amp; Earnings</strong>
+          <p class="micro-muted">Live verified storage chunks, GPU/CPU compute jobs, civic reports, and privacy-safe reach. Creator payouts remain OFF until legal &amp; PayU sign-off.</p>
+          <div class="dialog-actions">
+            <button type="button" id="btn-refresh-ledger" class="btn-secondary-sm">Refresh Summary</button>
+          </div>
+          <p id="creator-ledger-summary" class="micro-muted" aria-live="polite"></p>
+          <p id="compute-tier-summary" class="micro-muted" aria-live="polite"></p>
+          <div tabindex="0" role="region" aria-labelledby="contrib-table-caption" class="table-wrapper">
+            <table class="contrib-table">
+              <caption id="contrib-table-caption" class="visually-hidden">Your live SiON node contributions and payout status</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Contribution</th>
+                  <th scope="col">Live Value</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody id="contrib-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="horizon-card node-card" id="edge-gallery-card">
+          <strong>Local AI — Google AI Edge Gallery (Google-Approved)</strong>
+          <p class="micro-muted">Run offline Gemma AI models safely inside Google's official sandbox without bloating SiON.</p>
+          <div class="dialog-actions">
+            <a href="https://play.google.com/store/apps/details?id=com.google.ai.edge.gallery" target="_blank" rel="noopener noreferrer" class="btn-secondary-sm">Get on Google Play</a>
+            <a href="https://github.com/google-ai-edge/gallery" target="_blank" rel="noopener noreferrer" class="btn-secondary-sm">GitHub Source</a>
+          </div>
+        </div>
+
+        <div class="horizon-card node-card" id="lan-cluster-card">
+          <strong>Home Wi-Fi Helper Cluster</strong>
+          <p class="micro-muted">Optionally share spare memory with other devices on your own home Wi-Fi (never over mobile data).</p>
+          <button type="button" id="btn-lan-refresh" class="btn-secondary-sm">Check Local Devices</button>
+          <p id="lan-cluster-status" class="micro-muted" aria-live="polite"></p>
+        </div>
+
+        <div class="horizon-card node-card" id="miniapps-card">
+          <strong>Community Mini-Apps</strong>
+          <p class="micro-muted">Small add-on tools run inside a locked box. They can never read your secret keys, emergency PIN, or private chats.</p>
+          <div class="dialog-actions">
+            <button type="button" id="btn-miniapp-water" class="btn-secondary-sm">Open Water Tracker</button>
+            <button type="button" id="btn-miniapp-close" class="btn-secondary-sm" hidden>Close Mini-App</button>
+          </div>
+          <p id="miniapp-status" class="micro-muted" aria-live="polite"></p>
+          <div id="miniapp-sandbox-host" hidden></div>
+        </div>
+
+        <div class="horizon-card node-card" id="sira-node-roles-card">
+          <strong>Choose How This Device Helps</strong>
+          <p class="micro-muted">Turn each helper on or off anytime. Public website fetching starts OFF to protect your privacy.</p>
+          <label class="role-pill node-toggle">
+            <input id="toggle-role-storage" type="checkbox" checked />
+            <span>Save Backup Copies</span>
+          </label>
+          <label class="role-pill node-toggle">
+            <input id="toggle-role-compute" type="checkbox" />
+            <span>Help Sort Public Docs (Optional)</span>
+          </label>
+          <label class="role-pill node-toggle">
+            <input id="toggle-role-scraper" type="checkbox" />
+            <span>Help Fetch Public Gov Websites (OFF by default)</span>
+          </label>
+          <div id="scraper-consent-box" class="micro-muted" hidden>
+            <p><strong>Privacy notice:</strong> Government websites you fetch can see your internet address (IP). Only turn this on if you are comfortable with that.</p>
+            <label class="role-pill node-toggle">
+              <input id="toggle-role-scraper-consent" type="checkbox" />
+              <span>I understand public websites can see my internet address</span>
+            </label>
+          </div>
+          <label class="role-pill node-toggle">
+            <input id="toggle-role-field" type="checkbox" checked />
+            <span>Share Local Field Photos</span>
+          </label>
+          <p id="sira-roles-status" class="micro-muted" aria-live="polite"></p>
+          <div class="field-group">
+            <label for="select-payout-mode">Volunteer Rewards (Off until legal sign-off)</label>
+            <select id="select-payout-mode" class="horizon-input" disabled>
+              <option value="none" selected>Volunteer only (No payouts — Active)</option>
+              <option value="sion_pay">Indian Bank / UPI (Tax-Compliant Default)</option>
+              <option value="alt_wallet">Digital Voucher / Instant Wallet (Optional)</option>
+            </select>
+            <p id="sira-payout-note" class="micro-muted">Payouts are currently turned off pending legal review. When enabled, Indian Bank / UPI with tax compliance is the default option, with digital vouchers as an optional alternative.</p>
+          </div>
+        </div>
+
+        <!-- Wave 15: My Keys, Device Sync & Zero-Knowledge Encrypted Backup -->
+        <div class="horizon-card node-card" id="w15-backup-card">
+          <strong>My Keys, Device Sync &amp; Encrypted Backup</strong>
+          <p class="micro-muted">Your login key is split: Share #1 stays locked in this device, Share #2 stays on the Guardian server (cannot read posts).</p>
+          <div class="vault-stack">
+            <label class="field-group"><span>Backup / Pairing Passphrase (12+ chars — stays on device)</span>
+              <input id="w15-backup-pin" type="password" class="horizon-input" autocomplete="new-password" placeholder="Strong passphrase (12+ characters)" />
+            </label>
+            <div class="dialog-actions">
+              <button type="button" id="w15-btn-export-enc" class="btn-horizon-primary">Download Encrypted Backup (.sion.enc)</button>
+              <label class="btn-secondary-sm" style="cursor:pointer;">Restore .sion.enc<input id="w15-import-enc" type="file" accept=".enc,.json" hidden /></label>
+            </div>
+            <div class="dialog-actions">
+              <button type="button" id="w15-btn-pair-create" class="btn-secondary-sm">Create Device-Link Code</button>
+              <button type="button" id="w15-btn-pair-import" class="btn-secondary-sm">Link From Code</button>
+              <button type="button" id="w15-btn-gdrive-toggle" class="btn-secondary-sm">Encrypted Google Drive: OFF</button>
+            </div>
+            <textarea id="w15-pair-box" class="horizon-input" rows="2" placeholder="One-time encrypted device-link code appears here (or paste to link another device)"></textarea>
+            <p id="w15-backup-status" class="micro-muted" aria-live="polite">Local PIN-locked AES-256-GCM backups work immediately (no cloud account required).</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 9: OFFICIAL & STEWARD DESK (replaces standalone :8446 portal) -->
+      <section id="view-official-desk" class="view-section" hidden>
+        <div class="miniapp-topbar">
+          <button type="button" class="btn-back-pill" data-view="feed">Back to Feed</button>
+          <strong class="miniapp-title">Official &amp; Steward Desk</strong>
+        </div>
+
+        <div class="horizon-card node-card">
+          <div class="dialog-actions">
+            <button type="button" class="btn-horizon-primary" data-w15-off="verify">Verified Desk</button>
+            <button type="button" class="btn-secondary-sm" data-w15-off="apply">Apply for Badge</button>
+            <button type="button" class="btn-secondary-sm" data-w15-off="propose">Propose Missing Ward</button>
+          </div>
+        </div>
+
+        <div id="w15-off-verify" class="horizon-card node-card">
+          <strong>Repair Proof Upload (3 Citizens Always Verify Closure)</strong>
+          <p class="micro-muted">Verified officials and RWA/NGO stewards can upload repair proof to move issues to Pending Verification — nobody can self-close a ticket.</p>
+          <label class="field-group"><span>Filter by Ward Code</span><input id="w15-ward-filter" type="text" class="horizon-input" placeholder="IN-KA-BLR-W148" /></label>
+          <button type="button" id="w15-btn-load-wards" class="btn-secondary-sm">Load Active Wards</button>
+          <p id="w15-wards-status" class="micro-muted" aria-live="polite"></p>
+        </div>
+
+        <div id="w15-off-apply" class="horizon-card node-card" hidden>
+          <strong>Apply for a Verified Badge</strong>
+          <form id="w15-verify-form" class="vault-stack">
+            <label class="field-group"><span>Full Name or Organization</span><input id="w15-ver-name" class="horizon-input" required maxlength="96" /></label>
+            <label class="field-group"><span>Badge Type</span>
+              <select id="w15-ver-type" class="horizon-input">
+                <option value="Govt Official">Government / Municipal Official</option>
+                <option value="Community Steward">Community Steward (RWA / NGO / Press)</option>
+                <option value="Verified Shop">Verified Local Shop</option>
+              </select>
+            </label>
+            <label class="field-group"><span>Area / Ward</span><input id="w15-ver-area" class="horizon-input" required maxlength="96" placeholder="Bengaluru · Ward 148" /></label>
+            <label class="field-group"><span>Proof Summary (Govt ID / Appointment Order / RWA Reg #)</span><input id="w15-ver-proof" class="horizon-input" required maxlength="240" /></label>
+            <button type="submit" class="btn-horizon-primary">Submit Verification Request</button>
+            <p id="w15-ver-status" class="micro-muted" aria-live="polite"></p>
+          </form>
+        </div>
+
+        <div id="w15-off-propose" class="horizon-card node-card" hidden>
+          <strong>Propose a Missing Ward or Panchayat</strong>
+          <form id="w15-prop-form" class="vault-stack">
+            <label class="field-group"><span>State / UT</span><input id="w15-prop-state" class="horizon-input" required maxlength="64" /></label>
+            <label class="field-group"><span>City / District</span><input id="w15-prop-city" class="horizon-input" required maxlength="64" /></label>
+            <label class="field-group"><span>Ward / Village Name</span><input id="w15-prop-name" class="horizon-input" required maxlength="96" /></label>
+            <label class="field-group"><span>Proposed Code</span><input id="w15-prop-code" class="horizon-input" required maxlength="32" placeholder="IN-KA-MYS-W12" /></label>
+            <button type="submit" class="btn-horizon-primary">Send Ward Proposal</button>
+            <p id="w15-prop-status" class="micro-muted" aria-live="polite"></p>
+          </form>
+        </div>
+      </section>
+
+      <!-- VIEW 8: PRIVATE ENCRYPTED GROUP CHAT (2-Phone Invites over Relay + Direct Link) -->
+      <section id="view-chat" class="view-section" hidden>
+        <div class="miniapp-topbar">
+          <button type="button" id="btn-chat-back" class="btn-back-pill" data-view="feed">Back to Feed</button>
+          <strong id="chat-app-heading" class="miniapp-title">Private Chat</strong>
+        </div>
+
+        <div class="horizon-card node-card">
+          <p id="chat-encrypted-hint" class="micro-muted">Messages are locked on your device before sending.</p>
+          <div class="scorecard-strip">
+            <span id="chat-my-code-label" class="micro-muted">Your Invite Code</span>
+            <button type="button" id="btn-copy-invite" class="btn-secondary-sm">Copy Code</button>
+          </div>
+          <input id="chat-my-code-box" type="text" class="horizon-input" readonly />
+          <div class="trending-block">
+            <span id="chat-online-label" class="eyebrow-label">Online People</span>
+            <div id="chat-online-peers" class="chip-wrap"></div>
+          </div>
+        </div>
+
+        <div class="horizon-card node-card">
+          <div class="reply-box">
+            <input id="chat-room-name" type="text" class="horizon-input" maxlength="40" placeholder="Group name (e.g. Ward Safety)" />
+            <button type="button" id="btn-create-chat-room" class="btn-horizon-primary">Create Group</button>
+          </div>
+          <div class="reply-box">
+            <input id="chat-invite-input" type="text" class="horizon-input" placeholder="Paste friend's invite code" />
+            <button type="button" id="btn-invite-member" class="btn-secondary-sm">Invite</button>
+          </div>
+          <div id="chat-rooms-list" class="chip-wrap"></div>
+        </div>
+
+        <div class="horizon-card node-card">
+          <div id="chat-messages-list" class="chat-thread" aria-live="polite"></div>
+          <form id="chat-msg-form" class="reply-box">
+            <input id="chat-msg-input" type="text" class="horizon-input" maxlength="500" placeholder="Write a private message..." />
+            <button type="submit" id="btn-chat-send" class="btn-horizon-primary">Send</button>
+          </form>
+        </div>
+
+        <div class="horizon-card node-card">
+          <strong class="eyebrow-label">1-on-1 Encrypted Direct Message</strong>
+          <input id="dm-recipient-input" type="text" class="horizon-input" maxlength="64" placeholder="Friend's public ID (64 hex chars)" />
+          <div id="dm-msg-list" class="chat-thread" aria-live="polite"></div>
+          <form id="dm-send-form" class="reply-box">
+            <input id="dm-msg-input" type="text" class="horizon-input" maxlength="500" placeholder="Write a direct private message..." />
+            <button type="submit" id="btn-dm-send" class="btn-horizon-primary">Send DM</button>
+          </form>
+        </div>
+      </section>
+    </main>
+
+    <!-- Floating Bottom App Dock -->
+    <nav class="horizon-dock" aria-label="App Dock">
+      <button type="button" class="dock-btn active" data-view="feed" id="dock-feed">Feed</button>
+      <span class="dock-sep" aria-hidden="true"></span>
+      <button type="button" class="dock-btn" data-view="chat" id="dock-chat">Chat</button>
+      <button type="button" class="dock-btn" data-view="civic-fix" id="dock-civic">Civic Fix</button>
+      <button type="button" class="dock-btn" data-view="polls" id="dock-polls">Polls</button>
+      <button type="button" class="dock-btn" data-view="bazaar" id="dock-bazaar">Bazaar</button>
+      <button type="button" class="dock-btn" data-view="node" id="dock-node">My Phone Node</button>
+      <button type="button" class="dock-btn" data-view="apps" id="dock-apps">Apps</button>
+    </nav>
+  </div>
+
+  <!-- Story Viewer Dialog -->
+  <dialog id="story-dialog" class="horizon-dialog">
+    <div class="dialog-head">
+      <strong id="story-modal-author">Story</strong>
+      <button type="button" id="btn-close-story" class="btn-back-pill">Close</button>
+    </div>
+    <p id="story-modal-meta" class="micro-muted"></p>
+    <img id="story-modal-img" class="dialog-media" alt="Story attachment" hidden />
+    <p id="story-modal-text" class="story-modal-body"></p>
+    <div id="story-modal-audio-wrap" class="dialog-audio" hidden>
+      <audio id="story-modal-audio" controls></audio>
+    </div>
+  </dialog>
+
+  <!-- Live Camera Dialog -->
+  <dialog id="camera-dialog" class="horizon-dialog">
+    <div class="dialog-head">
+      <strong id="camera-title">Take Photo</strong>
+      <button type="button" id="btn-close-cam" class="btn-back-pill">Cancel</button>
+    </div>
+    <video id="camera-video" autoplay playsinline muted class="camera-preview"></video>
+    <div class="dialog-actions">
+      <button type="button" id="btn-flip-cam" class="btn-back-pill">Switch Camera</button>
+      <button type="button" id="btn-capture-shot" class="btn-horizon-primary">Use Photo</button>
+    </div>
+  </dialog>
+
+  <!-- Account & Safety PIN Dialog -->
+  <dialog id="vault-dialog" class="horizon-dialog">
+    <div class="dialog-head">
+      <strong id="profile-heading">Your Account &amp; Safety Lock</strong>
+      <button type="button" id="btn-close-vault" class="btn-back-pill">Cancel</button>
+    </div>
+    <div class="vault-stack">
+      <label class="field-group">
+        <span id="lbl-display-name">Your Name</span>
+        <input id="profile-name" type="text" class="horizon-input" maxlength="40" placeholder="Neighborhood Member" />
+      </label>
+      <label class="field-group">
+        <span id="lbl-handle">Handle</span>
+        <input id="profile-handle" type="text" class="horizon-input" maxlength="32" placeholder="@neighbor" />
+      </label>
+      <button type="button" id="btn-save-profile" class="btn-horizon-primary">Save Profile</button>
+
+      <hr class="dialog-divider" />
+      <p id="safety-pin-note" class="micro-muted">Main PIN opens your account. Emergency PIN opens a plain decoy screen and hides your messages.</p>
+      <label class="field-group">
+        <span id="lbl-primary-pin">Account PIN / Passphrase</span>
+        <input id="pin-primary" type="password" class="horizon-input" maxlength="128" placeholder="PIN or strong passphrase (8+ chars)" autocomplete="new-password" />
+        <small id="pin-strength-label" class="micro-muted"></small>
+      </label>
+      <label class="field-group">
+        <span id="lbl-duress-pin">Emergency Safety PIN / Passphrase</span>
+        <input id="pin-duress" type="password" class="horizon-input" maxlength="128" placeholder="Different PIN or passphrase" autocomplete="new-password" />
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="btn-enable-passkey" class="btn-back-pill" hidden>Use Fingerprint / Passkey</button>
+        <button type="button" id="btn-save-pins" class="btn-back-pill">Save PINs</button>
+        <button type="button" id="btn-lock-app" class="btn-horizon-primary">Lock Screen Now</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="horizon-toast" class="horizon-toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="app.js"></script>
+  <script src="trust_config.js" defer></script>
+  <script src="pwa_frontier.js" defer></script>
+  <script src="unified_wave15.js" defer></script>
+</body>
+</html>

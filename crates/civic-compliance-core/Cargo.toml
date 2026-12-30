@@ -1,0 +1,28 @@
+[package]
+name = "civic-compliance-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust SION-MOD quarantine gate, SION-LEG 2h/3h legal order state machine, encrypted WORM evidence vault, M-of-N kind:3883 verifier, geo-aware 451 table, neutral feed ranker, and DPDP s.9 age/DigiLocker VPC gate."
+
+[features]
+default = ["media-decode"]
+media-decode = ["dep:image"]
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+chacha20poly1305.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+k256.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+image = { workspace = true, optional = true }

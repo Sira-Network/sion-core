@@ -1,0 +1,10 @@
+[bindings.kotlin]
+package_name = "org.nostrcivic.core"
+cdylib_name = "civic_ffi_core"
+generate_immutable_records = true
+
+[bindings.swift]
+module_name = "CivicCore"
+cdylib_name = "civic_ffi_core"
+ffi_module_name = "CivicCoreFFI"
+generate_immutable_records = true

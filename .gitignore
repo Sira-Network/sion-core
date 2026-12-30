@@ -1,0 +1,55 @@
+# Build artifacts & caches
+target/
+node_modules/
+.expo/
+.dart_tool/
+/build/
+/bin/
+/dist/
+/out/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Mobile signing & platform artifacts
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+*.ipa
+*.apk
+*.aab
+apps/mobile-client/android/.gradle/
+apps/mobile-client/android/local.properties
+apps/mobile-client/android/**/build/
+apps/mobile-client/android/app/.cxx/
+apps/mobile-client/android/app/src/main/jniLibs/
+apps/mobile-client/android/app/src/main/java/uniffi/
+apps/mobile-client/android/app/src/main/java/org/nostrcivic/core/civic_core.kt
+apps/mobile-client/android/app/src/main/assets/index.android.bundle
+
+# Secrets, environment files & Nostr keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+nsec*
+
+# Logs, local run outputs & caches
+.cache/
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# IDE / editor local state
+.vscode/
+.idea/
+*.iml

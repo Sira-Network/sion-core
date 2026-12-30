@@ -1,0 +1,13 @@
+platform :ios, '16.0'
+# Compatible with React Native 0.89.1 (CocoaPods remains supported alongside SwiftPM).
+
+target 'CivicMobile' do
+  use_frameworks! :linkage => :static
+  # Links static XCFramework built from `crates/civic-ffi-core`
+  pod 'CivicCoreFFI', :path => '../../../crates/civic-ffi-core'
+end
+
+target 'CivicAppClip' do
+  use_frameworks! :linkage => :static
+  pod 'CivicCoreFFI', :path => '../../../crates/civic-ffi-core'
+end

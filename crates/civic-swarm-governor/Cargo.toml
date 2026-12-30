@@ -1,0 +1,19 @@
+[package]
+name = "civic-swarm-governor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "User-defined mobile hardware policy governor (thermal hysteresis, battery, RAM, Wi-Fi/5G schedule gates) and idempotent ContextVM CEP-8 Cashu Nutzap settlement engine."
+
+[lints]
+workspace = true
+
+[dependencies]
+civic-types.workspace = true
+civic-storage-duress.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,6 @@
+{
+  "name": "vmn",
+  "title": "Village Mesh Node Civic Portal",
+  "description": "Ultra-lightweight (<30 KB) captive Wi-Fi portal for JioBharat, KaiOS, and 4G keypad phones.",
+  "fallback": "/index.html"
+}

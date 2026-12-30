@@ -1,0 +1,10 @@
+{
+  "name": "NostrCivic",
+  "displayName": "Civic Ward Network",
+  "deepLinkSchemes": [
+    "nostrcivic",
+    "https://civic.nsite.example"
+  ],
+  "defaultWardId": "IN-KA-BLR-W148",
+  "defaultGeohash7": "tdr1v9q"
+}

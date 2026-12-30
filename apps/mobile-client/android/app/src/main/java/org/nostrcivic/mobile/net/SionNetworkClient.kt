@@ -1,0 +1,226 @@
+package org.nostrcivic.mobile.net
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import org.nostrcivic.mobile.BuildConfig
+import org.nostrcivic.mobile.security.RelayUrlValidator
+import java.net.InetAddress
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+data class RelayPostEvent(
+    val id: String,
+    val pubkey: String,
+    val createdAt: Long,
+    val kind: Int,
+    val content: String,
+    val wardTag: String?
+)
+
+/**
+ * Pure Kotlin OkHttp Nostr WebSocket + bounded HTTPS API client.
+ * - Custom DNS pinning rejects any resolved non-public IP (defeating DNS rebinding / nip.io),
+ *   except literal `127.0.0.1` / `localhost` in `BuildConfig.DEBUG` builds only.
+ * - Synchronizes WebSocket lifecycle with generation tokens so stale callbacks never clobber reconnects.
+ * - Verifies every inbound EVENT via `eventVerifier` (Rust BIP-340 / NIP-01) before surfacing it.
+ */
+class SionNetworkClient(
+    private val eventVerifier: (String) -> Boolean = { false },
+    private val onIncomingEvent: (RelayPostEvent) -> Unit = {}
+) {
+    companion object {
+        const val MAX_FRAME_BYTES = 512 * 1024
+        const val DEBUG_LOOPBACK_RELAY = "ws://127.0.0.1:7777"
+    }
+
+    private val publicPinnedDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val host = hostname.lowercase().trimEnd('.')
+            val addrs = Dns.SYSTEM.lookup(hostname)
+            if (BuildConfig.DEBUG && (host == "127.0.0.1" || host == "localhost")) {
+                return addrs
+            }
+            val safe = addrs.filter { RelayUrlValidator.isPublicIpAddress(it) }
+            if (safe.isEmpty()) {
+                throw UnknownHostException("Blocked non-public IP resolution for $hostname")
+            }
+            return safe
+        }
+    }
+
+    private val client = OkHttpClient.Builder()
+        .dns(publicPinnedDns)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    private val socketLock = Any()
+    private val generation = AtomicLong(0L)
+
+    private val _connected = MutableStateFlow(false)
+    val connected: StateFlow<Boolean> = _connected.asStateFlow()
+
+    private val _activeRelayUrl = MutableStateFlow<String?>(null)
+    val activeRelayUrl: StateFlow<String?> = _activeRelayUrl.asStateFlow()
+
+    private var socket: WebSocket? = null
+
+    fun connectRelay(url: String): Boolean {
+        val allowed = if (BuildConfig.DEBUG && isLoopbackDebugUrl(url)) {
+            url
+        } else {
+            RelayUrlValidator.validatePublicWssUrl(url).getOrNull() ?: return false
+        }
+        val myGen: Long
+        val prevSocket: WebSocket?
+        synchronized(socketLock) {
+            myGen = generation.incrementAndGet()
+            prevSocket = socket
+            socket = null
+            _connected.value = false
+            _activeRelayUrl.value = allowed
+        }
+        prevSocket?.close(1000, "reconnect")
+
+        val req = Request.Builder().url(allowed).build()
+        val newSocket = client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                synchronized(socketLock) {
+                    if (generation.get() != myGen) return
+                    _connected.value = true
+                }
+                val sub = JSONArray()
+                    .put("REQ")
+                    .put("sion-horizon-feed")
+                    .put(
+                        JSONObject()
+                            .put("kinds", JSONArray().put(1).put(1068).put(30405).put(33880))
+                            .put("limit", 40)
+                    )
+                webSocket.send(sub.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleIncomingFrame(text)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                synchronized(socketLock) {
+                    if (generation.get() == myGen) _connected.value = false
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                synchronized(socketLock) {
+                    if (generation.get() == myGen) _connected.value = false
+                }
+            }
+        })
+        synchronized(socketLock) {
+            if (generation.get() == myGen) {
+                socket = newSocket
+            } else {
+                newSocket.close(1000, "superseded")
+            }
+        }
+        return true
+    }
+
+    fun sendEventFrame(eventJson: String): Boolean {
+        val ws = synchronized(socketLock) {
+            if (!_connected.value) null else socket
+        } ?: return false
+        return ws.send(eventJson)
+    }
+
+    fun disconnect() {
+        val prev: WebSocket?
+        synchronized(socketLock) {
+            generation.incrementAndGet()
+            prev = socket
+            socket = null
+            _connected.value = false
+        }
+        prev?.close(1000, "client_close")
+    }
+
+    suspend fun fetchBoundedJson(url: String): Result<String> = withContext(Dispatchers.IO) {
+        val validated = RelayUrlValidator.validateHttpsUrl(url, allowDebugLoopback = BuildConfig.DEBUG)
+            .getOrElse { return@withContext Result.failure(it) }
+        runCatching {
+            val req = Request.Builder().url(validated).get().build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val body = resp.body ?: error("Empty response")
+                val bytes = body.byteStream().use { stream ->
+                    val buf = ByteArray(8192)
+                    val out = java.io.ByteArrayOutputStream()
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_FRAME_BYTES) error("Response exceeded 512 KiB cap")
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                String(bytes, Charsets.UTF_8)
+            }
+        }
+    }
+
+    private fun isLoopbackDebugUrl(url: String): Boolean =
+        url == "ws://127.0.0.1:7777" || url == "ws://localhost:7777"
+
+    internal fun handleIncomingFrame(text: String) {
+        // Fast pre-check before UTF-8 copy; verify cryptographic NIP-01/BIP-340 signature.
+        if (text.length > MAX_FRAME_BYTES) return
+        if (text.toByteArray(Charsets.UTF_8).size > MAX_FRAME_BYTES) return
+        parseVerifiedRelayMessage(text)?.let(onIncomingEvent)
+    }
+
+    internal fun parseVerifiedRelayMessage(text: String): RelayPostEvent? {
+        return try {
+            val arr = JSONArray(text)
+            if (arr.length() < 3 || arr.optString(0) != "EVENT") return null
+            val ev = arr.getJSONObject(2)
+            if (!eventVerifier(ev.toString())) return null
+            val tags = ev.optJSONArray("tags")
+            var ward: String? = null
+            if (tags != null) {
+                for (i in 0 until tags.length()) {
+                    val t = tags.optJSONArray(i) ?: continue
+                    if (t.length() >= 2 && t.optString(0) == "ward") {
+                        ward = t.optString(1)
+                    }
+                }
+            }
+            RelayPostEvent(
+                id = ev.getString("id"),
+                pubkey = ev.optString("pubkey", ""),
+                createdAt = ev.optLong("created_at", 0L),
+                kind = ev.optInt("kind", 1),
+                content = ev.optString("content", ""),
+                wardTag = ward
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

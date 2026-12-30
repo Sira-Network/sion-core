@@ -1,0 +1,15 @@
+# ART Baseline Profile for SiON Android apps (civicPlay, civicFloss, civicFullOpen).
+# Strictly valid ART HRF syntax: explicit HSPL flags on methods, plain L...; class rules.
+# Pre-compiled AOT via androidx.profileinstaller (Apache-2.0, zero Play Services dependency).
+HSPLorg/nostrcivic/mobile/MainActivity;->onCreate(Landroid/os/Bundle;)V
+Lorg/nostrcivic/mobile/MainActivity;
+Lorg/nostrcivic/mobile/ui/screens/FeedScreenKt;
+Lorg/nostrcivic/mobile/ui/screens/PhoneNodeScreenKt;
+Lorg/nostrcivic/mobile/ui/screens/CivicFixScreenKt;
+Lorg/nostrcivic/mobile/ui/screens/PrivateChatScreenKt;
+Lorg/nostrcivic/mobile/ui/screens/ExploreAndAppsScreensKt;
+Lorg/nostrcivic/mobile/ui/screens/PollsAndBazaarScreenKt;
+Landroidx/compose/runtime/ComposerImpl;
+Landroidx/compose/foundation/lazy/LazyListKt;
+Landroidx/compose/material3/MaterialThemeKt;
+HSPLandroidx/activity/ComponentActivity;->onCreate(Landroid/os/Bundle;)V

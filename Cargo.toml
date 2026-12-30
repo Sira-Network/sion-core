@@ -1,0 +1,104 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/*",
+    "services/vmn-lora-gateway-daemon",
+    "services/rss-activitypub-failure-syndicator",
+    "services/bootstrap-cache-relay",
+    "services/guardian-cosigner",
+    "firmware/esp32s3-in865-vmn",
+]
+
+[workspace.package]
+version = "2.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Sira-Network/sion-core"
+authors = ["Sira Maintainers <delhitechies@gmail.com>"]
+
+[workspace.dependencies]
+civic-types = { path = "crates/civic-types", version = "2.1.0" }
+civic-storage-duress = { path = "crates/civic-storage-duress", version = "2.1.0" }
+civic-dedup-media = { path = "crates/civic-dedup-media", version = "2.1.0" }
+civic-wuffs-decode = { path = "crates/civic-wuffs-decode", version = "2.1.0" }
+civic-async-http = { path = "crates/civic-async-http", version = "2.1.0" }
+civic-iroh-node = { path = "crates/civic-iroh-node", version = "2.1.0" }
+civic-crypto-frostr = { path = "crates/civic-crypto-frostr", version = "2.1.0" }
+civic-accountability-engine = { path = "crates/civic-accountability-engine", version = "2.1.0" }
+civic-legal-rti = { path = "crates/civic-legal-rti", version = "2.1.0" }
+civic-swarm-governor = { path = "crates/civic-swarm-governor", version = "2.1.0" }
+civic-router-transport = { path = "crates/civic-router-transport", version = "2.1.0" }
+civic-marmot-mls = { path = "crates/civic-marmot-mls", version = "2.1.0" }
+civic-media-blossom = { path = "crates/civic-media-blossom", version = "2.1.0" }
+civic-cashu-ads = { path = "crates/civic-cashu-ads", version = "2.1.0" }
+civic-cvm-npu = { path = "crates/civic-cvm-npu", version = "2.1.0" }
+civic-compliance-core = { path = "crates/civic-compliance-core", version = "2.1.0", default-features = false }
+sira-fetch-core = { path = "crates/sira-fetch-core", version = "2.1.0" }
+civic-miniapp-sdk = { path = "crates/civic-miniapp-sdk", version = "2.1.0" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+civic-ffi-core = { path = "crates/civic-ffi-core", version = "2.1.0" }
+vmn-lora-gateway-daemon = { path = "services/vmn-lora-gateway-daemon", version = "2.1.0" }
+rss-activitypub-failure-syndicator = { path = "services/rss-activitypub-failure-syndicator", version = "2.1.0" }
+bootstrap-cache-relay = { path = "services/bootstrap-cache-relay", version = "2.1.0" }
+guardian-cosigner = { path = "services/guardian-cosigner", version = "2.1.0" }
+esp32s3-in865-vmn = { path = "firmware/esp32s3-in865-vmn", version = "2.1.0" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+chacha20poly1305 = { version = "0.11", features = ["getrandom"] }
+base64 = "0.22"
+subtle = "2.6"
+hex = "0.4"
+bitflags = { version = "2.6", features = ["serde"] }
+thiserror = "2.0"
+zeroize = { version = "1.8", features = ["derive"] }
+k256 = { version = "0.14", features = ["arithmetic", "ecdh", "schnorr", "ecdsa", "sha256", "getrandom"] }
+reed-solomon-simd = "3.1.0"
+rand_core = "0.10"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl"] }
+zstd = "0.13"
+ruzstd = "0.9.1"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs"] }
+hyper = { version = "1.13", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "http1", "http2"] }
+http-body-util = "0.1.5"
+bytes = "1"
+redb = "5.0.1"
+blake3 = "1.8.9"
+iroh = "1.7.0"
+iroh-blobs = "0.105.0"
+iroh-gossip = "0.103.0"
+futures-core = "0.3"
+uniffi = { version = "0.28" }
+wasm-bindgen = { version = "0.2" }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+roxmltree = "0.20"
+ark-bls12-381 = { version = "0.6", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.6", default-features = false }
+ark-ff = { version = "0.6", default-features = false }
+ark-serialize = { version = "0.6", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+
+[profile.mobile-size]
+inherits = "release"
+lto = "fat"
+opt-level = "z"
+panic = "abort"

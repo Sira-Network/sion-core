@@ -1,0 +1,4 @@
+-keep class uniffi.** { *; }
+-keep class org.nostrcivic.core.** { *; }
+-keep class com.sun.jna.** { *; }
+-dontwarn com.sun.jna.**

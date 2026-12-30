@@ -1,0 +1,4905 @@
+/**
+ * SION Progressive Web App Controller (`app.js`).
+ * Twitter-style social timeline + multi-language civic reporting + live BIP-340 relay sync.
+ * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
+ */
+
+import { LANGUAGES, getLangMeta, t } from "./i18n.js";
+import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
+import {
+  buildGroundIssueContent,
+  generateSecretKeyHex,
+  getPublicKeyHex,
+  sanitizeMediaDataUrl,
+  sha256Bytes,
+  sha256Hex,
+  signBip340SchnorrHex,
+  signNip01Event,
+  verifyNip01Event,
+} from "./nostr_crypto.js";
+import {
+  MAX_CUSTOM_RELAYS,
+  OpfsChunkStore,
+  RadioBridgeController,
+  WakeLockController,
+  detectComputeCapabilityTier,
+  kissDecodeFrame,
+  kissEncodeFrame,
+  runOnDeviceComputeTask,
+  sha256HexAsync,
+  validateRelayUrl,
+} from "./pwa_hardware.js";
+import { HORIZON_MODULES } from "./horizon_spec.js";
+
+const MAX_WEBP_BUDGET_BYTES = 22 * 1024;
+const MAX_VOICE_B64_CHARS = 32 * 1024;
+const STORAGE_PREFIX = "sion_web_v3_";
+
+export class IsomorphicWebRuntime {
+  constructor(wardId = "IN-KA-BLR-W148", geohash7 = "tdr1v9q") {
+    this.wardId = wardId;
+    this.geohash7 = geohash7;
+    this.primaryPin = null;
+    this.duressPin = null;
+    this.wiped = false;
+    this.decoyMode = false;
+    this.walletSats = 0;
+    this.wardBountySats = 0;
+    this.issues = [];
+    this.posts = [];
+    this.following = new Set();
+    this.seenFingerprints = new Map();
+    this.profile = { displayName: "Citizen", handle: "neighbor", homeWardId: wardId };
+  }
+
+  dispatch(commandJson) {
+    const cmd = JSON.parse(commandJson);
+    switch (cmd.op) {
+      case "get_protocol_info":
+        return JSON.stringify({
+          protocol_version: "2.0.0",
+          ward_id: this.wardId,
+          default_geohash_7: this.geohash7,
+          active_npub_hex: this.decoyMode ? null : "24653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+        });
+      case "set_location": {
+        this.wardId = cmd.ward_id || this.wardId;
+        this.geohash7 = cmd.geohash_7 || this.geohash7;
+        return JSON.stringify({ ward_id: this.wardId, geohash_7: this.geohash7 });
+      }
+      case "cast_poll_vote":
+        this.guardNotDecoy();
+        return JSON.stringify({
+          signed_event: {
+            kind: 1018,
+            created_at: cmd.now_utc,
+            tags: [["e", cmd.poll_event_id_hex], ["response", cmd.option_code], ["ward", cmd.ward_id || this.wardId]],
+            content: "",
+          },
+        });
+      case "provision_vault":
+        if (cmd.primary_pin === cmd.duress_pin) {
+          throw new Error("Account PIN and Emergency PIN must differ");
+        }
+        this.primaryPin = cmd.primary_pin;
+        this.duressPin = cmd.duress_pin;
+        this.wiped = false;
+        this.decoyMode = false;
+        return JSON.stringify({
+          npub_xonly_hex: "24653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+        });
+      case "unlock_vault":
+        if (this.duressPin && cmd.pin === this.duressPin) {
+          this.wiped = true;
+          this.decoyMode = true;
+          this.issues = [];
+          this.posts = [];
+          this.walletSats = 0;
+          return JSON.stringify({
+            mode: "DECOY_READ_ONLY",
+            primary_wiped: true,
+            decoy_headlines_count: 2,
+            active_npub_xonly_hex: null,
+          });
+        }
+        if (this.primaryPin && cmd.pin === this.primaryPin && !this.wiped) {
+          this.decoyMode = false;
+          return JSON.stringify({
+            mode: "PRIMARY_CITIZEN",
+            primary_wiped: false,
+            decoy_headlines_count: 0,
+            active_npub_xonly_hex: "24653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+          });
+        }
+        throw new Error("Invalid or cleared PIN");
+      case "get_decoy_news_feed":
+        return JSON.stringify({
+          decoy_news: [
+            {
+              item_id: "decoy-01",
+              ward_id: this.wardId,
+              headline: "Local Park Morning Horticulture & Sapling Counter",
+              summary: "Saturday 7:30 AM park nursery counter open for residents.",
+            },
+            {
+              item_id: "decoy-02",
+              ward_id: this.wardId,
+              headline: "Public Library Reading Hall Extended Hours",
+              summary: "Reading room open 8:00 AM – 8:00 PM Monday through Sunday.",
+            },
+          ],
+        });
+      case "publish_social_post": {
+        this.guardNotDecoy();
+        const postId = `post-${Date.now()}-${this.posts.length + 1}`;
+        const post = {
+          id: postId,
+          kind: 1,
+          ward_id: cmd.ward_id || this.wardId,
+          geohash_7: cmd.geohash_7 || this.geohash7,
+          location_label: cmd.location_label || cmd.ward_id || this.wardId,
+          reporter_role: cmd.reporter_role === "visitor" ? "visitor" : "resident",
+          author_name: cmd.author_name || this.profile.displayName,
+          author_handle: cmd.author_handle || this.profile.handle,
+          text: String(cmd.text || ""),
+          likes: 0,
+          reposts: 0,
+          replies: [],
+          created_at: cmd.now_utc || Math.floor(Date.now() / 1000),
+        };
+        this.posts.unshift(post);
+        return JSON.stringify({ post });
+      }
+      case "submit_photo_report": {
+        this.guardNotDecoy();
+        const targetWard = cmd.ward_id || this.wardId;
+        const targetGeo = cmd.geohash_7 || this.geohash7;
+        const normRule = String(cmd.statutory_rule_id || "INFRA_POTHOLE_002").startsWith("INFRA_SEWAGE")
+          ? "INFRA_SEWAGE_001"
+          : "INFRA_POTHOLE_002";
+        const fp = `${normRule}:${targetGeo.slice(0, 5)}:${(cmd.rgb_preview_base64 || "").slice(0, 24)}`;
+        if (this.seenFingerprints.has(fp)) {
+          return JSON.stringify({
+            action: "PROMPT_ONE_TAP_COSIGN",
+            matched_existing_issue_id: this.seenFingerprints.get(fp),
+            created_issue_id: null,
+            blossom_sha256_hex: "ab".repeat(32),
+            dhash_hex: "528d0e8f0e8f2994",
+            signed_nostr_event_json: null,
+          });
+        }
+        const id = `issue-${targetWard}-${this.issues.length + 1}`;
+        this.seenFingerprints.set(fp, id);
+        const depts =
+          normRule === "INFRA_SEWAGE_001"
+            ? ["Water & Sewerage Board", "City Health Desk"]
+            : ["Road Engineering Cell", "Municipal Civic Desk"];
+        this.issues.unshift({
+          issue_id: id,
+          ward_id: targetWard,
+          geohash_7: targetGeo,
+          statutory_rule_id: normRule,
+          reporter_role: cmd.reporter_role === "visitor" ? "visitor" : "resident",
+          title: cmd.title,
+          summary: cmd.summary,
+          stage: "REPORTED",
+          cosign_count: 1,
+          depts,
+        });
+        return JSON.stringify({
+          action: "CREATED_CANONICAL_ISSUE",
+          matched_existing_issue_id: null,
+          created_issue_id: id,
+          blossom_sha256_hex: "cd".repeat(32),
+          dhash_hex: "528d0e8f0e8f2994",
+          signed_nostr_event_json: "{}",
+        });
+      }
+      case "list_ward_issues":
+        this.guardNotDecoy();
+        return JSON.stringify({ issues: this.issues });
+      case "export_rti_and_syndication": {
+        this.guardNotDecoy();
+        const rtiText = `%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n% Section 6(1) & 4(1)(d) RTI for ${cmd.issue_id}\n%%EOF\n`;
+        const b64 = typeof btoa === "function" ? btoa(rtiText) : Buffer.from(rtiText, "utf8").toString("base64");
+        return JSON.stringify({
+          rti_reference_id: `rti-${cmd.issue_id}`,
+          pdf_base64: b64,
+          rss20_xml: `<rss version="2.0"><channel><title>${this.wardId}</title></channel></rss>`,
+          activitypub_json: JSON.stringify({ type: "Create", issue: cmd.issue_id }),
+        });
+      }
+      case "claim_local_ad":
+        this.guardNotDecoy();
+        this.walletSats += 40;
+        this.wardBountySats += 20;
+        return JSON.stringify({ wallet_balance_sats: this.walletSats, ward_bounty_sats: this.wardBountySats });
+      default:
+        throw new Error(`Unknown command ${cmd.op}`);
+    }
+  }
+
+  guardNotDecoy() {
+    if (this.decoyMode) {
+      throw new Error("Account is currently in safety notice mode");
+    }
+  }
+}
+
+async function decodeImageSource(fileOrBlob) {
+  if (typeof createImageBitmap === "function") {
+    try {
+      return await createImageBitmap(fileOrBlob);
+    } catch {
+      // Fallback to Image element
+    }
+  }
+  const url = URL.createObjectURL(fileOrBlob);
+  try {
+    return await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/**
+ * Redraws any photo (JPG/PNG/HEIC/WebP) onto Canvas to strip EXIF/GPS metadata and
+ * automatically compresses it cleanly under 28 KB WebP/JPEG without user effort.
+ */
+export async function transcodeAndScrubTo40KbWebp(file) {
+  const source = await decodeImageSource(file);
+  const srcW = source.width || source.naturalWidth || 640;
+  const srcH = source.height || source.naturalHeight || 480;
+
+  // Perceptual 36x32 RGB preview for local duplicate matching
+  const thumb = document.createElement("canvas");
+  thumb.width = 36;
+  thumb.height = 32;
+  const tctx = thumb.getContext("2d");
+  tctx.drawImage(source, 0, 0, 36, 32);
+  const rgba = tctx.getImageData(0, 0, 36, 32).data;
+  const rgb = new Uint8Array(36 * 32 * 3);
+  for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+    rgb[j] = rgba[i];
+    rgb[j + 1] = rgba[i + 1];
+    rgb[j + 2] = rgba[i + 2];
+  }
+
+  let maxDim = 720;
+  let finalBlob = null;
+  let finalMime = "image/webp";
+
+  for (let step = 0; step < 3; step++) {
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    const w = Math.max(24, Math.round(srcW * scale));
+    const h = Math.max(24, Math.round(srcH * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    canvas.getContext("2d").drawImage(source, 0, 0, w, h);
+
+    for (const mime of ["image/webp", "image/jpeg"]) {
+      let quality = 0.76;
+      while (quality >= 0.22) {
+        const b = await new Promise((res) => canvas.toBlob(res, mime, quality));
+        if (b && b.type === mime) {
+          finalBlob = b;
+          finalMime = mime;
+          if (b.size <= MAX_WEBP_BUDGET_BYTES) {
+            const arr = new Uint8Array(await b.arrayBuffer());
+            const b64 = bytesToBase64(arr);
+            return {
+              dataUrl: `data:${mime};base64,${b64}`,
+              webpBase64: b64,
+              rgbPreviewBase64: bytesToBase64(rgb),
+              sha256Hex: sha256Hex(arr),
+              byteLength: arr.byteLength,
+            };
+          }
+        }
+        quality -= 0.16;
+      }
+    }
+    maxDim = Math.round(maxDim * 0.65);
+  }
+
+  const fallbackArr = finalBlob ? new Uint8Array(await finalBlob.arrayBuffer()) : new Uint8Array([0x52, 0x49, 0x46, 0x46]);
+  const fallbackB64 = bytesToBase64(fallbackArr);
+  return {
+    dataUrl: `data:${finalMime};base64,${fallbackB64}`,
+    webpBase64: fallbackB64,
+    rgbPreviewBase64: bytesToBase64(rgb),
+    sha256Hex: sha256Hex(fallbackArr),
+    byteLength: fallbackArr.byteLength,
+  };
+}
+
+function bytesToBase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function loadJsonStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(STORAGE_PREFIX + key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJsonStorage(key, val) {
+  try {
+    localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(val));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function formatRelativeTime(unixSec) {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function parseTagValue(tags, key) {
+  const found = (tags || []).find((row) => Array.isArray(row) && row[0] === key && typeof row[1] === "string");
+  return found ? found[1] : null;
+}
+
+const MAX_OUTBOX_EVENTS = 200;
+const OUTBOX_STORAGE_KEY = "sion_offline_outbox_v1";
+const PRIVATE_TRANSPORT_ONLY_KINDS = new Set([3880, 3881, 3882, 3885]);
+
+function loadOfflineOutbox() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(OUTBOX_STORAGE_KEY) || "[]");
+    return Array.isArray(raw) ? raw.slice(-MAX_OUTBOX_EVENTS) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveOfflineOutbox(items) {
+  try {
+    localStorage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(items.slice(-MAX_OUTBOX_EVENTS)));
+  } catch {}
+}
+
+class LiveRelayClient {
+  constructor({ onEvent, onStatus, onOutboxChange }) {
+    this.onEvent = onEvent;
+    this.onStatus = onStatus;
+    this.onOutboxChange = onOutboxChange || (() => {});
+    this.ws = null;
+    this.backupSockets = new Map(); // normalizedUrl -> WebSocket
+    this.customRelays = []; // normalized backup URLs
+    this.seenEventIds = new Set();
+    this.pendingOk = new Map();
+    this.reconnectTimer = null;
+    this.useDirectFallback = false;
+    this.outbox = typeof localStorage !== "undefined" ? loadOfflineOutbox() : [];
+    this.flushingOutbox = false;
+  }
+
+  _rememberEventId(id) {
+    if (!id) return false;
+    if (this.seenEventIds.has(id)) return false;
+    if (this.seenEventIds.size >= 4000) {
+      const oldest = this.seenEventIds.values().next().value;
+      if (oldest !== undefined) this.seenEventIds.delete(oldest);
+    }
+    this.seenEventIds.add(id);
+    return true;
+  }
+
+  _isAdultConfirmed() {
+    return typeof localStorage !== "undefined" && localStorage.getItem("sion_age_tier_v1") === "adult18_plus";
+  }
+
+  _attachSocketHandlers(ws, isPrimary) {
+    ws.addEventListener("open", () => {
+      if (isPrimary) this.onStatus(true);
+      ws.send(JSON.stringify(["REQ", "sion-live", { kinds: [0, 1, 3, 6, 7, 14, 443, 444, 445, 1018, 1059, 1068, 10002, 29211, 30311, 30405, 30443, 30880, 30882], limit: 200 }]));
+      if (isPrimary) this.flushOutbox(true).catch(() => null);
+    });
+    ws.addEventListener("message", (msg) => {
+      let frame;
+      try {
+        frame = JSON.parse(msg.data);
+      } catch {
+        return;
+      }
+      if (!Array.isArray(frame)) return;
+      if (frame[0] === "EVENT" && frame[2] && verifyNip01Event(frame[2])) {
+        if (this._rememberEventId(frame[2].id)) {
+          this.onEvent(frame[2]);
+        }
+      } else if (isPrimary && frame[0] === "OK" && typeof frame[1] === "string") {
+        const resolver = this.pendingOk.get(frame[1]);
+        if (resolver) {
+          this.pendingOk.delete(frame[1]);
+          resolver({ ok: Boolean(frame[2]), message: String(frame[3] || "") });
+        }
+      }
+    });
+  }
+
+  addBackupRelay(rawUrl, options = {}) {
+    if (this.customRelays.length >= MAX_CUSTOM_RELAYS) {
+      throw new Error(`Maximum ${MAX_CUSTOM_RELAYS} backup relays allowed`);
+    }
+    const normalized = validateRelayUrl(rawUrl, {
+      ...options,
+      isMinor: !this._isAdultConfirmed() || Boolean(options.isMinor),
+      originHost: options.originHost ?? (typeof location !== "undefined" ? location.host : ""),
+      expectedProtocol: options.expectedProtocol ?? (typeof location !== "undefined" && location.protocol === "https:" ? "wss:" : "ws:"),
+    });
+    if (this.customRelays.includes(normalized)) return normalized;
+    this.customRelays.push(normalized);
+    this._connectBackup(normalized);
+    return normalized;
+  }
+
+  removeBackupRelay(url) {
+    this.customRelays = this.customRelays.filter((u) => u !== url);
+    const sock = this.backupSockets.get(url);
+    if (sock) {
+      try { sock.close(); } catch {}
+      this.backupSockets.delete(url);
+    }
+  }
+
+  disconnectBackups() {
+    for (const sock of this.backupSockets.values()) {
+      try { sock.close(); } catch {}
+    }
+    this.backupSockets.clear();
+    this.customRelays = [];
+  }
+
+  _connectBackup(url) {
+    if (typeof WebSocket === "undefined") return;
+    if (!this._isAdultConfirmed()) return;
+    try {
+      const ws = new WebSocket(url);
+      this.backupSockets.set(url, ws);
+      this._attachSocketHandlers(ws, false);
+      ws.addEventListener("close", () => {
+        if (this.backupSockets.get(url) === ws) this.backupSockets.delete(url);
+      });
+      ws.addEventListener("error", () => {
+        if (ws.readyState === WebSocket.OPEN) ws.close();
+      });
+    } catch {}
+  }
+
+  connectAllBackups(urls) {
+    if (!this._isAdultConfirmed()) return;
+    const isMinor = false;
+    const originHost = typeof location !== "undefined" ? location.host : "";
+    const expectedProtocol = typeof location !== "undefined" && location.protocol === "https:" ? "wss:" : "ws:";
+    if (!Array.isArray(urls)) return;
+    for (const u of urls.slice(0, MAX_CUSTOM_RELAYS)) {
+      try {
+        this.addBackupRelay(u, { isMinor, originHost, expectedProtocol });
+      } catch {}
+    }
+  }
+
+  enqueueOutbox(ev) {
+    if (!ev || !ev.id) return;
+    if (this.outbox.some((item) => item.event && item.event.id === ev.id)) return;
+    if (this.outbox.length >= MAX_OUTBOX_EVENTS) this.outbox.shift();
+    this.outbox.push({ event: ev, attempts: 0, nextRetryAt: 0 });
+    saveOfflineOutbox(this.outbox);
+    this.onOutboxChange(this.outbox.length);
+    if (typeof navigator !== "undefined" && navigator.serviceWorker && navigator.serviceWorker.ready) {
+      navigator.serviceWorker.ready.then((reg) => {
+        if (reg && reg.sync && typeof reg.sync.register === "function") {
+          reg.sync.register("sion-outbox-sync").catch(() => null);
+        }
+      }).catch(() => null);
+    }
+  }
+
+  async flushOutbox(force = false) {
+    if (this.flushingOutbox || !this.ws || this.ws.readyState !== WebSocket.OPEN) return 0;
+    this.flushingOutbox = true;
+    let sent = 0;
+    const nowMs = Date.now();
+    const keep = [];
+    try {
+      for (const item of this.outbox) {
+        if (!force && item.nextRetryAt > nowMs) {
+          keep.push(item);
+          continue;
+        }
+        const res = await this.sendEventNow(item.event);
+        if (res.ok) {
+          sent += 1;
+        } else if (item.attempts < 8) {
+          const delaySec = Math.min(300, 2 * Math.pow(2, item.attempts));
+          keep.push({
+            event: item.event,
+            attempts: item.attempts + 1,
+            nextRetryAt: Date.now() + delaySec * 1000,
+          });
+        }
+      }
+      this.outbox = keep;
+      saveOfflineOutbox(this.outbox);
+      this.onOutboxChange(this.outbox.length);
+    } finally {
+      this.flushingOutbox = false;
+    }
+    return sent;
+  }
+
+  endpointUrl() {
+    if (this._isAdultConfirmed() && this.useDirectFallback && location.protocol === "http:") {
+      return `ws://${location.hostname}:7777`;
+    }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${location.host}/relay`;
+  }
+
+  connect() {
+    if (this.wiped || typeof WebSocket === "undefined") return;
+    try {
+      const ws = new WebSocket(this.endpointUrl());
+      this.ws = ws;
+      this._attachSocketHandlers(ws, true);
+      ws.addEventListener("close", () => {
+        this.onStatus(false);
+        this.ws = null;
+        if (this.wiped) return;
+        if (location.protocol === "http:" && !this.useDirectFallback) {
+          this.useDirectFallback = true;
+        }
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = setTimeout(() => this.connect(), 3500);
+      });
+      ws.addEventListener("error", () => {
+        if (ws.readyState === WebSocket.OPEN) ws.close();
+      });
+    } catch {
+      this.onStatus(false);
+    }
+  }
+
+  sendEventNow(ev) {
+    if (PRIVATE_TRANSPORT_ONLY_KINDS.has(Number(ev?.kind))) {
+      return Promise.resolve({ ok: false, message: "private_transport_only" });
+    }
+    const openBackups = this._isAdultConfirmed() ? Array.from(this.backupSockets.values()).filter((s) => s.readyState === WebSocket.OPEN) : [];
+    const payload = JSON.stringify(["EVENT", ev]);
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      for (const s of openBackups) {
+        try { s.send(payload); } catch {}
+      }
+      return Promise.resolve({ ok: false, message: "offline" });
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingOk.delete(ev.id);
+        resolve({ ok: false, message: "timeout" });
+      }, 4500);
+      this.pendingOk.set(ev.id, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      this.ws.send(payload);
+      for (const s of openBackups) {
+        try { s.send(payload); } catch {}
+      }
+    });
+  }
+
+  async publish(ev) {
+    if (PRIVATE_TRANSPORT_ONLY_KINDS.has(Number(ev?.kind))) {
+      return { ok: false, message: "private_transport_only" };
+    }
+    const offlineSim = typeof document !== "undefined" && Boolean(document.getElementById("toggle-offline-sim")?.checked);
+    if (offlineSim || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.enqueueOutbox(ev);
+      return { ok: false, message: "queued_offline" };
+    }
+    const res = await this.sendEventNow(ev);
+    if (!res.ok && res.message === "timeout") {
+      this.enqueueOutbox(ev);
+    }
+    return res;
+  }
+}
+
+function createIconSvg(kind) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const paths = {
+    camera: ["M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z", "M12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"],
+    photo: ["M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", "M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z", "M21 15l-5-5L5 21"],
+    mic: ["M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z", "M19 10v2a7 7 0 0 1-14 0v-2", "M12 19v4", "M8 23h8"],
+    heart: ["M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"],
+    comment: ["M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"],
+    repost: ["M17 1l4 4-4 4", "M3 11V9a4 4 0 0 1 4-4h14", "M7 23l-4-4 4-4", "M21 13v2a4 4 0 0 1-4 4H3"],
+    back: ["M19 12H5", "M12 19l-7-7 7-7"],
+  };
+
+  for (const d of paths[kind] || []) {
+    const pathEl = document.createElementNS(ns, "path");
+    pathEl.setAttribute("d", d);
+    svg.appendChild(pathEl);
+  }
+  return svg;
+}
+
+function initialsOf(name) {
+  const parts = String(name || "SN").trim().split(/\s+/);
+  return ((parts[0]?.[0] || "S") + (parts[1]?.[0] || parts[0]?.[1] || "N")).toUpperCase();
+}
+
+function buildPrintableRtiPdf(issue) {
+  const clean = (val) => String(val || "").replace(/[^\x20-\x7E]/g, " ").slice(0, 74);
+  const lines = [
+    "CITIZEN CIVIC GRIEVANCE & RTI APPLICATION [Sec 6(1) RTI Act 2005]",
+    "------------------------------------------------------------------",
+    "Issue ID: " + clean(issue.id),
+    "Area / Ward: " + clean(issue.wardLabel),
+    "Category: " + clean(issue.categoryLabel),
+    "Reported By Role: " + clean(issue.role === "visitor" ? "Travelling / Reporter" : "Resident"),
+    "Community Co-Signs: " + String(issue.meTooCount || 1),
+    "Title: " + clean(issue.title),
+    "Details: " + clean(issue.body),
+    "------------------------------------------------------------------",
+    "Requested Action: Inspection and time-bound resolution notice.",
+  ];
+  const escaped = lines.map((l, idx) => "BT /F1 10 Tf 48 " + (750 - idx * 18) + " Td (" + l.replace(/[()\\]/g, "\\$&") + ") Tj ET").join("\n");
+  const streamLen = escaped.length;
+  const objs = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj",
+    "4 0 obj\n<< /Length " + streamLen + " >>\nstream\n" + escaped + "\nendstream\nendobj",
+    "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj",
+  ];
+  let doc = "%PDF-1.4\n";
+  const offsets = [0];
+  for (const obj of objs) {
+    offsets.push(doc.length);
+    doc += obj + "\n";
+  }
+  const xrefStart = doc.length;
+  doc += "xref\n0 " + (objs.length + 1) + "\n0000000000 65535 f \n";
+  for (let i = 1; i < offsets.length; i++) {
+    doc += String(offsets[i]).padStart(10, "0") + " 00000 n \n";
+  }
+  doc += "trailer\n<< /Size " + (objs.length + 1) + " /Root 1 0 R >>\nstartxref\n" + xrefStart + "\n%%EOF\n";
+  return new Blob([doc], { type: "application/pdf" });
+}
+
+function mountBrowserUi() {
+  if (typeof document === "undefined") return;
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").then((reg) => {
+      if (reg && reg.periodicSync && typeof reg.periodicSync.register === "function") {
+        reg.periodicSync.register("sion-periodic-sync", { minInterval: 60 * 60 * 1000 }).catch(() => null);
+      }
+    }).catch(() => null);
+    navigator.serviceWorker.addEventListener("message", (ev) => {
+      if (!ev.data) return;
+      if (ev.data.type === "SION_FLUSH_OUTBOX" || ev.data.type === "SION_PERIODIC_SYNC") {
+        relay.flushOutbox(true).catch(() => null);
+      } else if (ev.data.type === "SION_BGFETCH_DONE") {
+        showToast(ev.data.ok ? "Background backup finished." : "Background backup paused — try again when online.");
+      }
+    });
+  }
+
+  const prefs = loadJsonStorage("prefs", { lang: "en-IN", senior: false, dark: true });
+  let contrib = loadJsonStorage("contrib", {
+    computeTasks: 0,
+    lastComputeBackend: "none",
+    lastComputeMs: 0,
+    lastComputeDigest: "",
+    civicReports: 0,
+    gazetteLookups: 0,
+  });
+  let lastReachLabel = "Not refreshed yet";
+
+  function renderContributionsTable() {
+    const tbody = $("contrib-table-body");
+    if (!tbody) return;
+    const stats = opfsStore.stats();
+    const computeVal = contrib.computeTasks > 0
+      ? `${contrib.computeTasks} job(s) · ${contrib.lastComputeBackend} (${contrib.lastComputeMs} ms)`
+      : "0 jobs";
+    const computeStatus = contrib.lastComputeDigest
+      ? `Digest ${String(contrib.lastComputeDigest).slice(0, 12)}…`
+      : "Optional (consent-gated)";
+    const rows = [
+      ["Verified CDN Storage", `${stats.chunks}/${stats.maxChunks} chunks · ${stats.totalBytes} B`, stats.backend.toUpperCase()],
+      ["GPU / CPU Compute Share", computeVal, computeStatus],
+      ["Civic Reports Filed", String(contrib.civicReports || 0), "Signed local proofs"],
+      ["Offline Gazette Lookups", String(contrib.gazetteLookups || 0), "Zero-PII Edge MCP"],
+      ["Privacy-Safe Reach (IN)", lastReachLabel, "k-anonymous rollup"],
+      ["Creator Payouts", "₹0 (OFF)", "Pending legal & PayU sign-off"],
+    ];
+    tbody.textContent = "";
+    for (const [label, val, status] of rows) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = label;
+      const tdVal = document.createElement("td");
+      tdVal.textContent = val;
+      const tdSt = document.createElement("td");
+      tdSt.textContent = status;
+      tr.append(th, tdVal, tdSt);
+      tbody.appendChild(tr);
+    }
+  }
+  let profile = loadJsonStorage("profile", null);
+  let duressWiped = false;
+  if (!profile || (!profile.secretKeyHex && !loadJsonStorage("vault_snapshot", ""))) {
+    const sk = generateSecretKeyHex();
+    profile = {
+      secretKeyHex: sk,
+      pubkeyHex: getPublicKeyHex(sk),
+      name: "Neighborhood Member",
+      handle: "@neighbor",
+    };
+    saveJsonStorage("profile", profile);
+  }
+  if (!profile.pubkeyHex && profile.secretKeyHex) {
+    profile.pubkeyHex = getPublicKeyHex(profile.secretKeyHex);
+  }
+
+  const pinVault = loadJsonStorage("pins", { primaryHash: "", duressHash: "" });
+  const following = new Set(loadJsonStorage("following", ["demo-ananya", "demo-kabir"]));
+  const CIVIC_REACTIONS = [
+    { code: "support", emoji: "❤️", nip25: "+", labelKey: "reactSupport" },
+    { code: "impact", emoji: "📍", nip25: "📍", labelKey: "reactImpact" },
+    { code: "urgent", emoji: "🚨", nip25: "🚨", labelKey: "reactUrgent" },
+    { code: "helpful", emoji: "💡", nip25: "💡", labelKey: "reactHelpful" },
+    { code: "care", emoji: "🤝", nip25: "🤝", labelKey: "reactCare" },
+  ];
+  const CIVIC_REACTION_CODES = new Set(CIVIC_REACTIONS.map((r) => r.code));
+  const MAX_TRACKED_REACTIONS = 10000;
+  function loadPlainObject(key) {
+    const v = loadJsonStorage(key, {});
+    return (v && typeof v === "object" && !Array.isArray(v)) ? v : {};
+  }
+  function setBoundedMap(map, key, val) {
+    if (!map.has(key) && map.size >= MAX_TRACKED_REACTIONS) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, val);
+  }
+  const likedIds = new Set(loadJsonStorage("liked", []));
+  const repostedIds = new Set(loadJsonStorage("reposted", []));
+  const repostEventIds = loadPlainObject("repostEventIds");
+  const myReactionEventIds = loadPlainObject("myReactionEventIds");
+  const seenReactionByActor = new Map(); // `${postId}:${pubkey}:${code}` -> eventId
+  const seenRepostByActor = new Map();   // `${postId}:${pubkey}` -> eventId
+  const seenMeTooByActor = new Map();    // `${issueId}:${pubkey}` -> eventId
+  const reactionEventMeta = new Map();   // eventId -> { type, postId, pubkey, code }
+
+  function parseCivicReactionFromEvent(ev) {
+    const rawContent = String(ev?.content || "");
+    if (rawContent.length > 32) return null;
+    const c = rawContent.trim();
+    const byContent =
+      (c === "+" || c === "+1" || c === "❤" || c === "❤️" || c === "♥" || c === "♥️") ? "support"
+        : c === "📍" ? "impact"
+        : c === "🚨" ? "urgent"
+        : c === "💡" ? "helpful"
+        : c === "🤝" ? "care"
+        : null;
+    const tagVal = parseTagValue(ev?.tags || [], "civic-reaction");
+    if (tagVal !== undefined && tagVal !== null && tagVal !== "") {
+      if (tagVal.length > 32 || !CIVIC_REACTION_CODES.has(tagVal)) return null;
+      return (byContent === tagVal || c === "") ? tagVal : null;
+    }
+    return byContent;
+  }
+
+  function ensurePostReactionCounts(post) {
+    if (!post.reactionCounts || typeof post.reactionCounts !== "object") {
+      post.reactionCounts = {
+        support: Number(post.likes) || 0,
+        impact: 0,
+        urgent: 0,
+        helpful: 0,
+        care: 0,
+      };
+    }
+    return post.reactionCounts;
+  }
+  const replyStore = loadJsonStorage("replies", {});
+  let pollVotes = loadJsonStorage("pollVotes", { opt1: 42, opt2: 37, voted: "" });
+  let creditsBalance = Number(loadJsonStorage("credits", 120)) || 120;
+
+  let activeView = "feed";
+  let feedFilter = "all";
+  let activeSearch = "";
+  let activeRole = "resident";
+  let activeCameraCtx = "social";
+  let facingMode = "environment";
+  let cameraStream = null;
+  let activeRecorder = null;
+  let activeSpeech = null;
+  let recordingCtx = "";
+  let recordingStopTimer = null;
+  let recordingStartedMs = 0;
+
+  const draftMedia = {
+    social: { imageDataUrl: "", imageSha: "", audioDataUrl: "" },
+    civic: { imageDataUrl: "", imageSha: "", audioDataUrl: "" },
+  };
+
+  const authorProfiles = new Map();
+  const seenEventIds = new Set();
+
+  const stories = [
+    {
+      id: "story-ananya",
+      name: "Ananya",
+      city: "Indiranagar · Ward 148",
+      time: "18m ago",
+      text: "Morning walk check: park gate lights repaired ahead of schedule. Clean footpaths around 12th Main!",
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+    {
+      id: "story-kabir",
+      name: "Kabir",
+      city: "Bandra · Ward H-West",
+      time: "42m ago",
+      text: "Quick 15s voice note: Sunday organic farmers stall moves to St. Andrew Road courtyard till 1 PM.",
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+    {
+      id: "story-meenakshi",
+      name: "Meenakshi",
+      city: "Mylapore · Ward 124",
+      time: "1h ago",
+      text: "Rainwater harvesting inlets near Luz Corner cleared before monsoon showers.",
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+    {
+      id: "story-rohan",
+      name: "Rohan",
+      city: "Kothrud · Pune",
+      time: "2h ago",
+      text: "EV battery swap station near Karve Statue now open 24x7 for two-wheelers.",
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+  ];
+
+  const socialPosts = [
+    {
+      id: "demo-social-1",
+      pubkey: "demo-ananya",
+      authorName: "Ananya Rao",
+      handle: "@ananya_blr",
+      wardId: "IN-KA-BLR-W148",
+      wardLabel: "Bengaluru · Ward 148",
+      text: "Sunday book swap & senior chai meetup starts at 9:30 AM near Ejipura Park bench row. Bring any spare paperback!",
+      createdAt: Math.floor(Date.now() / 1000) - 960,
+      likes: 24,
+      reposts: 5,
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+    {
+      id: "demo-social-2",
+      pubkey: "demo-kabir",
+      authorName: "Kabir Mehta",
+      handle: "@kabir_mum",
+      wardId: "IN-MH-BOM-W112",
+      wardLabel: "Mumbai · H-West",
+      text: "FYI commuters: slow traffic near Turner Road signal for metro cable pulling. Take Pali Hill bypass for #MorningTraffic relief.",
+      createdAt: Math.floor(Date.now() / 1000) - 2400,
+      likes: 19,
+      reposts: 11,
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+    {
+      id: "demo-social-3",
+      pubkey: "demo-priya",
+      authorName: "Priya Krishnan",
+      handle: "@priya_chn",
+      wardId: "IN-TN-MAA-W124",
+      wardLabel: "Chennai · Adyar",
+      text: "Big thanks to #LocalBazaar dairy cooperative — cold milk pouches delivered before 6 AM despite heavy drizzle.",
+      createdAt: Math.floor(Date.now() / 1000) - 5200,
+      likes: 31,
+      reposts: 4,
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+  ];
+
+  const civicIssues = [
+    {
+      id: "demo-issue-1",
+      pubkey: "demo-citizen-blr",
+      authorName: "Raghavendra K",
+      handle: "@raghav_w148",
+      wardId: "IN-KA-BLR-W148",
+      wardLabel: "Bengaluru · Ward 148",
+      category: "road",
+      role: "resident",
+      title: "Deep pothole near school pedestrian crossing",
+      body: "Waterlogging has widened a 2-foot pothole near the primary school gate on 80 Feet Road.",
+      createdAt: Math.floor(Date.now() / 1000) - 3800,
+      meTooCount: 14,
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+    {
+      id: "demo-issue-2",
+      pubkey: "demo-reporter-del",
+      authorName: "Neha Sharma",
+      handle: "@neha_travels",
+      wardId: "IN-DL-NDL-W044",
+      wardLabel: "New Delhi · Connaught Ward",
+      category: "light",
+      role: "visitor",
+      title: "Four consecutive streetlights out along Metro Gate 3 path",
+      body: "Reported while visiting — dark stretch between Metro exit and bus stand after 7 PM.",
+      createdAt: Math.floor(Date.now() / 1000) - 7200,
+      meTooCount: 9,
+      imageDataUrl: "",
+      audioDataUrl: "",
+    },
+  ];
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const toast = $("horizon-toast");
+    if (!toast) return;
+    toast.textContent = msg;
+    toast.hidden = false;
+    clearTimeout(toast._hideTimer);
+    toast._hideTimer = setTimeout(() => {
+      toast.hidden = true;
+    }, 2600);
+  }
+
+  function applyThemeAndSenior() {
+    const isDark = prefs.dark !== false;
+    document.body.classList.toggle("theme-dark", isDark);
+    document.body.classList.toggle("theme-light", !isDark);
+    document.body.classList.toggle("senior-mode", Boolean(prefs.senior));
+    $("btn-easy-view")?.setAttribute("aria-pressed", String(Boolean(prefs.senior)));
+    $("btn-theme")?.setAttribute("aria-pressed", String(isDark));
+    const metaTheme = document.querySelector("meta[name=\"theme-color\"]");
+    if (metaTheme) metaTheme.setAttribute("content", isDark ? "#0b0f17" : "#f4f7fb");
+  }
+
+  function setupSiblingAndHttpsLinks() {
+    const isHttps = location.protocol === "https:";
+    const proto = isHttps ? "https:" : "http:";
+    const host = location.hostname || "localhost";
+    const captive = $("link-captive-portal");
+    if (captive) captive.href = proto + "//" + host + ":" + (isHttps ? "8444" : "8081") + "/";
+    const merchant = $("link-merchant-portal");
+    if (merchant) merchant.href = "#bazaar-promote";
+
+    const httpsBanner = $("https-banner");
+    const httpsOpen = $("https-open-btn");
+    if (httpsBanner && httpsOpen && !isHttps && host !== "localhost" && host !== "127.0.0.1") {
+      httpsOpen.href = "https://" + host + ":8443/";
+      httpsBanner.hidden = false;
+    }
+  }
+
+  function populateLanguages() {
+    const sel = $("sel-language");
+    if (!sel) return;
+    sel.textContent = "";
+    for (const lang of LANGUAGES) {
+      const opt = document.createElement("option");
+      opt.value = lang.code;
+      opt.textContent = lang.nativeName;
+      sel.appendChild(opt);
+    }
+    sel.value = prefs.lang || "en-IN";
+  }
+
+  function getSelectedWardRecord() {
+    const stateCode = $("loc-state")?.value || INDIA_LOCATIONS[0].code;
+    const cityVal = $("loc-city")?.value || "";
+    const wardVal = $("loc-ward")?.value || "";
+    if (cityVal === "__custom__" || wardVal === "__custom__") {
+      const st = INDIA_LOCATIONS.find((s) => s.code === stateCode) || INDIA_LOCATIONS[0];
+      const cityInput = $("loc-custom-city")?.value.trim() || st.cities[0].name;
+      const wardInput = $("loc-custom-ward")?.value.trim() || "Main Area";
+      return buildCustomWardRecord(stateCode, cityInput, wardInput);
+    }
+    return findLocationByWardId(wardVal);
+  }
+
+  function populateStates() {
+    const stateSel = $("loc-state");
+    if (!stateSel) return;
+    stateSel.textContent = "";
+    for (const st of INDIA_LOCATIONS) {
+      const opt = document.createElement("option");
+      opt.value = st.code;
+      opt.textContent = st.name;
+      stateSel.appendChild(opt);
+    }
+    stateSel.value = INDIA_LOCATIONS[0].code;
+    populateCities(stateSel.value);
+  }
+
+  function populateCities(stateCode) {
+    const citySel = $("loc-city");
+    if (!citySel) return;
+    const st = INDIA_LOCATIONS.find((s) => s.code === stateCode) || INDIA_LOCATIONS[0];
+    citySel.textContent = "";
+    for (const c of st.cities) {
+      const opt = document.createElement("option");
+      opt.value = c.code;
+      opt.textContent = c.name;
+      citySel.appendChild(opt);
+    }
+    const customCityOpt = document.createElement("option");
+    customCityOpt.value = "__custom__";
+    customCityOpt.textContent = "+ Other Town / Village";
+    citySel.appendChild(customCityOpt);
+    citySel.value = st.cities[0].code;
+    populateWards(stateCode, citySel.value);
+  }
+
+  function populateWards(stateCode, cityCode) {
+    const wardSel = $("loc-ward");
+    const customRow = $("custom-loc-row");
+    if (!wardSel) return;
+    wardSel.textContent = "";
+    if (cityCode === "__custom__") {
+      const opt = document.createElement("option");
+      opt.value = "__custom__";
+      opt.textContent = "Custom Village / Ward";
+      wardSel.appendChild(opt);
+      if (customRow) customRow.hidden = false;
+      return;
+    }
+    const st = INDIA_LOCATIONS.find((s) => s.code === stateCode) || INDIA_LOCATIONS[0];
+    const city = st.cities.find((c) => c.code === cityCode) || st.cities[0];
+    for (const w of city.wards) {
+      const opt = document.createElement("option");
+      opt.value = w.id;
+      opt.textContent = w.name;
+      wardSel.appendChild(opt);
+    }
+    const customWardOpt = document.createElement("option");
+    customWardOpt.value = "__custom__";
+    customWardOpt.textContent = "+ Custom Street / Ward";
+    wardSel.appendChild(customWardOpt);
+    wardSel.value = city.wards[0].id;
+    if (customRow) customRow.hidden = wardSel.value !== "__custom__";
+  }
+
+  function getCategoryLabel(cat) {
+    const lang = prefs.lang || "en-IN";
+    const map = {
+      sewage: t(lang, "catSewage"),
+      road: t(lang, "catRoad"),
+      garbage: t(lang, "catGarbage"),
+      light: t(lang, "catLight"),
+      safety: t(lang, "catSafety"),
+    };
+    return map[cat] || map.safety;
+  }
+
+  function setButtonIconAndLabel(btn, iconKind, labelText) {
+    if (!btn) return;
+    btn.textContent = "";
+    btn.appendChild(createIconSvg(iconKind));
+    btn.appendChild(document.createTextNode(" " + labelText));
+  }
+
+  function updateHeaderAvatar() {
+    const ini = initialsOf(profile.name);
+    if ($("header-avatar-initials")) $("header-avatar-initials").textContent = ini;
+    if ($("social-avatar")) $("social-avatar").textContent = ini;
+    if ($("profile-name")) $("profile-name").value = profile.name || "";
+    if ($("profile-handle")) $("profile-handle").value = profile.handle || "";
+  }
+
+  const liveBazaarAds = [];
+
+  function renderBazaarAds() {
+    const host = $("bazaar-live-list");
+    if (!host) return;
+    host.textContent = "";
+    for (const ad of liveBazaarAds.slice(0, 12)) {
+      const item = document.createElement("div");
+      item.className = "bazaar-item";
+      const meta = document.createElement("div");
+      const badge = document.createElement("span");
+      badge.className = "badge-soft";
+      badge.textContent = "Sponsored";
+      const title = document.createElement("strong");
+      title.textContent = " " + ad.headline;
+      const body = document.createElement("p");
+      body.className = "micro-muted";
+      body.textContent = ad.advertiserName + " · " + ad.bodyCopy;
+      meta.append(badge, title, body);
+      item.appendChild(meta);
+      host.appendChild(item);
+    }
+  }
+
+  function recordCookielessView(eventName) {
+    try {
+      // Fail-closed: only send analytics after explicit 18+ adult confirmation.
+      if (localStorage.getItem("sion_age_tier_v1") !== "adult18_plus") return;
+      const wardRec = getSelectedWardRecord();
+      const wardId = String(wardRec.ward?.id || wardRec.id || "IN-KA-BLR-W148");
+      const parts = wardId.split("-");
+      fetch("/api/billing/v1/analytics/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          events: [{
+            surface_id: "horizon_pwa",
+            event_name: eventName,
+            state_code: parts[1] || "KA",
+            city_code: parts[2] || "BLR",
+            ward_id: parts[3] || "W148",
+            lang: prefs.lang || "en-IN",
+            coarse_asn_bucket: "in_mobile",
+            coarse_ua_family: /Firefox/i.test(navigator.userAgent || "") ? "firefox" : /Edg/i.test(navigator.userAgent || "") ? "edge" : /Chrome/i.test(navigator.userAgent || "") ? "chrome" : "other",
+          }],
+        }),
+      }).catch(() => null);
+    } catch {}
+  }
+
+  let ephemeralViewerToken = "";
+  function getEphemeralViewerToken() {
+    if (!ephemeralViewerToken && typeof crypto !== "undefined" && crypto.getRandomValues) {
+      const buf = new Uint8Array(16);
+      crypto.getRandomValues(buf);
+      ephemeralViewerToken = Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    return ephemeralViewerToken || "ephemeral-anon";
+  }
+
+  const activeAdCleanup = [];
+
+  function clearAdObservers() {
+    while (activeAdCleanup.length > 0) {
+      try { activeAdCleanup.pop()(); } catch {}
+    }
+  }
+
+  function scheduleMrcAdImpression(adId) {
+    try {
+      if (localStorage.getItem("sion_age_tier_v1") !== "adult18_plus" || document.hidden) return;
+      const slot = $("local-ad-slot");
+      if (!slot || typeof IntersectionObserver !== "function") return;
+      let timer = null;
+      const obs = new IntersectionObserver((entries) => {
+        const entry = entries[0];
+        const ratio = entry ? entry.intersectionRatio : 0;
+        const rect = entry ? entry.boundingClientRect : { width: 0, height: 0 };
+        const areaPx = Math.max(0, Math.floor(rect.width * rect.height));
+        const minRatio = areaPx >= 242500 ? 0.3 : 0.5;
+        if (ratio >= minRatio && activeView === "bazaar" && !document.hidden && (!document.hasFocus || document.hasFocus())) {
+          if (!timer) {
+            timer = setTimeout(() => {
+              obs.disconnect();
+              if (activeView !== "bazaar" || document.hidden) return;
+              try {
+                if (localStorage.getItem("sion_age_tier_v1") !== "adult18_plus") return;
+              } catch {
+                return;
+              }
+              fetch("/api/billing/v1/ads/impression", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  campaign_id: adId,
+                  viewer_token: getEphemeralViewerToken(),
+                  format: "display",
+                  ad_area_px: Math.max(1, areaPx),
+                  visible_ratio_bps: Math.min(10000, Math.floor(ratio * 10000)),
+                  duration_ms: 1000,
+                  tab_focused: !document.hidden && (!document.hasFocus || document.hasFocus()),
+                }),
+              }).catch(() => null);
+            }, 1000);
+          }
+        } else if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      }, { threshold: [0.3, 0.5, 0.75, 1.0] });
+      obs.observe(slot);
+      activeAdCleanup.push(() => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        obs.disconnect();
+      });
+    } catch {}
+  }
+
+  function switchView(nextView) {
+    const allowed = ["feed", "explore", "apps", "civic-fix", "polls", "bazaar", "node", "chat"];
+    if (!allowed.includes(nextView)) return;
+    if (nextView !== "bazaar") clearAdObservers();
+    if (nextView !== "node") {
+      if (activeMiniAppFrame) closeMiniApp();
+      leaveAudioRoom();
+    }
+    activeView = nextView;
+    for (const v of allowed) {
+      const el = $("view-" + v);
+      if (el) el.hidden = v !== nextView;
+    }
+    for (const btn of document.querySelectorAll(".pill-tab")) {
+      btn.classList.toggle("active", btn.dataset.view === nextView);
+    }
+    for (const btn of document.querySelectorAll(".dock-btn")) {
+      btn.classList.toggle("active", btn.dataset.view === nextView);
+    }
+    if (nextView === "bazaar") {
+      renderBazaarAds();
+      recordCookielessView("ad_view");
+      scheduleMrcAdImpression(liveBazaarAds[0]?.campaignId || "local-bazaar-slot-1");
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function updateAttachmentRow(ctx) {
+    const lang = prefs.lang || "en-IN";
+    const draft = draftMedia[ctx];
+    const row = $(ctx + "-attach-row");
+    const pill = $(ctx + "-attach-pill");
+    if (!row || !pill) return;
+    const parts = [];
+    if (draft.imageDataUrl) parts.push(t(lang, "photoReady"));
+    if (draft.audioDataUrl) parts.push(t(lang, "voiceReady"));
+    if (parts.length === 0) {
+      row.hidden = true;
+      pill.textContent = "";
+    } else {
+      pill.textContent = parts.join(" · ");
+      row.hidden = false;
+    }
+  }
+
+  function renderStories() {
+    const container = $("story-rings");
+    const addBtn = $("btn-add-story");
+    if (!container || !addBtn) return;
+    while (container.lastElementChild && container.lastElementChild !== addBtn) {
+      container.removeChild(container.lastElementChild);
+    }
+    for (const st of stories.slice(0, 12)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "story-ring-btn";
+
+      const ringOuter = document.createElement("span");
+      ringOuter.className = "ring-outer";
+      const ringInner = document.createElement("span");
+      ringInner.className = "ring-inner";
+      ringInner.textContent = initialsOf(st.name);
+      ringOuter.appendChild(ringInner);
+
+      const label = document.createElement("span");
+      label.className = "story-name";
+      label.textContent = st.name;
+
+      btn.append(ringOuter, label);
+      btn.addEventListener("click", () => openStoryDialog(st));
+      container.appendChild(btn);
+    }
+  }
+
+  function openStoryDialog(story) {
+    const dlg = $("story-dialog");
+    if (!dlg) return;
+    $("story-modal-author").textContent = story.name;
+    $("story-modal-meta").textContent = [story.city, story.time].filter(Boolean).join(" · ");
+    $("story-modal-text").textContent = story.text || "";
+
+    const imgEl = $("story-modal-img");
+    const cleanImg = sanitizeMediaDataUrl(story.imageDataUrl, "image");
+    if (cleanImg) {
+      imgEl.src = cleanImg;
+      imgEl.hidden = false;
+    } else {
+      imgEl.removeAttribute("src");
+      imgEl.hidden = true;
+    }
+
+    const audioWrap = $("story-modal-audio-wrap");
+    const audioEl = $("story-modal-audio");
+    const cleanAudio = sanitizeMediaDataUrl(story.audioDataUrl, "audio");
+    if (cleanAudio) {
+      audioEl.src = cleanAudio;
+      audioWrap.hidden = false;
+    } else {
+      audioEl.removeAttribute("src");
+      audioWrap.hidden = true;
+    }
+    dlg.showModal();
+  }
+
+  function buildSocialPostCard(post) {
+    const lang = prefs.lang || "en-IN";
+    const card = document.createElement("article");
+    card.className = "post-card";
+
+    const head = document.createElement("div");
+    head.className = "post-head";
+
+    const authorRow = document.createElement("div");
+    authorRow.className = "post-author-row";
+    const av = document.createElement("div");
+    av.className = "user-avatar-sm";
+    av.textContent = initialsOf(post.authorName);
+
+    const metaWrap = document.createElement("div");
+    const nameEl = document.createElement("div");
+    nameEl.className = "author-name";
+    nameEl.textContent = post.authorName;
+    const subEl = document.createElement("div");
+    subEl.className = "post-meta";
+    subEl.textContent = [post.handle, post.wardLabel, formatRelativeTime(post.createdAt)].filter(Boolean).join(" · ");
+    metaWrap.append(nameEl, subEl);
+    authorRow.append(av, metaWrap);
+
+    const followBtn = document.createElement("button");
+    followBtn.type = "button";
+    const isFollowed = following.has(post.pubkey);
+    followBtn.className = "follow-pill-btn" + (isFollowed ? " following" : "");
+    followBtn.textContent = isFollowed ? t(lang, "followingBtn") : t(lang, "followBtn");
+    followBtn.addEventListener("click", () => {
+      if (following.has(post.pubkey)) following.delete(post.pubkey);
+      else following.add(post.pubkey);
+      saveJsonStorage("following", Array.from(following));
+      renderSocialFeed();
+      renderExploreFeed();
+    });
+
+    head.append(authorRow, followBtn);
+    card.appendChild(head);
+
+    if (post.isAiGenerated) {
+      const aiBadge = document.createElement("span");
+      aiBadge.className = "badge-soft";
+      aiBadge.textContent = "AI-Generated (self-declared)";
+      card.appendChild(aiBadge);
+    }
+
+    if (post.text) {
+      const p = document.createElement("p");
+      p.className = "post-body";
+      p.textContent = post.text;
+      card.appendChild(p);
+    }
+
+    const cleanImg = sanitizeMediaDataUrl(post.imageDataUrl, "image");
+    if (cleanImg) {
+      const img = document.createElement("img");
+      img.className = "post-media-img";
+      img.alt = "Neighborhood photo";
+      img.src = cleanImg;
+      card.appendChild(img);
+    }
+
+    const cleanAudio = sanitizeMediaDataUrl(post.audioDataUrl, "audio");
+    if (cleanAudio) {
+      const audio = document.createElement("audio");
+      audio.className = "post-audio";
+      audio.controls = true;
+      audio.src = cleanAudio;
+      card.appendChild(audio);
+    }
+
+    const reactionBar = document.createElement("div");
+    reactionBar.className = "civic-reaction-bar";
+    reactionBar.setAttribute("role", "group");
+    reactionBar.setAttribute("aria-label", "Civic reactions");
+    const counts = ensurePostReactionCounts(post);
+
+    for (const r of CIVIC_REACTIONS) {
+      const rKey = post.id + ":" + r.code;
+      const activeNow = r.code === "support"
+        ? (likedIds.has(post.id) || Object.hasOwn(myReactionEventIds, rKey))
+        : Object.hasOwn(myReactionEventIds, rKey);
+      const isActive = activeNow;
+      const count = Number(counts[r.code]) || 0;
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "reaction-pill" + (isActive ? " active" : "");
+      pill.dataset.reaction = r.code;
+      pill.setAttribute("aria-pressed", isActive ? "true" : "false");
+      const label = t(lang, r.labelKey);
+      pill.title = label;
+      pill.setAttribute("aria-label", label + (count > 0 ? " (" + count + ")" : ""));
+      pill.appendChild(document.createTextNode(count > 0 ? `${r.emoji} ${count}` : r.emoji));
+      pill.addEventListener("click", async () => {
+        const currentCounts = ensurePostReactionCounts(post);
+        const activeNow = r.code === "support"
+          ? (likedIds.has(post.id) || Boolean(myReactionEventIds[rKey]))
+          : Boolean(myReactionEventIds[rKey]);
+        if (activeNow) {
+          const prevEvId = myReactionEventIds[rKey];
+          delete myReactionEventIds[rKey];
+          seenReactionByActor.delete(`${post.id}:${profile.pubkeyHex}:${r.code}`);
+          if (prevEvId) reactionEventMeta.delete(prevEvId);
+          if (r.code === "support") {
+            likedIds.delete(post.id);
+            saveJsonStorage("liked", Array.from(likedIds));
+          }
+          currentCounts[r.code] = Math.max(0, (Number(currentCounts[r.code]) || 0) - 1);
+          if (r.code === "support") post.likes = currentCounts.support;
+          saveJsonStorage("myReactionEventIds", myReactionEventIds);
+          renderSocialFeed();
+          renderExploreFeed();
+          if (prevEvId && typeof prevEvId === "string" && /^[0-9a-f]{64}$/i.test(prevEvId)) {
+            const delEv = signNip01Event(profile.secretKeyHex, {
+              kind: 5,
+              created_at: Math.floor(Date.now() / 1000),
+              tags: [["e", prevEvId]],
+              content: "undo reaction",
+            });
+            await relay.publish(delEv);
+          }
+        } else {
+          const ev = signNip01Event(profile.secretKeyHex, {
+            kind: 7,
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [["e", post.id], ["p", post.pubkey], ["civic-reaction", r.code]],
+            content: r.nip25,
+          });
+          myReactionEventIds[rKey] = ev.id;
+          setBoundedMap(seenReactionByActor, `${post.id}:${profile.pubkeyHex}:${r.code}`, ev.id);
+          setBoundedMap(reactionEventMeta, ev.id, { type: "reaction", postId: post.id, pubkey: profile.pubkeyHex, code: r.code });
+          if (r.code === "support") {
+            likedIds.add(post.id);
+            saveJsonStorage("liked", Array.from(likedIds));
+          }
+          currentCounts[r.code] = (Number(currentCounts[r.code]) || 0) + 1;
+          if (r.code === "support") post.likes = currentCounts.support;
+          saveJsonStorage("myReactionEventIds", myReactionEventIds);
+          renderSocialFeed();
+          renderExploreFeed();
+          await relay.publish(ev);
+        }
+      });
+      reactionBar.appendChild(pill);
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "post-footer-bar";
+
+    const isReposted = repostedIds.has(post.id);
+    const repostBtn = document.createElement("button");
+    repostBtn.type = "button";
+    repostBtn.className = "engage-btn" + (isReposted ? " active" : "");
+    repostBtn.setAttribute("aria-pressed", isReposted ? "true" : "false");
+    repostBtn.appendChild(createIconSvg("repost"));
+    repostBtn.appendChild(document.createTextNode(
+      " " + t(lang, isReposted ? "undoRepostBtn" : "repostBtn") + " (" + post.reposts + ")"
+    ));
+    repostBtn.addEventListener("click", async () => {
+      if (repostedIds.has(post.id)) {
+        const prevEvId = repostEventIds[post.id];
+        repostedIds.delete(post.id);
+        delete repostEventIds[post.id];
+        seenRepostByActor.delete(`${post.id}:${profile.pubkeyHex}`);
+        if (prevEvId) reactionEventMeta.delete(prevEvId);
+        post.reposts = Math.max(0, (Number(post.reposts) || 0) - 1);
+        saveJsonStorage("reposted", Array.from(repostedIds));
+        saveJsonStorage("repostEventIds", repostEventIds);
+        renderSocialFeed();
+        renderExploreFeed();
+        if (prevEvId && typeof prevEvId === "string" && /^[0-9a-f]{64}$/i.test(prevEvId)) {
+          const delEv = signNip01Event(profile.secretKeyHex, {
+            kind: 5,
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [["e", prevEvId]],
+            content: "undo repost",
+          });
+          await relay.publish(delEv);
+        }
+      } else {
+        const ev = signNip01Event(profile.secretKeyHex, {
+          kind: 6,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [["e", post.id]],
+          content: "",
+        });
+        repostedIds.add(post.id);
+        repostEventIds[post.id] = ev.id;
+        setBoundedMap(seenRepostByActor, `${post.id}:${profile.pubkeyHex}`, ev.id);
+        setBoundedMap(reactionEventMeta, ev.id, { type: "repost", postId: post.id, pubkey: profile.pubkeyHex });
+        post.reposts = (Number(post.reposts) || 0) + 1;
+        saveJsonStorage("reposted", Array.from(repostedIds));
+        saveJsonStorage("repostEventIds", repostEventIds);
+        renderSocialFeed();
+        renderExploreFeed();
+        await relay.publish(ev);
+      }
+    });
+
+    const replies = Array.isArray(replyStore[post.id]) ? replyStore[post.id] : [];
+    const replyToggle = document.createElement("button");
+    replyToggle.type = "button";
+    replyToggle.className = "engage-btn";
+    replyToggle.appendChild(createIconSvg("comment"));
+    replyToggle.appendChild(document.createTextNode(" " + t(lang, "replyBtn") + " (" + replies.length + ")"));
+
+    footer.append(replyToggle, repostBtn);
+    card.append(reactionBar, footer);
+
+    const replyArea = document.createElement("div");
+    replyArea.hidden = true;
+
+    const replyList = document.createElement("div");
+    replyList.className = "reply-list";
+    for (const r of replies) {
+      const item = document.createElement("div");
+      item.className = "reply-item";
+      const strong = document.createElement("strong");
+      strong.textContent = r.author + ": ";
+      item.append(strong, document.createTextNode(r.text));
+      replyList.appendChild(item);
+    }
+
+    const replyBox = document.createElement("div");
+    replyBox.className = "reply-box";
+    const rInput = document.createElement("input");
+    rInput.type = "text";
+    rInput.className = "horizon-input";
+    rInput.maxLength = 240;
+    rInput.placeholder = t(lang, "replyPlaceholder");
+    const rSend = document.createElement("button");
+    rSend.type = "button";
+    rSend.className = "btn-secondary-sm";
+    rSend.textContent = t(lang, "sendReply");
+    rSend.addEventListener("click", async () => {
+      const txt = rInput.value.trim();
+      if (!txt) return;
+      if (!replyStore[post.id]) replyStore[post.id] = [];
+      replyStore[post.id].push({ author: profile.name, text: txt });
+      saveJsonStorage("replies", replyStore);
+      renderSocialFeed();
+      const rTags = [["e", post.id, "", "reply"], ["author", profile.name]];
+      if (/^[0-9a-f]{64}$/i.test(post.pubkey || "")) {
+        rTags.push(["p", post.pubkey]);
+      }
+      const replyEv = await signWithGuardianOrLocal(1, rTags, txt);
+      seenEventIds.add(replyEv.id);
+      await relay.publish(replyEv);
+    });
+    replyBox.append(rInput, rSend);
+    replyArea.append(replyList, replyBox);
+
+    replyToggle.addEventListener("click", () => {
+      replyArea.hidden = !replyArea.hidden;
+    });
+    card.appendChild(replyArea);
+    return card;
+  }
+
+  function renderSocialFeed() {
+    const lang = prefs.lang || "en-IN";
+    const listEl = $("social-feed-list");
+    if (!listEl) return;
+    listEl.textContent = "";
+
+    const currentWard = getSelectedWardRecord();
+    const areaPrefix = (currentWard.ward?.id || currentWard.id || "").split("-").slice(0, 3).join("-");
+    const filtered = socialPosts.filter((p) => {
+      if (feedFilter === "following") return following.has(p.pubkey) || p.pubkey === profile.pubkeyHex;
+      if (feedFilter === "area") return !areaPrefix || (p.wardId && p.wardId.startsWith(areaPrefix)) || p.pubkey === profile.pubkeyHex;
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "horizon-card micro-muted";
+      empty.textContent = t(lang, "emptyFeed");
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const post of filtered.slice(0, 50)) {
+      listEl.appendChild(buildSocialPostCard(post));
+    }
+  }
+
+  function renderExploreFeed() {
+    const lang = prefs.lang || "en-IN";
+    const listEl = $("explore-feed-list");
+    if (!listEl) return;
+    listEl.textContent = "";
+    const q = activeSearch.trim().toLowerCase();
+    const matched = socialPosts.filter((p) => {
+      if (!q) return true;
+      return (p.text + " " + p.authorName + " " + p.wardLabel).toLowerCase().includes(q);
+    });
+    if (matched.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "horizon-card micro-muted";
+      empty.textContent = t(lang, "emptyFeed");
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const post of matched.slice(0, 30)) {
+      listEl.appendChild(buildSocialPostCard(post));
+    }
+  }
+
+  function renderCivicIssues() {
+    const lang = prefs.lang || "en-IN";
+    const listEl = $("civic-issues-list");
+    if (!listEl) return;
+    listEl.textContent = "";
+
+    for (const issue of civicIssues.slice(0, 40)) {
+      const card = document.createElement("article");
+      card.className = "post-card";
+
+      const head = document.createElement("div");
+      head.className = "post-head";
+      const authorRow = document.createElement("div");
+      authorRow.className = "post-author-row";
+      const av = document.createElement("div");
+      av.className = "user-avatar-sm";
+      av.textContent = initialsOf(issue.authorName);
+
+      const meta = document.createElement("div");
+      const nameEl = document.createElement("div");
+      nameEl.className = "author-name";
+      nameEl.textContent = issue.authorName;
+      const subEl = document.createElement("div");
+      subEl.className = "post-meta";
+      subEl.textContent = [issue.wardLabel, formatRelativeTime(issue.createdAt)].filter(Boolean).join(" · ");
+      meta.append(nameEl, subEl);
+      authorRow.append(av, meta);
+
+      const roleBadge = document.createElement("span");
+      roleBadge.className = "badge-area";
+      roleBadge.textContent = issue.role === "visitor" ? t(lang, "visitorBadge") : t(lang, "verifiedResident");
+      head.append(authorRow, roleBadge);
+
+      const badges = document.createElement("div");
+      badges.className = "issue-badge-row";
+      const catBadge = document.createElement("span");
+      catBadge.className = "badge-soft";
+      catBadge.textContent = getCategoryLabel(issue.category);
+      badges.appendChild(catBadge);
+
+      const titleEl = document.createElement("strong");
+      titleEl.textContent = issue.title;
+      const bodyEl = document.createElement("p");
+      bodyEl.className = "post-body";
+      bodyEl.textContent = issue.body;
+
+      card.append(head, badges, titleEl, bodyEl);
+
+      const cleanImg = sanitizeMediaDataUrl(issue.imageDataUrl, "image");
+      if (cleanImg) {
+        const img = document.createElement("img");
+        img.className = "post-media-img";
+        img.alt = "Issue photo";
+        img.src = cleanImg;
+        card.appendChild(img);
+      }
+
+      const cleanAudio = sanitizeMediaDataUrl(issue.audioDataUrl, "audio");
+      if (cleanAudio) {
+        const audio = document.createElement("audio");
+        audio.className = "post-audio";
+        audio.controls = true;
+        audio.src = cleanAudio;
+        card.appendChild(audio);
+      }
+
+      const footer = document.createElement("div");
+      footer.className = "post-footer-bar";
+
+      const meTooBtn = document.createElement("button");
+      meTooBtn.type = "button";
+      meTooBtn.className = "btn-secondary-sm";
+      meTooBtn.textContent = t(lang, "meTooBtn") + " · " + issue.meTooCount;
+      meTooBtn.addEventListener("click", async () => {
+        if (!likedIds.has("metoo:" + issue.id)) {
+          likedIds.add("metoo:" + issue.id);
+          issue.meTooCount += 1;
+          saveJsonStorage("liked", Array.from(likedIds));
+          renderCivicIssues();
+          const ev = signNip01Event(profile.secretKeyHex, {
+            kind: 7,
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [["e", issue.id], ["civic-reaction", "support"]],
+            content: "+",
+          });
+          setBoundedMap(seenMeTooByActor, `${issue.id}:${profile.pubkeyHex}`, ev.id);
+          await relay.publish(ev);
+          showToast("Co-signed civic issue");
+        }
+      });
+
+      const rtiBtn = document.createElement("button");
+      rtiBtn.type = "button";
+      rtiBtn.className = "btn-secondary-sm";
+      rtiBtn.textContent = t(lang, "rtiBtn");
+      rtiBtn.addEventListener("click", () => {
+        const blob = buildPrintableRtiPdf({
+          ...issue,
+          categoryLabel: getCategoryLabel(issue.category),
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "civic-rti-" + String(issue.id).slice(0, 12) + ".pdf";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+
+      const verifyBtn = document.createElement("button");
+      verifyBtn.type = "button";
+      verifyBtn.className = "btn-secondary-sm";
+      verifyBtn.textContent = "Confirm Fixed";
+      verifyBtn.addEventListener("click", async () => {
+        const ev = await signWithGuardianOrLocal(7, [["e", issue.id], ["vote", "confirm"]], "+");
+        await relay.publish(ev);
+        showToast("Confirmation recorded");
+      });
+      const vetoBtn = document.createElement("button");
+      vetoBtn.type = "button";
+      vetoBtn.className = "btn-secondary-sm";
+      vetoBtn.textContent = "Flag Fake Fix";
+      vetoBtn.addEventListener("click", async () => {
+        const ev = await signWithGuardianOrLocal(7, [["e", issue.id], ["vote", "veto"]], "-");
+        await relay.publish(ev);
+        showToast("Fake-fix flag recorded");
+      });
+      const endorseBtn = document.createElement("button");
+      endorseBtn.type = "button";
+      endorseBtn.className = "btn-secondary-sm";
+      endorseBtn.textContent = "Endorse";
+      endorseBtn.addEventListener("click", async () => {
+        const ev = await signWithGuardianOrLocal(30882, [["d", issue.id], ["e", issue.id]], "Endorsed: " + issue.title);
+        await relay.publish(ev);
+        showToast("Public endorsement published");
+      });
+      footer.append(meTooBtn, rtiBtn, verifyBtn, vetoBtn, endorseBtn);
+      card.appendChild(footer);
+      listEl.appendChild(card);
+    }
+  }
+
+  function checkDuplicateIssue() {
+    const promptEl = $("dup-prompt");
+    const summaryEl = $("dup-summary");
+    const btnDup = $("btn-dup-metoo");
+    if (!promptEl || !summaryEl || !btnDup) return;
+    const titleWords = ($("issue-title")?.value || "").toLowerCase().split(/\s+/).filter((w) => w.length > 3);
+    const cat = $("issue-category")?.value;
+    const wardRec = getSelectedWardRecord();
+    const wardId = wardRec.ward?.id || wardRec.id || "";
+    const match = civicIssues.find(
+      (i) =>
+        (i.wardId === wardId || i.category === cat) &&
+        titleWords.some((w) => (i.title + " " + i.body).toLowerCase().includes(w))
+    );
+    if (match && titleWords.length > 0) {
+      summaryEl.textContent = "Similar report nearby: \"" + match.title + "\" (" + match.meTooCount + " co-signs)";
+      btnDup.onclick = () => {
+        if (!likedIds.has("metoo:" + match.id)) {
+          likedIds.add("metoo:" + match.id);
+          match.meTooCount += 1;
+          saveJsonStorage("liked", Array.from(likedIds));
+          renderCivicIssues();
+          showToast("Added your +1 co-sign");
+        }
+        promptEl.hidden = true;
+      };
+      promptEl.hidden = false;
+    } else {
+      promptEl.hidden = true;
+    }
+  }
+
+  function updatePollUi() {
+    if ($("poll-count-1")) $("poll-count-1").textContent = String(pollVotes.opt1) + " votes";
+    if ($("poll-count-2")) $("poll-count-2").textContent = String(pollVotes.opt2) + " votes";
+    if ($("wallet-sats")) $("wallet-sats").textContent = String(creditsBalance) + " pts";
+    if ($("polls-score-value")) {
+      let liveScore = Math.max(0, Math.min(100, 100 - civicIssues.length * 2));
+      if (engine) {
+        try {
+          const validRecords = civicIssues.map((i) => i.rawRecord).filter(Boolean);
+          const wardId = validRecords[0]?.ward_id || "IN-KA-BLR-W148";
+          const res = engineCall({
+            op: "compute_ward_chi",
+            ward_id: wardId,
+            records: validRecords,
+            population_factor: 1.0,
+            now_utc: nowSec(),
+          });
+          if (res?.scorecard?.chi && typeof res.scorecard.chi.chi_score === "number") {
+            liveScore = Math.round(res.scorecard.chi.chi_score);
+          }
+        } catch {}
+      }
+      $("polls-score-value").textContent = String(liveScore) + " / 100";
+    }
+  }
+
+  function applyLanguage(langCode) {
+    const meta = getLangMeta(langCode);
+    prefs.lang = meta.code;
+    saveJsonStorage("prefs", prefs);
+    document.documentElement.lang = meta.code;
+    document.documentElement.dir = meta.dir;
+
+    if ($("brand-title")) $("brand-title").textContent = t(meta.code, "appTitle");
+    if ($("nav-feed")) $("nav-feed").textContent = t(meta.code, "navFeed");
+    if ($("nav-explore")) $("nav-explore").textContent = t(meta.code, "navExplore");
+    if ($("nav-apps")) $("nav-apps").textContent = t(meta.code, "navApps");
+    if ($("btn-easy-view")) $("btn-easy-view").textContent = t(meta.code, "easyView");
+    if ($("btn-theme")) $("btn-theme").textContent = t(meta.code, "darkTheme");
+    if ($("https-banner-text")) $("https-banner-text").textContent = t(meta.code, "httpsTip");
+    if ($("https-open-btn")) $("https-open-btn").textContent = t(meta.code, "openHttps");
+
+    if ($("stories-heading")) $("stories-heading").textContent = t(meta.code, "storiesHeading");
+    if ($("add-story-label")) $("add-story-label").textContent = t(meta.code, "addStory");
+    if ($("social-text")) $("social-text").placeholder = t(meta.code, "whatsHappening");
+    setButtonIconAndLabel($("btn-social-camera"), "camera", t(meta.code, "btnCamera"));
+    setButtonIconAndLabel($("btn-social-photo"), "photo", t(meta.code, "btnPhoto"));
+    setButtonIconAndLabel(
+      $("btn-social-voice"),
+      "mic",
+      recordingCtx === "social" ? t(meta.code, "btnStopVoice") : t(meta.code, "btnVoice")
+    );
+    if ($("btn-social-submit")) $("btn-social-submit").textContent = t(meta.code, "btnPost");
+
+    if ($("subtab-foryou")) $("subtab-foryou").textContent = t(meta.code, "forYouTab");
+    if ($("subtab-following")) $("subtab-following").textContent = t(meta.code, "tabFollowing");
+    if ($("subtab-nearby")) $("subtab-nearby").textContent = t(meta.code, "nearbyTab");
+
+    if ($("feed-search")) $("feed-search").placeholder = t(meta.code, "searchPlaceholder");
+    if ($("trending-heading")) $("trending-heading").textContent = t(meta.code, "trendingHeading");
+    if ($("explore-area-label")) $("explore-area-label").textContent = t(meta.code, "areaHealth");
+
+    if ($("app-civic-name")) $("app-civic-name").textContent = t(meta.code, "civicAppName");
+    if ($("app-civic-sub")) $("app-civic-sub").textContent = t(meta.code, "civicAppSub");
+    if ($("app-polls-name")) $("app-polls-name").textContent = t(meta.code, "pollsAppName");
+    if ($("app-polls-sub")) $("app-polls-sub").textContent = t(meta.code, "pollsAppSub");
+    if ($("app-bazaar-name")) $("app-bazaar-name").textContent = t(meta.code, "bazaarAppName");
+    if ($("app-bazaar-sub")) $("app-bazaar-sub").textContent = t(meta.code, "bazaarAppSub");
+    if ($("app-featurephone-name")) $("app-featurephone-name").textContent = t(meta.code, "featurePhoneAppName");
+    if ($("app-featurephone-sub")) $("app-featurephone-sub").textContent = t(meta.code, "featurePhoneAppSub");
+    if ($("wallet-label")) $("wallet-label").textContent = t(meta.code, "creditsLabel");
+
+    setButtonIconAndLabel($("btn-civic-back"), "back", t(meta.code, "backToFeed"));
+    setButtonIconAndLabel($("btn-polls-back"), "back", t(meta.code, "backToFeed"));
+    setButtonIconAndLabel($("btn-bazaar-back"), "back", t(meta.code, "backToFeed"));
+    if ($("civic-app-heading")) $("civic-app-heading").textContent = t(meta.code, "civicAppName");
+    if ($("role-resident-btn")) $("role-resident-btn").textContent = t(meta.code, "roleResident");
+    if ($("role-visitor-btn")) $("role-visitor-btn").textContent = t(meta.code, "roleVisitor");
+    if ($("lbl-state")) $("lbl-state").textContent = t(meta.code, "stateLabel");
+    if ($("lbl-city")) $("lbl-city").textContent = t(meta.code, "cityLabel");
+    if ($("lbl-ward")) $("lbl-ward").textContent = t(meta.code, "wardLabel");
+    if ($("loc-custom-ward")) $("loc-custom-ward").placeholder = t(meta.code, "customAreaPlaceholder");
+    if ($("lbl-category")) $("lbl-category").textContent = t(meta.code, "catLabel");
+    if ($("opt-sewage")) $("opt-sewage").textContent = t(meta.code, "catSewage");
+    if ($("opt-road")) $("opt-road").textContent = t(meta.code, "catRoad");
+    if ($("opt-garbage")) $("opt-garbage").textContent = t(meta.code, "catGarbage");
+    if ($("opt-light")) $("opt-light").textContent = t(meta.code, "catLight");
+    if ($("opt-safety")) $("opt-safety").textContent = t(meta.code, "catSafety");
+    if ($("issue-title")) $("issue-title").placeholder = t(meta.code, "titlePlaceholder");
+    if ($("issue-description")) $("issue-description").placeholder = t(meta.code, "issuePlaceholder");
+    setButtonIconAndLabel($("btn-civic-camera"), "camera", t(meta.code, "btnCamera"));
+    setButtonIconAndLabel($("btn-civic-photo"), "photo", t(meta.code, "btnPhoto"));
+    setButtonIconAndLabel(
+      $("btn-civic-voice"),
+      "mic",
+      recordingCtx === "civic" ? t(meta.code, "btnStopVoice") : t(meta.code, "btnVoice")
+    );
+    if ($("btn-civic-submit")) $("btn-civic-submit").textContent = t(meta.code, "btnSubmitIssue");
+    if ($("civic-photo-note")) $("civic-photo-note").textContent = t(meta.code, "autoPhotoNote");
+
+    if ($("poll-heading")) $("poll-heading").textContent = t(meta.code, "pollsAppName");
+    if ($("poll-question")) $("poll-question").textContent = t(meta.code, "pollQuestion");
+    if ($("poll-opt-1-label")) $("poll-opt-1-label").textContent = t(meta.code, "pollOpt1");
+    if ($("poll-opt-2-label")) $("poll-opt-2-label").textContent = t(meta.code, "pollOpt2");
+    if ($("area-health-label")) $("area-health-label").textContent = t(meta.code, "areaHealth");
+    if ($("sponsor-heading")) $("sponsor-heading").textContent = t(meta.code, "bazaarAppName");
+    if ($("btn-sponsor-cta")) $("btn-sponsor-cta").textContent = t(meta.code, "sponsorCta");
+
+    if ($("dock-feed")) $("dock-feed").textContent = t(meta.code, "navFeed");
+    if ($("dock-civic")) $("dock-civic").textContent = t(meta.code, "civicAppName");
+    if ($("dock-polls")) $("dock-polls").textContent = t(meta.code, "pollsAppName");
+    if ($("dock-bazaar")) $("dock-bazaar").textContent = t(meta.code, "bazaarAppName");
+    if ($("dock-apps")) $("dock-apps").textContent = t(meta.code, "navApps");
+
+    if ($("camera-title")) $("camera-title").textContent = t(meta.code, "captureTitle");
+    if ($("btn-capture-shot")) $("btn-capture-shot").textContent = t(meta.code, "captureShot");
+    if ($("btn-flip-cam")) $("btn-flip-cam").textContent = t(meta.code, "flipCam");
+    if ($("btn-close-cam")) $("btn-close-cam").textContent = t(meta.code, "cancelBtn");
+    if ($("profile-heading")) $("profile-heading").textContent = t(meta.code, "profileHeading");
+    if ($("lbl-display-name")) $("lbl-display-name").textContent = t(meta.code, "displayNameLabel");
+    if ($("lbl-handle")) $("lbl-handle").textContent = t(meta.code, "handleLabel");
+    if ($("btn-save-profile")) $("btn-save-profile").textContent = t(meta.code, "saveProfileBtn");
+    if ($("safety-pin-note")) $("safety-pin-note").textContent = t(meta.code, "safetyPinNote");
+    if ($("lbl-primary-pin")) $("lbl-primary-pin").textContent = t(meta.code, "primaryPinLabel");
+    if ($("lbl-duress-pin")) $("lbl-duress-pin").textContent = t(meta.code, "emergencyPinLabel");
+    if ($("btn-save-pins")) $("btn-save-pins").textContent = t(meta.code, "savePinsBtn");
+    if ($("btn-unlock-pin")) $("btn-unlock-pin").textContent = t(meta.code, "unlockBtn");
+
+    if ($("app-node-name")) $("app-node-name").textContent = t(meta.code, "nodeAppName");
+    if ($("app-node-sub")) $("app-node-sub").textContent = t(meta.code, "nodeAppSub");
+    if ($("node-app-heading")) $("node-app-heading").textContent = t(meta.code, "nodeAppName");
+    if ($("dock-node")) $("dock-node").textContent = t(meta.code, "nodeAppName");
+    if ($("btn-run-diagnostics")) $("btn-run-diagnostics").textContent = t(meta.code, "runEngineCheck");
+    if ($("lbl-node-battery")) $("lbl-node-battery").textContent = t(meta.code, "nodeBatteryLabel");
+    if ($("lbl-node-storage")) $("lbl-node-storage").textContent = t(meta.code, "nodeStorageLabel");
+    if ($("lbl-node-temp")) $("lbl-node-temp").textContent = t(meta.code, "nodeTempLabel");
+    if ($("lbl-node-offline")) $("lbl-node-offline").textContent = t(meta.code, "nodeOfflineSim");
+    if ($("btn-test-marmot")) $("btn-test-marmot").textContent = t(meta.code, "nodePrivateRoomBtn");
+    if ($("btn-test-audit")) $("btn-test-audit").textContent = t(meta.code, "nodeFairnessBtn");
+    if ($("btn-apply-governor")) $("btn-apply-governor").textContent = t(meta.code, "nodeApply");
+    setButtonIconAndLabel($("btn-node-back"), "back", t(meta.code, "backToFeed"));
+    setButtonIconAndLabel($("btn-chat-back"), "back", t(meta.code, "backToFeed"));
+    if ($("app-chat-name")) $("app-chat-name").textContent = t(meta.code, "chatAppName");
+    if ($("app-chat-sub")) $("app-chat-sub").textContent = t(meta.code, "chatAppSub");
+    if ($("chat-app-heading")) $("chat-app-heading").textContent = t(meta.code, "chatAppName");
+    if ($("dock-chat")) $("dock-chat").textContent = t(meta.code, "chatAppName");
+    if ($("chat-encrypted-hint")) $("chat-encrypted-hint").textContent = t(meta.code, "chatEncryptedHint");
+    if ($("chat-my-code-label")) $("chat-my-code-label").textContent = t(meta.code, "chatMyInviteCode");
+    if ($("btn-copy-invite")) $("btn-copy-invite").textContent = t(meta.code, "chatCopyCode");
+    if ($("chat-online-label")) $("chat-online-label").textContent = t(meta.code, "chatOnlinePeople");
+    if ($("chat-room-name")) $("chat-room-name").placeholder = t(meta.code, "chatRoomPlaceholder");
+    if ($("btn-create-chat-room")) $("btn-create-chat-room").textContent = t(meta.code, "chatCreateRoom");
+    if ($("chat-invite-input")) $("chat-invite-input").placeholder = t(meta.code, "chatPasteInvite");
+    if ($("btn-invite-member")) $("btn-invite-member").textContent = t(meta.code, "chatInviteBtn");
+    if ($("chat-msg-input")) $("chat-msg-input").placeholder = t(meta.code, "chatMsgPlaceholder");
+    if ($("btn-chat-send")) $("btn-chat-send").textContent = t(meta.code, "chatSendBtn");
+    if ($("p2p-heading")) $("p2p-heading").textContent = t(meta.code, "p2pHeading");
+    if ($("p2p-my-code-label")) $("p2p-my-code-label").textContent = t(meta.code, "p2pMyCode");
+    if ($("p2p-peer-input")) $("p2p-peer-input").placeholder = t(meta.code, "p2pPeerPlaceholder");
+    if ($("btn-p2p-connect")) $("btn-p2p-connect").textContent = t(meta.code, "p2pConnectBtn");
+    if ($("btn-p2p-share-posts")) $("btn-p2p-share-posts").textContent = t(meta.code, "p2pSharePostsBtn");
+    if ($("btn-p2p-loopback")) $("btn-p2p-loopback").textContent = t(meta.code, "p2pLoopbackBtn");
+    if ($("btn-enable-passkey")) $("btn-enable-passkey").textContent = t(meta.code, "passkeyEnableBtn");
+    if ($("btn-unlock-passkey")) $("btn-unlock-passkey").textContent = t(meta.code, "passkeyUnlockBtn");
+    updateGuardianBadge();
+    renderChatPeers();
+    renderChatRooms();
+    renderChatMessages();
+    setEngineBadge();
+
+    updateAttachmentRow("social");
+    updateAttachmentRow("civic");
+    renderSocialFeed();
+    renderExploreFeed();
+    renderCivicIssues();
+    updatePollUi();
+  }
+
+  async function processPhotoSelection(ctx, file) {
+    if (!file) return;
+    try {
+      const res = await transcodeAndScrubTo40KbWebp(file);
+      draftMedia[ctx].imageDataUrl = res.dataUrl;
+      draftMedia[ctx].imageSha = res.sha256Hex;
+      draftMedia[ctx].webpBase64 = res.webpBase64;
+      draftMedia[ctx].rgbPreviewBase64 = res.rgbPreviewBase64;
+      updateAttachmentRow(ctx);
+      showToast(t(prefs.lang || "en-IN", "photoReady"));
+    } catch {
+      showToast("Unable to process image");
+    }
+  }
+
+  async function stopCameraStream() {
+    if (cameraStream) {
+      for (const track of cameraStream.getTracks()) track.stop();
+      cameraStream = null;
+    }
+    const video = $("camera-video");
+    if (video) video.srcObject = null;
+  }
+
+  async function openCamera(ctx) {
+    activeCameraCtx = ctx;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      $(ctx + "-photo-input")?.click();
+      return;
+    }
+    await stopCameraStream();
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode }, audio: false });
+      const video = $("camera-video");
+      if (video) video.srcObject = cameraStream;
+      $("camera-dialog")?.showModal();
+    } catch {
+      $(ctx + "-photo-input")?.click();
+    }
+  }
+
+  function stopVoiceCapture() {
+    clearTimeout(recordingStopTimer);
+    if (activeSpeech) {
+      try { activeSpeech.stop(); } catch {}
+      activeSpeech = null;
+    }
+    if (activeRecorder && activeRecorder.state === "recording") {
+      try { activeRecorder.stop(); } catch {}
+    }
+    recordingCtx = "";
+    applyLanguage(prefs.lang || "en-IN");
+  }
+
+  async function toggleVoiceCapture(ctx) {
+    if (recordingCtx === ctx) {
+      stopVoiceCapture();
+      return;
+    }
+    if (recordingCtx) stopVoiceCapture();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      showToast("Open HTTPS (:8443) to record voice");
+      return;
+    }
+
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks = [];
+      const preferredMime = ["audio/ogg;codecs=opus", "audio/webm;codecs=opus"]
+        .find((m) => typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(m)) || "";
+      try {
+        activeRecorder = preferredMime
+          ? new MediaRecorder(stream, { mimeType: preferredMime, audioBitsPerSecond: 16000 })
+          : new MediaRecorder(stream, { audioBitsPerSecond: 16000 });
+      } catch {
+        // Fallback if browser rejects audioBitsPerSecond option
+        activeRecorder = preferredMime ? new MediaRecorder(stream, { mimeType: preferredMime }) : new MediaRecorder(stream);
+      }
+      recordingCtx = ctx;
+      recordingStartedMs = Date.now();
+      draftMedia[ctx].transcript = "";
+      applyLanguage(prefs.lang || "en-IN");
+
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (SpeechRec) {
+        try {
+          activeSpeech = new SpeechRec();
+          activeSpeech.lang = prefs.lang || "en-IN";
+          activeSpeech.interimResults = false;
+          activeSpeech.onresult = (ev) => {
+            const transcript = Array.from(ev.results || []).map((r) => r[0]?.transcript || "").join(" ").trim();
+            if (!transcript) return;
+            draftMedia[ctx].transcript = transcript.slice(0, 1000);
+            const targetInput = ctx === "social" ? $("social-text") : $("issue-description");
+            if (targetInput) {
+              targetInput.value = (targetInput.value ? targetInput.value + " " : "") + transcript;
+            }
+          };
+          activeSpeech.start();
+        } catch {}
+      }
+
+      activeRecorder.addEventListener("dataavailable", (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      });
+
+      activeRecorder.addEventListener("stop", async () => {
+        for (const tr of stream.getTracks()) tr.stop();
+        const blob = new Blob(chunks, { type: activeRecorder.mimeType || "audio/webm" });
+        const arr = new Uint8Array(await blob.arrayBuffer());
+        const b64 = bytesToBase64(arr);
+        if (b64.length <= MAX_VOICE_B64_CHARS) {
+          draftMedia[ctx].audioDataUrl = "data:" + blob.type + ";base64," + b64;
+          draftMedia[ctx].audioB64 = b64;
+          draftMedia[ctx].audioMime = String(blob.type || "audio/webm").split(";")[0];
+          draftMedia[ctx].audioMs = Math.max(500, Math.min(15000, Date.now() - recordingStartedMs));
+          updateAttachmentRow(ctx);
+          showToast(t(prefs.lang || "en-IN", "voiceReady"));
+        } else {
+          showToast("Voice note recorded");
+        }
+        recordingCtx = "";
+        applyLanguage(prefs.lang || "en-IN");
+      });
+
+      activeRecorder.start();
+      recordingStopTimer = setTimeout(() => stopVoiceCapture(), 15000);
+    } catch {
+      if (stream) {
+        for (const tr of stream.getTracks()) {
+          try { tr.stop(); } catch {}
+        }
+      }
+      activeRecorder = null;
+      recordingCtx = "";
+      showToast("Microphone permission unavailable");
+    }
+  }
+
+  function ingestNostrEvent(ev) {
+    if (!ev || !ev.id || seenEventIds.has(ev.id)) return;
+    seenEventIds.add(ev.id);
+
+    if (ev.kind === 0) {
+      try {
+        const meta = JSON.parse(ev.content || "{}");
+        authorProfiles.set(ev.pubkey, {
+          name: String(meta.display_name || meta.name || "Member").slice(0, 40),
+          handle: String(meta.handle || "@" + ev.pubkey.slice(0, 8)),
+        });
+      } catch {}
+      return;
+    }
+
+    if (ev.kind === 1) {
+      if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+      const replyTargetId = (ev.tags || []).find((tg) => tg[0] === "e" && tg[3] === "reply")?.[1]
+        || (ev.tags || []).find((tg) => tg[0] === "e")?.[1];
+      if (replyTargetId && /^[0-9a-f]{64}$/i.test(replyTargetId)) {
+        if (duressWiped) return;
+        const key = replyTargetId.toLowerCase();
+        if (!Object.hasOwn(replyStore, key)) replyStore[key] = [];
+        if (replyStore[key].length >= 50) return;
+        const rAuthor = authorProfiles.get(ev.pubkey)?.name || parseTagValue(ev.tags, "author") || "Neighbor " + ev.pubkey.slice(0, 5);
+        replyStore[key].push({ author: rAuthor, text: String(ev.content || "").slice(0, 240) });
+        saveJsonStorage("replies", replyStore);
+        renderSocialFeed();
+        return;
+      }
+      const known = authorProfiles.get(ev.pubkey);
+      const wardId = parseTagValue(ev.tags, "ward") || "IN-KA-BLR-W148";
+      const locMeta = findLocationByWardId(wardId);
+      const imageDataUrl = sanitizeMediaDataUrl(parseTagValue(ev.tags, "image"), "image");
+      const audioDataUrl = sanitizeMediaDataUrl(parseTagValue(ev.tags, "audio"), "audio");
+      const post = {
+        id: ev.id,
+        pubkey: ev.pubkey,
+        authorName: known?.name || parseTagValue(ev.tags, "author") || "Neighbor " + ev.pubkey.slice(0, 5),
+        handle: known?.handle || "@" + ev.pubkey.slice(0, 8),
+        wardId,
+        wardLabel: locMeta.label,
+        text: String(ev.content || "").slice(0, 500),
+        createdAt: ev.created_at || Math.floor(Date.now() / 1000),
+        likes: 0,
+        reposts: 0,
+        imageDataUrl,
+        audioDataUrl,
+        isAiGenerated: (ev.tags || []).some((tg) => tg[0] === "sgi" && tg[1] === "ai-generated"),
+      };
+      socialPosts.unshift(post);
+      if (duressWiped) return;
+      if (imageDataUrl || audioDataUrl) {
+        stories.unshift({
+          id: "story-" + ev.id,
+          name: post.authorName.split(" ")[0],
+          city: locMeta.label,
+          time: "Just now",
+          text: post.text || "Voice / Photo update",
+          imageDataUrl,
+          audioDataUrl,
+        });
+        renderStories();
+      }
+      renderSocialFeed();
+      renderExploreFeed();
+      return;
+    }
+
+    if (ev.kind === 30405) {
+      try {
+        const ad = JSON.parse(ev.content || "{}");
+        const nowSec = Math.floor(Date.now() / 1000);
+        const expSec = Number(ad.expires_at_utc || parseTagValue(ev.tags, "exp") || 0);
+        if (expSec > 0 && expSec < nowSec) return;
+        const reg = String(ad.region || parseTagValue(ev.tags, "region") || "IN").trim().toUpperCase();
+        const geoPrefixes = Array.isArray(ad.target_geohash_prefixes)
+          ? ad.target_geohash_prefixes.map((g) => String(g || "").trim().toLowerCase())
+          : [];
+        const inGeos = ["t4","t5","t6","t7","t9","td","te","tf","tg","ts","tt","tu","tv","tw","tx","w4","w5","wh"];
+        const hasInGeo = geoPrefixes.some((g) => inGeos.some((p) => g.startsWith(p)))
+          || (ev.tags || []).some((tg) => tg[0] === "g" && inGeos.some((p) => String(tg[1] || "").trim().toLowerCase().startsWith(p)));
+        const isIn = ["IN", "IND", "INDIA", "356"].includes(reg) || reg.startsWith("IN-") || hasInGeo;
+        const hasMintTag = (ev.tags || []).some((tg) => (tg[0] === "mint" || tg[0] === "cashu_mint_url") && String(tg[1] || "").trim());
+        const rail = String(ad.settlement_rail || "").trim().toUpperCase();
+        const cur = String(ad.currency_unit || "").trim().toUpperCase();
+        if (isIn && (ad.cashu_mint_url || hasMintTag || rail === "CASHU" || cur === "SAT")) return;
+        const cid = String(ad.campaign_id || parseTagValue(ev.tags, "d") || ev.id).slice(0, 64);
+        if (!liveBazaarAds.some((x) => x.campaignId === cid)) {
+          liveBazaarAds.unshift({
+            campaignId: cid,
+            advertiserName: String(ad.advertiser_name || "Local Shop").slice(0, 60),
+            headline: String(ad.headline || "Sponsored Notice").slice(0, 90),
+            bodyCopy: String(ad.body_copy || "").slice(0, 180),
+          });
+          if (liveBazaarAds.length > 50) liveBazaarAds.length = 50;
+          if (activeView === "bazaar") renderBazaarAds();
+        }
+      } catch {}
+      return;
+    }
+
+    if (ev.kind === 30880) {
+      let title = parseTagValue(ev.tags, "title") || "Neighborhood Issue";
+      let body = String(ev.content || "");
+      let category = parseTagValue(ev.tags, "cat") || "safety";
+      const role = parseTagValue(ev.tags, "role") || "resident";
+      const wardId = parseTagValue(ev.tags, "ward") || "IN-KA-BLR-W148";
+      const locMeta = findLocationByWardId(wardId);
+      let parsedRecord = null;
+      try {
+        const parsed = JSON.parse(ev.content || "{}");
+        if (parsed.issue_id && parsed.ward_id && parsed.statutory_rule_id) parsedRecord = parsed;
+        if (parsed.title) title = String(parsed.title);
+        if (parsed.summary) body = String(parsed.summary);
+        if (parsed.statutory_rule_id) category = String(parsed.statutory_rule_id);
+      } catch {}
+      if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+      civicIssues.unshift({
+        id: ev.id,
+        pubkey: ev.pubkey,
+        authorName: parseTagValue(ev.tags, "author") || "Member " + ev.pubkey.slice(0, 5),
+        handle: "@" + ev.pubkey.slice(0, 8),
+        wardId,
+        wardLabel: locMeta.label,
+        category,
+        role,
+        title,
+        body,
+        rawRecord: parsedRecord,
+        createdAt: ev.created_at || Math.floor(Date.now() / 1000),
+        meTooCount: 1,
+        imageDataUrl: sanitizeMediaDataUrl(parseTagValue(ev.tags, "image"), "image"),
+        audioDataUrl: sanitizeMediaDataUrl(parseTagValue(ev.tags, "audio"), "audio"),
+      });
+      renderCivicIssues();
+      return;
+    }
+
+    if (ev.kind === 7) {
+      if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+      const targetId = parseTagValue(ev.tags, "e");
+      const code = parseCivicReactionFromEvent(ev);
+      if (!code) return; // Fail closed on unknown/rage/oversized reactions
+      const post = socialPosts.find((p) => p.id === targetId);
+      if (post) {
+        const actorKey = `${targetId}:${ev.pubkey}:${code}`;
+        if (!seenReactionByActor.has(actorKey)) {
+          setBoundedMap(seenReactionByActor, actorKey, ev.id);
+          setBoundedMap(reactionEventMeta, ev.id, { type: "reaction", postId: targetId, pubkey: ev.pubkey, code });
+          const counts = ensurePostReactionCounts(post);
+          counts[code] = (Number(counts[code]) || 0) + 1;
+          if (code === "support") post.likes = counts.support;
+          renderSocialFeed();
+          renderExploreFeed();
+        }
+      }
+      const iss = civicIssues.find((i) => i.id === targetId);
+      if (iss && code === "support") {
+        const meTooKey = `${targetId}:${ev.pubkey}`;
+        if (!seenMeTooByActor.has(meTooKey)) {
+          setBoundedMap(seenMeTooByActor, meTooKey, ev.id);
+          iss.meTooCount += 1;
+          renderCivicIssues();
+        }
+      }
+      return;
+    }
+
+    if (ev.kind === 6) {
+      if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+      const targetId = parseTagValue(ev.tags, "e");
+      const post = socialPosts.find((p) => p.id === targetId);
+      if (post) {
+        const actorKey = `${targetId}:${ev.pubkey}`;
+        if (!seenRepostByActor.has(actorKey)) {
+          setBoundedMap(seenRepostByActor, actorKey, ev.id);
+          setBoundedMap(reactionEventMeta, ev.id, { type: "repost", postId: targetId, pubkey: ev.pubkey });
+          post.reposts = (Number(post.reposts) || 0) + 1;
+          renderSocialFeed();
+          renderExploreFeed();
+        }
+      }
+      return;
+    }
+
+    if (ev.kind === 5) {
+      if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+      // Honor author-matching NIP-09 Undo for social reactions & reposts only (never accountability issues!)
+      const delIds = (ev.tags || []).filter((tg) => tg[0] === "e" && tg[1]).map((tg) => tg[1]);
+      let changed = false;
+      for (const delId of delIds) {
+        const meta = reactionEventMeta.get(delId);
+        if (!meta || meta.pubkey !== ev.pubkey) continue;
+        const post = socialPosts.find((p) => p.id === meta.postId);
+        if (!post) continue;
+        if (meta.type === "reaction") {
+          const actorKey = `${meta.postId}:${meta.pubkey}:${meta.code}`;
+          if (seenReactionByActor.get(actorKey) === delId) {
+            seenReactionByActor.delete(actorKey);
+            const counts = ensurePostReactionCounts(post);
+            counts[meta.code] = Math.max(0, (Number(counts[meta.code]) || 0) - 1);
+            if (meta.code === "support") post.likes = counts.support;
+            changed = true;
+          }
+        } else if (meta.type === "repost") {
+          const actorKey = `${meta.postId}:${meta.pubkey}`;
+          if (seenRepostByActor.get(actorKey) === delId) {
+            seenRepostByActor.delete(actorKey);
+            post.reposts = Math.max(0, (Number(post.reposts) || 0) - 1);
+            changed = true;
+          }
+        }
+        reactionEventMeta.delete(delId);
+      }
+      if (changed) {
+        renderSocialFeed();
+        renderExploreFeed();
+      }
+      return;
+    }
+
+    if (ev.kind === 1018) {
+      const opt = parseTagValue(ev.tags, "opt") || String(parseTagValue(ev.tags, "response") || "").replace("opt", "");
+      if (opt === "1") pollVotes.opt1 += 1;
+      if (opt === "2") pollVotes.opt2 += 1;
+      updatePollUi();
+      return;
+    }
+
+    if (ev.kind === 3 && ev.pubkey === profile.pubkeyHex) {
+      for (const tg of ev.tags || []) {
+        if (tg[0] === "p" && /^[0-9a-f]{64}$/i.test(tg[1] || "")) {
+          following.add(tg[1].toLowerCase());
+        }
+      }
+      saveJsonStorage("following", Array.from(following));
+      renderSocialFeed();
+      return;
+    }
+
+    if (ev.kind === 1059) {
+      const toPk = parseTagValue(ev.tags, "p");
+      if (toPk === profile.pubkeyHex && engine && profile.secretKeyHex) {
+        try {
+          const dec = engineCall({
+            op: "nip17_unwrap_dm",
+            recipient_sk_hex: profile.secretKeyHex,
+            gift_wrap: ev,
+          });
+          appendDmMessage(String(dec.sender_pubkey_hex || "").slice(0, 8), dec.content || "");
+        } catch {}
+      }
+      return;
+    }
+
+    if (ev.kind === 1068) {
+      const opts = (ev.tags || []).filter((tg) => tg[0] === "option").map((tg) => ({ code: tg[1], label: tg[2] || tg[1] }));
+      if (opts.length >= 2) {
+        dynamicPolls.unshift({
+          id: ev.id,
+          question: String(ev.content || "Community poll").slice(0, 140),
+          opts,
+          counts: {},
+        });
+        if (dynamicPolls.length > 50) dynamicPolls.length = 50;
+        renderDynamicPolls();
+      }
+      return;
+    }
+
+    if (ev.kind === 30443 || ev.kind === 443) {
+      if (ev.pubkey === profile.pubkeyHex) return;
+      const author = parseTagValue(ev.tags, "author") || ("Member " + ev.pubkey.slice(0, 5));
+      const shortCode = parseTagValue(ev.tags, "code") || ev.pubkey.slice(0, 6).toUpperCase();
+      if (ev.content && ev.content.length < 4096) {
+        onlineChatPeers.set(ev.pubkey, { pubkey: ev.pubkey, author, shortCode, kpJson: ev.content });
+        renderChatPeers();
+      }
+      return;
+    }
+
+    if (ev.kind === 444) {
+      handleIncomingWelcomeEvent(ev);
+      return;
+    }
+
+    if (ev.kind === 445) {
+      handleIncomingGroupFrameEvent(ev);
+      return;
+    }
+
+    if (ev.kind === 29211) {
+      const roomTag = parseTagValue(ev.tags, "room");
+      if (roomTag) {
+        handleIncomingAudioSignal(ev, roomTag);
+      } else {
+        handleIncomingP2pSignal(ev);
+      }
+    }
+  }
+
+  const relay = new LiveRelayClient({
+    onEvent: (ev) => {
+      if (ev && ev.id && recentSignedEvents.length < 20 && (ev.kind === 1 || ev.kind === 30880 || ev.kind === 1018)) {
+        recentSignedEvents.push(ev);
+      }
+      ingestNostrEvent(ev);
+    },
+    onOutboxChange: (count) => renderOutboxBadge(count),
+    onStatus: (online) => {
+      relayOnline = online;
+      const el = $("relay-status");
+      if (!el) return;
+      el.textContent = t(prefs.lang || "en-IN", online ? "liveOnline" : "liveOffline");
+      el.className = "status-pill " + (online ? "status-online" : "status-offline");
+      if (online) {
+        advertiseChatKeyPackage();
+      }
+    },
+  });
+
+  // ---- Rust WebAssembly engine: the 13 on-device engines run here (no server involved) ----
+  let engine = null;
+  let relayOnline = false;
+  let guardianEnrolled = Boolean(loadJsonStorage("guardian_enrolled", false));
+  let myKeyPackageJson = "";
+  let myKeyPackagePublished = false;
+  let activeChatRoom = "";
+  const onlineChatPeers = new Map();
+  const chatRooms = new Map();
+  const chatMessages = new Map();
+  const pendingWelcomes = [];
+  const seenSentFrameSigs = new Set();
+  const recentSignedEvents = [];
+  const DIAG_CRATE_INDEX = {
+    "civic-types": 1,
+    "civic-storage-duress": 2,
+    "civic-crypto-frostr": 3,
+    "civic-dedup-media": 4,
+    "civic-media-blossom": 5,
+    "civic-accountability-engine": 6,
+    "civic-legal-rti": 7,
+    "civic-swarm-governor": 8,
+    "civic-router-transport": 9,
+    "civic-marmot-mls": 10,
+    "civic-cashu-ads": 11,
+    "civic-cvm-npu": 12,
+    "civic-ffi-core": 13,
+  };
+  const nowSec = () => Math.floor(Date.now() / 1000);
+
+  // Direct Phone-to-Phone WebRTC state
+  const P2P_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  function makeShortCode() {
+    const arr = new Uint8Array(6);
+    crypto.getRandomValues(arr);
+    let out = "";
+    for (let i = 0; i < 6; i++) out += P2P_CHARS[arr[i] % P2P_CHARS.length];
+    return out.slice(0, 3) + "-" + out.slice(3);
+  }
+  const p2pMyCode = loadJsonStorage("p2p_code", "") || makeShortCode();
+  saveJsonStorage("p2p_code", p2pMyCode);
+  let p2pConn = null;
+  let p2pChannel = null;
+
+  function engineCall(cmd) {
+    if (!engine) throw new Error("engine unavailable");
+    return JSON.parse(engine.dispatch(JSON.stringify(cmd)));
+  }
+
+  function errText(e) {
+    return String(e && e.message ? e.message : e).slice(0, 160);
+  }
+
+  function setEngineBadge() {
+    const badge = $("wasm-engine-badge");
+    if (!badge) return;
+    const lang = prefs.lang || "en-IN";
+    badge.textContent = engine ? t(lang, "nodeEngineOn") : t(lang, "nodeEngineOff");
+  }
+
+  function updateGuardianBadge() {
+    const b = $("guardian-status-badge");
+    if (!b) return;
+    b.textContent = guardianEnrolled ? t(prefs.lang || "en-IN", "guardianActiveBadge") : "Local PIN vault";
+  }
+
+  async function bootEngine() {
+    try {
+      if (typeof WebAssembly === "undefined") throw new Error("WebAssembly unavailable");
+      const mod = await import("./wasm/civic_ffi_core.js");
+      await mod.default();
+      engine = new mod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      engineCall({ op: "configure_endpoints", relay_url: proto + "//" + location.host + "/relay", mint_url: null });
+      const snap = loadJsonStorage("vault_snapshot", "");
+      if (snap && typeof snap === "string") {
+        engineCall({ op: "import_vault_snapshot", snapshot_json: snap });
+      }
+      const dedupSnap = loadJsonStorage("dedup_index", "");
+      if (dedupSnap && typeof dedupSnap === "string") {
+        try {
+          engineCall({ op: "import_dedup_index", index_json: dedupSnap });
+        } catch {}
+      }
+      ensureChatKeyPackage();
+      for (const w of pendingWelcomes.splice(0, pendingWelcomes.length)) {
+        handleIncomingWelcomeEvent(w);
+      }
+      advertiseChatKeyPackage();
+      window.__sionSetSiraConsent = (cfg) => engineCall({ op: "set_sira_consent", config: cfg });
+      window.dispatchEvent(new CustomEvent("sion:wasm-ready"));
+      collectRealDeviceTelemetry().catch(() => null);
+      renderOutboxBadge(relay.outbox.length);
+    } catch {
+      engine = null;
+    }
+    setEngineBadge();
+    updateGuardianBadge();
+    if ($("p2p-my-code")) $("p2p-my-code").textContent = p2pMyCode;
+    if (window.PublicKeyCredential && location.protocol === "https:") {
+      if ($("btn-enable-passkey")) $("btn-enable-passkey").hidden = false;
+      if ($("btn-unlock-passkey") && loadJsonStorage("passkey_cred_id", "")) {
+        $("btn-unlock-passkey").hidden = false;
+      }
+    }
+  }
+
+  function persistVaultSnapshot() {
+    const out = engineCall({ op: "export_vault_snapshot" });
+    saveJsonStorage("vault_snapshot", out.snapshot_json);
+  }
+
+  function persistDedupIndex() {
+    if (!engine) return;
+    try {
+      const out = engineCall({ op: "export_dedup_index" });
+      saveJsonStorage("dedup_index", out.index_json);
+    } catch {}
+  }
+
+  async function guardianPost(endpoint, payload) {
+    const resp = await fetch("/api/guardian/" + endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({ ok: false }));
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.error || ("Guardian HTTP " + resp.status));
+    }
+    return data;
+  }
+
+  async function signWithGuardianOrLocal(kind, tags, content) {
+    if (engine && guardianEnrolled) {
+      try {
+        const tokInfo = engineCall({ op: "get_guardian_auth_token" });
+        const r1 = await guardianPost("round1", {
+          npub_hex: tokInfo.npub_xonly_hex,
+          auth_token: tokInfo.auth_token,
+        });
+        const begun = engineCall({
+          op: "frostr_remote_sign_begin",
+          created_at: nowSec(),
+          kind,
+          tags,
+          content,
+          guardian_commitment: r1.commitment,
+        });
+        const r2 = await guardianPost("round2", {
+          npub_hex: tokInfo.npub_xonly_hex,
+          auth_token: tokInfo.auth_token,
+          session_id: r1.session_id,
+          signing_package: begun.signing_package,
+        });
+        return engineCall({
+          op: "frostr_remote_sign_finish",
+          local_session_id: begun.local_session_id,
+          guardian_partial_sig: r2.partial_signature,
+        }).signed_event;
+      } catch {}
+    }
+    return signNip01Event(profile.secretKeyHex, {
+      kind,
+      created_at: nowSec(),
+      tags,
+      content,
+    });
+  }
+
+  function ensureChatKeyPackage() {
+    if (!engine || myKeyPackageJson) return;
+    try {
+      const out = engineCall({ op: "create_marmot_key_package", now_utc: nowSec() });
+      myKeyPackageJson = out.key_package_public_json;
+      if ($("chat-my-code-box")) $("chat-my-code-box").value = myKeyPackageJson;
+    } catch {}
+  }
+
+  async function advertiseChatKeyPackage() {
+    if (!relayOnline || !myKeyPackageJson || myKeyPackagePublished) return;
+    myKeyPackagePublished = true;
+    const ev = signNip01Event(profile.secretKeyHex, {
+      kind: 30443,
+      created_at: nowSec(),
+      tags: [["d", p2pMyCode], ["author", profile.name], ["code", p2pMyCode]],
+      content: myKeyPackageJson,
+    });
+    await relay.publish(ev);
+  }
+
+  function renderChatPeers() {
+    const wrap = $("chat-online-peers");
+    if (!wrap) return;
+    wrap.textContent = "";
+    for (const peer of onlineChatPeers.values()) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "trend-chip";
+      btn.textContent = peer.author + " (" + peer.shortCode + ")";
+      btn.addEventListener("click", () => {
+        if ($("chat-invite-input")) $("chat-invite-input").value = peer.kpJson;
+        showToast("Selected " + peer.author);
+      });
+      wrap.appendChild(btn);
+    }
+  }
+
+  function renderChatRooms() {
+    const wrap = $("chat-rooms-list");
+    if (!wrap) return;
+    wrap.textContent = "";
+    if (chatRooms.size === 0) {
+      const hint = document.createElement("span");
+      hint.className = "micro-muted";
+      hint.textContent = t(prefs.lang || "en-IN", "chatNoRooms");
+      wrap.appendChild(hint);
+      return;
+    }
+    for (const r of chatRooms.values()) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "subtab-btn" + (r.room_id === activeChatRoom ? " active" : "");
+      btn.textContent = r.room_id + " (" + r.member_count + ")";
+      btn.addEventListener("click", () => {
+        activeChatRoom = r.room_id;
+        renderChatRooms();
+        renderChatMessages();
+      });
+      wrap.appendChild(btn);
+    }
+  }
+
+  function renderChatMessages() {
+    const list = $("chat-messages-list");
+    if (!list) return;
+    list.textContent = "";
+    const msgs = chatMessages.get(activeChatRoom) || [];
+    for (const m of msgs) {
+      const div = document.createElement("div");
+      div.className = "chat-bubble" + (m.self ? " self" : "");
+      const meta = document.createElement("small");
+      meta.textContent = m.sender;
+      const body = document.createElement("span");
+      body.textContent = m.text;
+      div.append(meta, body);
+      list.appendChild(div);
+    }
+  }
+
+  function pushChatMessage(roomId, sender, text, self) {
+    if (!chatMessages.has(roomId)) chatMessages.set(roomId, []);
+    chatMessages.get(roomId).push({ sender, text, self });
+    if (roomId === activeChatRoom) renderChatMessages();
+  }
+
+  function handleIncomingWelcomeEvent(ev) {
+    if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+    if (!engine) {
+      if (pendingWelcomes.length < 20) pendingWelcomes.push(ev);
+      return;
+    }
+    const senderShort = String(ev.pubkey || "unknown").slice(0, 8);
+    if (typeof window.confirm === "function" && !window.confirm("Accept encrypted group invite from " + senderShort + "...?")) {
+      return;
+    }
+    try {
+      const welcome = JSON.parse(ev.content || "{}");
+      const joined = engineCall({ op: "join_marmot_room_from_welcome", welcome_frame: welcome });
+      chatRooms.set(joined.room_id, joined);
+      if (!activeChatRoom) activeChatRoom = joined.room_id;
+      renderChatRooms();
+      renderChatMessages();
+      showToast("Joined encrypted group: " + joined.room_id);
+    } catch {}
+  }
+
+  function handleIncomingGroupFrameEvent(ev) {
+    if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+    if (!engine) return;
+    const content = String(ev.content || "");
+    if (!content) return;
+    const sigKey = content.slice(0, 120);
+    if (seenSentFrameSigs.has(sigKey)) return;
+    let frame;
+    try {
+      frame = JSON.parse(content);
+    } catch {
+      return;
+    }
+    for (const r of chatRooms.values()) {
+      try {
+        const res = engineCall({ op: "decrypt_marmot_message", room_id: r.room_id, frame });
+        pushChatMessage(r.room_id, "Peer " + String(res.sender_pubkey_hex || "").slice(0, 6), res.plaintext_utf8, false);
+        return;
+      } catch {
+        try {
+          const upd = engineCall({ op: "apply_marmot_commit", room_id: r.room_id, commit_frame: frame, now_utc: nowSec() });
+          r.epoch = upd.epoch;
+          r.blinded_h_tag = upd.blinded_h_tag;
+          return;
+        } catch {}
+      }
+    }
+  }
+
+  function attachP2pChannel(ch) {
+    p2pChannel = ch;
+    ch.addEventListener("open", () => {
+      if ($("p2p-status")) $("p2p-status").textContent = t(prefs.lang || "en-IN", "p2pConnected");
+    });
+    ch.addEventListener("close", () => {
+      if ($("p2p-status")) $("p2p-status").textContent = t(prefs.lang || "en-IN", "p2pWaiting");
+    });
+    ch.addEventListener("message", (msg) => {
+      try {
+        const payload = JSON.parse(msg.data);
+        if (payload && payload.type === "event" && payload.event && verifyNip01Event(payload.event)) {
+          ingestNostrEvent(payload.event);
+        }
+      } catch {}
+    });
+  }
+
+  function sendP2pSignal(toCode, payload) {
+    const ev = signNip01Event(profile.secretKeyHex, {
+      kind: 29211,
+      created_at: nowSec(),
+      tags: [["to", toCode], ["from", p2pMyCode]],
+      content: JSON.stringify(payload),
+    });
+    relay.publish(ev);
+  }
+
+  function renderOutboxBadge(count) {
+    const el = $("offline-outbox-badge");
+    if (el) el.textContent = "Queued to send when online: " + String(count);
+  }
+
+  let cachedIceServers = [];
+  async function fetchIceConfig() {
+    try {
+      const ts = nowSec();
+      const msgBytes = sha256Bytes(new TextEncoder().encode("SION-ICE-V1|" + profile.pubkeyHex + "|" + ts));
+      const sigHex = signBip340SchnorrHex(msgBytes, profile.secretKeyHex);
+      const resp = await fetch("/api/guardian/ice-config", {
+        method: "GET",
+        headers: {
+          "X-Sion-Pubkey": profile.pubkeyHex,
+          "X-Sion-Timestamp": String(ts),
+          "X-Sion-Sig": sigHex,
+        },
+      });
+      if (!resp.ok) return [];
+      const data = await resp.json();
+      if (data && Array.isArray(data.iceServers)) {
+        cachedIceServers = data.iceServers;
+        return cachedIceServers;
+      }
+    } catch {}
+    return [];
+  }
+
+  function ensureP2pPeer(remoteCode) {
+    if (p2pConn) return p2pConn;
+    p2pConn = new RTCPeerConnection({ iceServers: cachedIceServers });
+    p2pConn.addEventListener("icecandidate", (e) => {
+      if (e.candidate) sendP2pSignal(remoteCode, { kind: "ice", candidate: e.candidate });
+    });
+    p2pConn.addEventListener("datachannel", (e) => attachP2pChannel(e.channel));
+    return p2pConn;
+  }
+
+  async function handleIncomingP2pSignal(ev) {
+    if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+    const to = parseTagValue(ev.tags, "to");
+    const from = parseTagValue(ev.tags, "from");
+    if (to !== p2pMyCode || !from) return;
+    let sig;
+    try {
+      sig = JSON.parse(ev.content || "{}");
+    } catch {
+      return;
+    }
+    try {
+      if (sig.kind === "offer") {
+        const peerShort = String(ev.pubkey || from).slice(0, 8);
+        if (typeof window.confirm === "function" && !window.confirm("Allow direct peer connection from " + peerShort + " (shares network IP candidates)?")) {
+          return;
+        }
+        await fetchIceConfig();
+      }
+      const pc = ensureP2pPeer(from);
+      if (sig.kind === "offer") {
+        await pc.setRemoteDescription(sig.sdp);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        sendP2pSignal(from, { kind: "answer", sdp: answer });
+      } else if (sig.kind === "answer") {
+        await pc.setRemoteDescription(sig.sdp);
+      } else if (sig.kind === "ice" && sig.candidate) {
+        await pc.addIceCandidate(sig.candidate);
+      }
+    } catch {}
+  }
+
+  function runDiagnosticsUi() {
+    const list = $("diagnostics-results");
+    if (!list) return;
+    list.textContent = "";
+    const lang = prefs.lang || "en-IN";
+    if (!engine) {
+      showToast(t(lang, "nodeEngineOff"));
+      return;
+    }
+    let report;
+    try {
+      report = engineCall({ op: "run_self_diagnostics", now_utc: nowSec() });
+    } catch (e) {
+      showToast(errText(e));
+      return;
+    }
+    for (const item of report.engines) {
+      const idx = DIAG_CRATE_INDEX[item.crate_name];
+      const li = document.createElement("li");
+      li.className = "diag-item";
+      const left = document.createElement("span");
+      const name = document.createElement("strong");
+      name.textContent = idx ? t(lang, "diagName" + idx) : item.display_name;
+      const detail = document.createElement("small");
+      detail.textContent = item.passed && idx ? t(lang, "diagOk" + idx) : item.detail;
+      left.append(name, detail);
+      const badge = document.createElement("span");
+      badge.className = item.passed ? "diag-pass" : "diag-fail";
+      badge.textContent = item.passed ? t(lang, "nodePass") : t(lang, "nodeFail");
+      li.append(left, badge);
+      list.appendChild(li);
+    }
+    showToast(report.passed_engines + " / " + report.total_engines);
+  }
+
+  function updateSliderOutputs() {
+    if ($("out-battery")) $("out-battery").textContent = $("slider-battery").value + "%";
+    if ($("out-storage")) $("out-storage").textContent = $("slider-storage").value + " MB";
+    if ($("out-temp")) $("out-temp").textContent = (Number($("slider-temp").value) / 10).toFixed(1) + " C";
+  }
+
+  function applyGovernorUi() {
+    const status = $("governor-status");
+    if (!status) return;
+    if (!engine) {
+      status.textContent = t(prefs.lang || "en-IN", "nodeEngineOff");
+      return;
+    }
+    try {
+      const out = engineCall({
+        op: "tick_hardware_governor",
+        telemetry: {
+          sampled_at_utc: nowSec(),
+          battery_pct: Math.max(20, Math.min(100, Number($("slider-battery").value) || 20)),
+          is_charging: false,
+          thermal_celsius_tenths: Math.max(200, Math.min(390, Number($("slider-temp").value) || 300)),
+          swarm_ram_used_mb: 90,
+          storage_used_mb: Number($("slider-storage").value),
+          link_type: $("toggle-offline-sim").checked ? "OfflineRadioOnly" : "WifiUnmetered",
+          estimated_task_network_bytes: 0,
+        },
+      });
+      status.textContent =
+        (out.paused_by_governor ? "Paused to protect your phone" : "Running") +
+        " | connection stage " + out.active_transport_stage +
+        " | queued radio messages " + out.queued_in865_lora_frames;
+    } catch (e) {
+      status.textContent = errText(e);
+    }
+  }
+
+  function testPrivateGroupUi() {
+    const status = $("marmot-status");
+    if (!status) return;
+    if (!engine) {
+      status.textContent = t(prefs.lang || "en-IN", "nodeEngineOff");
+      return;
+    }
+    try {
+      const room = "phone-test-" + nowSec();
+      engineCall({ op: "create_whistleblower_room", room_id: room, now_utc: nowSec() });
+      const frame = engineCall({ op: "encrypt_marmot_message", room_id: room, plaintext_utf8: "hello neighbours" });
+      let replayBlocked = false;
+      try {
+        engineCall({ op: "decrypt_marmot_message", room_id: room, frame });
+      } catch {
+        replayBlocked = true;
+      }
+      status.textContent = replayBlocked
+        ? "Private message locked and a replay was blocked"
+        : "Private message locked, but replay protection needs attention";
+    } catch (e) {
+      status.textContent = errText(e);
+    }
+  }
+
+  function testHiddenPostsUi() {
+    const status = $("audit-status");
+    if (!status) return;
+    if (!engine) {
+      status.textContent = t(prefs.lang || "en-IN", "nodeEngineOff");
+      return;
+    }
+    try {
+      const rep = engineCall({
+        op: "audit_stage1_cache_censorship",
+        suspect_endpoint_id: "stage1-swarm-cache",
+        suspect_known_event_ids_hex: [],
+        now_utc: nowSec(),
+      });
+      status.textContent = rep.censorship_confirmed
+        ? "Some posts are being hidden by this server - it was set aside"
+        : "No hidden posts found";
+    } catch (e) {
+      status.textContent = errText(e);
+    }
+  }
+
+  // View navigation bindings (top pills, dock, back buttons, app cards)
+  for (const el of document.querySelectorAll("[data-view]")) {
+    el.addEventListener("click", () => {
+      const next = el.dataset.view;
+      if (next) switchView(next);
+    });
+  }
+
+  for (const sub of document.querySelectorAll("[data-feed-filter]")) {
+    sub.addEventListener("click", () => {
+      feedFilter = sub.dataset.feedFilter || "all";
+      for (const b of document.querySelectorAll("[data-feed-filter]")) {
+        b.classList.toggle("active", b === sub);
+      }
+      renderSocialFeed();
+    });
+  }
+
+  $("btn-easy-view")?.addEventListener("click", () => {
+    prefs.senior = !prefs.senior;
+    saveJsonStorage("prefs", prefs);
+    applyThemeAndSenior();
+  });
+
+  $("btn-theme")?.addEventListener("click", () => {
+    prefs.dark = prefs.dark === false;
+    saveJsonStorage("prefs", prefs);
+    applyThemeAndSenior();
+  });
+
+  $("sel-language")?.addEventListener("change", (e) => {
+    applyLanguage(e.target.value);
+  });
+
+  $("btn-add-story")?.addEventListener("click", () => {
+    $("social-text")?.focus();
+    showToast("Write a note, snap a photo, or record a 15s voice story");
+  });
+
+  $("btn-close-story")?.addEventListener("click", () => $("story-dialog")?.close());
+
+  $("feed-search")?.addEventListener("input", (e) => {
+    activeSearch = e.target.value || "";
+    renderExploreFeed();
+  });
+
+  for (const chip of document.querySelectorAll("[data-trend]")) {
+    chip.addEventListener("click", () => {
+      const q = chip.textContent || chip.dataset.trend || "";
+      if ($("feed-search")) $("feed-search").value = q;
+      activeSearch = q;
+      renderExploreFeed();
+    });
+  }
+
+  // Composer media & submit bindings
+  $("btn-social-camera")?.addEventListener("click", () => openCamera("social"));
+  $("btn-social-photo")?.addEventListener("click", () => $("social-photo-input")?.click());
+  $("social-photo-input")?.addEventListener("change", (e) => processPhotoSelection("social", e.target.files?.[0]));
+  $("btn-social-voice")?.addEventListener("click", () => toggleVoiceCapture("social"));
+  $("btn-social-clear-attach")?.addEventListener("click", () => {
+    draftMedia.social = { imageDataUrl: "", imageSha: "", audioDataUrl: "" };
+    updateAttachmentRow("social");
+  });
+
+  $("btn-civic-camera")?.addEventListener("click", () => openCamera("civic"));
+  $("btn-civic-photo")?.addEventListener("click", () => $("civic-photo-input")?.click());
+  $("civic-photo-input")?.addEventListener("change", (e) => processPhotoSelection("civic", e.target.files?.[0]));
+  $("btn-civic-voice")?.addEventListener("click", () => toggleVoiceCapture("civic"));
+  $("btn-civic-clear-attach")?.addEventListener("click", () => {
+    draftMedia.civic = { imageDataUrl: "", imageSha: "", audioDataUrl: "" };
+    updateAttachmentRow("civic");
+  });
+
+  $("btn-flip-cam")?.addEventListener("click", async () => {
+    facingMode = facingMode === "environment" ? "user" : "environment";
+    await openCamera(activeCameraCtx);
+  });
+  $("btn-close-cam")?.addEventListener("click", async () => {
+    await stopCameraStream();
+    $("camera-dialog")?.close();
+  });
+  $("btn-capture-shot")?.addEventListener("click", async () => {
+    const video = $("camera-video");
+    if (video && video.videoWidth > 0) {
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d").drawImage(video, 0, 0);
+      const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.85));
+      if (blob) await processPhotoSelection(activeCameraCtx, blob);
+    }
+    await stopCameraStream();
+    $("camera-dialog")?.close();
+  });
+
+  $("social-composer-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = $("social-text")?.value.trim() || "";
+    const dm = draftMedia.social;
+    if (!text && !dm.imageDataUrl && !dm.audioDataUrl) return;
+
+    const wardRec = getSelectedWardRecord();
+    const tags = [
+      ["ward", wardRec.ward?.id || wardRec.id || "IN-KA-BLR-W148"],
+      ["author", profile.name],
+    ];
+    if (dm.imageDataUrl) {
+      try {
+        const b64 = String(dm.imageDataUrl).includes(",") ? String(dm.imageDataUrl).split(",")[1] : "";
+        const upRes = await fetch("/api/compliance/v1/media/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            image_base64: b64,
+            ai_declared: Boolean($("social-ai-flag")?.checked),
+          }),
+        });
+        if (!upRes.ok) {
+          showToast("Photo could not be uploaded for safety check");
+          return;
+        }
+        const upBody = await upRes.json();
+        if (upBody?.sha256_hex) tags.push(["x", String(upBody.sha256_hex)]);
+        showToast("Photo queued for safety review before showing publicly");
+      } catch {
+        showToast("Photo upload needs a secure connection");
+        return;
+      }
+    }
+    if (dm.audioDataUrl) tags.push(["audio", dm.audioDataUrl]);
+    if ($("social-ai-flag")?.checked) tags.push(["sgi", "ai-generated"]);
+
+    const ev = signNip01Event(profile.secretKeyHex, {
+      kind: 1,
+      created_at: Math.floor(Date.now() / 1000),
+      tags,
+      content: text,
+    });
+    ingestNostrEvent(ev);
+    $("social-text").value = "";
+    if ($("social-ai-flag")) $("social-ai-flag").checked = false;
+    draftMedia.social = { imageDataUrl: "", imageSha: "", audioDataUrl: "" };
+    updateAttachmentRow("social");
+    await relay.publish(ev);
+    showToast("Published to Feed");
+  });
+
+  // Civic Fix form listeners
+  $("role-resident-btn")?.addEventListener("click", () => {
+    activeRole = "resident";
+    $("role-resident-btn").classList.add("active");
+    $("role-visitor-btn")?.classList.remove("active");
+  });
+  $("role-visitor-btn")?.addEventListener("click", () => {
+    activeRole = "visitor";
+    $("role-visitor-btn").classList.add("active");
+    $("role-resident-btn")?.classList.remove("active");
+  });
+  $("loc-state")?.addEventListener("change", (e) => populateCities(e.target.value));
+  $("loc-city")?.addEventListener("change", (e) => populateWards($("loc-state").value, e.target.value));
+  $("loc-ward")?.addEventListener("change", (e) => {
+    if ($("custom-loc-row")) $("custom-loc-row").hidden = e.target.value !== "__custom__";
+    checkDuplicateIssue();
+  });
+  $("issue-title")?.addEventListener("input", checkDuplicateIssue);
+  $("issue-category")?.addEventListener("change", checkDuplicateIssue);
+
+  $("civic-report-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = $("issue-title")?.value.trim() || "";
+    const summary = $("issue-description")?.value.trim() || "";
+    if (!title && !summary) return;
+    const category = $("issue-category")?.value || "safety";
+    const wardRec = getSelectedWardRecord();
+    const wardId = wardRec.ward?.id || wardRec.id || "IN-KA-BLR-W148";
+    const geohash7 = wardRec.ward?.geohash7 || wardRec.geohash7 || "tdr1v9q";
+    const dm = draftMedia.civic;
+    const ruleId = category === "sewage" ? "INFRA_SEWAGE_001" : category === "road" ? "INFRA_POTHOLE_002" : "";
+    let engineIssueId = "";
+    if (engine) {
+      try {
+        if (ruleId && dm.webpBase64 && dm.rgbPreviewBase64) {
+          const out = engineCall({
+            op: "submit_photo_report",
+            statutory_rule_id: ruleId,
+            title: title || summary.slice(0, 64),
+            summary: summary || title,
+            geohash_7: geohash7,
+            raw_image_base64: dm.webpBase64,
+            rgb_width: 36,
+            rgb_height: 32,
+            rgb_preview_base64: dm.rgbPreviewBase64,
+            now_utc: nowSec(),
+          });
+          if (out.action === "PROMPT_ONE_TAP_COSIGN") {
+            $("dup-summary").textContent = "A similar report already exists nearby. Please add your +1 to it instead.";
+            $("dup-prompt").hidden = false;
+            showToast("Similar report found nearby");
+            return;
+          }
+          engineIssueId = out.created_issue_id || "";
+          persistDedupIndex();
+        } else if (dm.audioB64 && dm.audioMime) {
+          const out = engineCall({
+            op: "submit_voice_report",
+            bcp47_lang: prefs.lang || "en-IN",
+            geohash_7: geohash7,
+            duration_ms: dm.audioMs || 5000,
+            audio_mime_type: dm.audioMime,
+            audio_base64: dm.audioB64,
+            transcript_hint: dm.transcript || null,
+            now_utc: nowSec(),
+          });
+          engineIssueId = (out.issue && out.issue.issue_id) || "";
+        }
+      } catch (err) {
+        showToast("Duplicate check skipped: " + errText(err));
+      }
+    }
+    const issueId = "iss-" + Date.now();
+    const mediaSha = dm.imageSha || "cd".repeat(32);
+
+    let resolvedRuleId = category;
+    let zkProofRef = null;
+    if (!engine) {
+      showToast("Privacy engine still loading — cannot generate residency proof");
+      return;
+    }
+    try {
+      const stateCode = wardId.split("-").slice(0, 2).join("-");
+      resolvedRuleId = engineCall({
+        op: "resolve_statutory_rule_id",
+        state_code: stateCode,
+        category,
+      }).rule_id || category;
+      zkProofRef = engineCall({
+        op: "generate_residency_dleq_proof",
+        ward_id: wardId,
+        scope_id: issueId,
+      });
+    } catch (err) {
+      showToast("Residency proof error: " + errText(err));
+      return;
+    }
+
+    const deptByCategory = {
+      sewage: ["BWSSB_Executive_Engineer", "BBMP_Ward_Health_Officer"],
+      road: ["BBMP_Road_Infrastructure_AE"],
+      pothole: ["BBMP_Road_Infrastructure_AE"],
+      water: ["WATER_BOARD_EXECUTIVE_ENGINEER"],
+      waste: ["MUNICIPAL_HEALTH_OFFICER"],
+      power: ["DISCOM_ASSISTANT_ENGINEER"],
+      streetlight: ["MUNICIPAL_ELECTRICAL_ENGINEER"],
+    };
+    const depts = deptByCategory[String(category).toLowerCase()] || ["MUNICIPAL_WARD_ENGINEER"];
+
+    const payload = buildGroundIssueContent({
+      issueId,
+      wardId,
+      geohash7,
+      ruleId: resolvedRuleId,
+      title: title || summary.slice(0, 64),
+      summary: summary || title,
+      createdAtUtc: Math.floor(Date.now() / 1000),
+      mediaSha256Hex: mediaSha,
+      dhashHex: mediaSha.slice(0, 16),
+      pubkeyHex: profile.pubkeyHex,
+      depts,
+      zkProofRef,
+    });
+
+    const tags = [
+      ["d", issueId],
+      ["g", geohash7],
+      ["ward", wardId],
+      ["cat", category],
+      ["role", activeRole],
+      ["title", title || summary.slice(0, 64)],
+      ["author", profile.name],
+    ];
+    if (engineIssueId) tags.push(["engine_issue", engineIssueId]);
+    if (dm.imageDataUrl) tags.push(["image", dm.imageDataUrl]);
+    if (dm.audioDataUrl) tags.push(["audio", dm.audioDataUrl]);
+
+    const ev = await signWithGuardianOrLocal(30880, tags, JSON.stringify(payload));
+    ingestNostrEvent(ev);
+    contrib.civicReports = Number(contrib.civicReports || 0) + 1;
+    saveJsonStorage("contrib", contrib);
+    renderContributionsTable();
+    $("issue-title").value = "";
+    $("issue-description").value = "";
+    draftMedia.civic = { imageDataUrl: "", imageSha: "", audioDataUrl: "" };
+    updateAttachmentRow("civic");
+    $("dup-prompt").hidden = true;
+    await relay.publish(ev);
+    showToast("Civic Fix ticket recorded");
+  });
+
+  // Polls & Bazaar
+  for (const btn of document.querySelectorAll("[data-poll-opt]")) {
+    btn.addEventListener("click", async () => {
+      const opt = btn.dataset.pollOpt;
+      if (pollVotes.voted === opt) return;
+      pollVotes.voted = opt;
+      if (opt === "1") pollVotes.opt1 += 1;
+      if (opt === "2") pollVotes.opt2 += 1;
+      saveJsonStorage("pollVotes", pollVotes);
+      updatePollUi();
+      showToast("Vote recorded");
+      let ev = null;
+      if (engine && guardianEnrolled) {
+        try {
+          ev = await signWithGuardianOrLocal(1018, [["opt", opt]], opt);
+        } catch {
+          ev = null;
+        }
+      }
+      if (!ev && engine) {
+        try {
+          const pollId = sha256Hex(new TextEncoder().encode("sion-poll-weekly-1"));
+          ev = engineCall({ op: "cast_poll_vote", poll_event_id_hex: pollId, option_code: "opt" + opt, now_utc: nowSec() }).signed_event;
+        } catch {
+          ev = null;
+        }
+      }
+      if (!ev) {
+        ev = signNip01Event(profile.secretKeyHex, {
+          kind: 1018,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [["opt", opt]],
+          content: opt,
+        });
+      }
+      await relay.publish(ev);
+    });
+  }
+
+  $("btn-sponsor-cta")?.addEventListener("click", () => {
+    try {
+      if (localStorage.getItem("sion_age_tier_v1") === "minor_under18") {
+        showToast("Rewards and payouts are locked for under-18 accounts.");
+        return;
+      }
+    } catch {}
+    creditsBalance += 40;
+    saveJsonStorage("credits", creditsBalance);
+    updatePollUi();
+    showToast("+40 neighborhood credits added");
+  });
+
+  $("btn-run-diagnostics")?.addEventListener("click", runDiagnosticsUi);
+  $("btn-apply-governor")?.addEventListener("click", applyGovernorUi);
+  $("btn-test-marmot")?.addEventListener("click", testPrivateGroupUi);
+  $("btn-test-audit")?.addEventListener("click", testHiddenPostsUi);
+  for (const id of ["slider-battery", "slider-storage", "slider-temp"]) {
+    $(id)?.addEventListener("input", updateSliderOutputs);
+  }
+
+  // Profile & Duress PIN Vault
+  $("btn-open-account")?.addEventListener("click", () => {
+    updateHeaderAvatar();
+    $("vault-dialog")?.showModal();
+  });
+  $("btn-close-vault")?.addEventListener("click", () => $("vault-dialog")?.close());
+  $("btn-save-profile")?.addEventListener("click", async () => {
+    profile.name = ($("profile-name")?.value.trim() || "Neighborhood Member").slice(0, 40);
+    profile.handle = ($("profile-handle")?.value.trim() || "@neighbor").slice(0, 32);
+    saveJsonStorage("profile", profile);
+    updateHeaderAvatar();
+    $("vault-dialog")?.close();
+    showToast("Profile updated");
+    const ev = signNip01Event(profile.secretKeyHex, {
+      kind: 0,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [],
+      content: JSON.stringify({ name: profile.name, display_name: profile.name, handle: profile.handle }),
+    });
+    await relay.publish(ev);
+  });
+
+  $("pin-primary")?.addEventListener("input", () => {
+    const v = $("pin-primary").value || "";
+    const lbl = $("pin-strength-label");
+    if (!lbl) return;
+    const lang = prefs.lang || "en-IN";
+    if (!v) { lbl.textContent = ""; return; }
+    const mixed = /[a-z]/.test(v) && /[A-Z0-9\W]/.test(v);
+    if (v.length >= 12 || (v.length >= 9 && mixed)) lbl.textContent = t(lang, "passphraseStrengthStrong");
+    else if (v.length >= 8) lbl.textContent = t(lang, "passphraseStrengthFair");
+    else lbl.textContent = t(lang, "passphraseStrengthWeak");
+  });
+
+  $("btn-copy-invite")?.addEventListener("click", async () => {
+    if (!myKeyPackageJson) ensureChatKeyPackage();
+    try {
+      await navigator.clipboard.writeText(myKeyPackageJson);
+      showToast("Invite code copied");
+    } catch {
+      $("chat-my-code-box")?.select();
+      showToast("Press copy on the selected code");
+    }
+  });
+
+  $("btn-create-chat-room")?.addEventListener("click", () => {
+    if (!engine) { showToast(t(prefs.lang || "en-IN", "nodeEngineOff")); return; }
+    const roomId = ($("chat-room-name")?.value.trim() || ("ward-group-" + nowSec())).slice(0, 40);
+    try {
+      const res = engineCall({ op: "create_whistleblower_room", room_id: roomId, now_utc: nowSec() });
+      chatRooms.set(roomId, { room_id: roomId, epoch: 0, blinded_h_tag: res.blinded_h_tag, member_count: 1 });
+      activeChatRoom = roomId;
+      $("chat-room-name").value = "";
+      renderChatRooms();
+      renderChatMessages();
+      showToast("Created group: " + roomId);
+    } catch (e) {
+      showToast(errText(e));
+    }
+  });
+
+  $("btn-invite-member")?.addEventListener("click", async () => {
+    if (!engine || !activeChatRoom) { showToast("Create or select a group first"); return; }
+    const kpJson = $("chat-invite-input")?.value.trim() || "";
+    if (!kpJson) return;
+    try {
+      const inv = engineCall({
+        op: "invite_marmot_member",
+        room_id: activeChatRoom,
+        key_package_public_json: kpJson,
+        now_utc: nowSec(),
+      });
+      const r = chatRooms.get(activeChatRoom);
+      if (r) { r.epoch = inv.epoch; r.blinded_h_tag = inv.blinded_h_tag; r.member_count += 1; }
+      const welcomeEv = signNip01Event(profile.secretKeyHex, {
+        kind: 444,
+        created_at: nowSec(),
+        tags: [["room", activeChatRoom]],
+        content: JSON.stringify(inv.welcome_frame),
+      });
+      await relay.publish(welcomeEv);
+      const commitJson = JSON.stringify(inv.commit_frame);
+      seenSentFrameSigs.add(commitJson.slice(0, 120));
+      const commitEv = signNip01Event(profile.secretKeyHex, {
+        kind: 445,
+        created_at: nowSec(),
+        tags: [["h", inv.blinded_h_tag]],
+        content: commitJson,
+      });
+      await relay.publish(commitEv);
+      if (p2pChannel && p2pChannel.readyState === "open") {
+        p2pChannel.send(JSON.stringify({ type: "event", event: welcomeEv }));
+      }
+      $("chat-invite-input").value = "";
+      renderChatRooms();
+      showToast("Encrypted invite sent");
+    } catch (e) {
+      showToast(errText(e));
+    }
+  });
+
+  $("chat-msg-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!engine || !activeChatRoom) { showToast("Create or join a group first"); return; }
+    const text = $("chat-msg-input")?.value.trim() || "";
+    if (!text) return;
+    try {
+      const frame = engineCall({ op: "encrypt_marmot_message", room_id: activeChatRoom, plaintext_utf8: text });
+      const content = JSON.stringify(frame);
+      seenSentFrameSigs.add(content.slice(0, 120));
+      const r = chatRooms.get(activeChatRoom);
+      const ev = signNip01Event(profile.secretKeyHex, {
+        kind: 445,
+        created_at: nowSec(),
+        tags: [["h", r ? r.blinded_h_tag : "group"]],
+        content,
+      });
+      pushChatMessage(activeChatRoom, "You", text, true);
+      $("chat-msg-input").value = "";
+      await relay.publish(ev);
+      if (p2pChannel && p2pChannel.readyState === "open") {
+        p2pChannel.send(JSON.stringify({ type: "event", event: ev }));
+      }
+    } catch (err) {
+      showToast(errText(err));
+    }
+  });
+
+  $("btn-p2p-connect")?.addEventListener("click", async () => {
+    const peerCode = ($("p2p-peer-input")?.value.trim() || "").toUpperCase();
+    if (!peerCode) return;
+    try {
+      await fetchIceConfig();
+      const pc = ensureP2pPeer(peerCode);
+      const ch = pc.createDataChannel("sion-p2p");
+      attachP2pChannel(ch);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      sendP2pSignal(peerCode, { kind: "offer", sdp: offer });
+      if ($("p2p-status")) $("p2p-status").textContent = "Connecting to " + peerCode + "...";
+    } catch (err) {
+      showToast(errText(err));
+    }
+  });
+
+  $("btn-p2p-share-posts")?.addEventListener("click", () => {
+    if (!p2pChannel || p2pChannel.readyState !== "open") {
+      showToast("Connect directly to another phone first");
+      return;
+    }
+    let sent = 0;
+    for (const ev of recentSignedEvents.slice(-15)) {
+      p2pChannel.send(JSON.stringify({ type: "event", event: ev }));
+      sent += 1;
+    }
+    showToast("Sent " + sent + " posts directly");
+  });
+
+  $("btn-p2p-loopback")?.addEventListener("click", async () => {
+    const status = $("p2p-status");
+    try {
+      const a = new RTCPeerConnection({ iceServers: [] });
+      const b = new RTCPeerConnection({ iceServers: [] });
+      const chA = a.createDataChannel("loop");
+      a.addEventListener("icecandidate", (e) => { if (e.candidate) b.addIceCandidate(e.candidate); });
+      b.addEventListener("icecandidate", (e) => { if (e.candidate) a.addIceCandidate(e.candidate); });
+      b.addEventListener("datachannel", (e) => {
+        e.channel.addEventListener("message", (m) => {
+          if (status) status.textContent = "Direct phone link ready (" + m.data + ")";
+          a.close();
+          b.close();
+        });
+      });
+      chA.addEventListener("open", () => chA.send("OK"));
+      const offer = await a.createOffer();
+      await a.setLocalDescription(offer);
+      await b.setRemoteDescription(offer);
+      const answer = await b.createAnswer();
+      await b.setLocalDescription(answer);
+      await a.setRemoteDescription(answer);
+    } catch (e) {
+      if (status) status.textContent = errText(e);
+    }
+  });
+
+  const dynamicPolls = [];
+  const dmMessages = [];
+
+  function appendDmMessage(fromLabel, text) {
+    dmMessages.push({ from: fromLabel, text: String(text || "").slice(0, 500) });
+    const box = $("dm-msg-list");
+    if (!box) return;
+    box.textContent = "";
+    for (const m of dmMessages.slice(-40)) {
+      const row = document.createElement("div");
+      row.className = "micro-muted";
+      row.textContent = m.from + ": " + m.text;
+      box.appendChild(row);
+    }
+  }
+
+  function renderDynamicPolls() {
+    const box = $("poll-dynamic-list");
+    if (!box) return;
+    box.textContent = "";
+    for (const poll of dynamicPolls.slice(0, 10)) {
+      const card = document.createElement("div");
+      card.className = "horizon-card poll-card";
+      const h = document.createElement("h3");
+      h.className = "poll-question";
+      h.textContent = poll.question;
+      card.appendChild(h);
+      const wrap = document.createElement("div");
+      wrap.className = "poll-options";
+      for (const opt of poll.opts) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "poll-option-btn";
+        b.textContent = opt.label + " (" + (poll.counts[opt.code] || 0) + ")";
+        b.addEventListener("click", async () => {
+          poll.counts[opt.code] = (poll.counts[opt.code] || 0) + 1;
+          renderDynamicPolls();
+          const voteNul = sha256Hex("poll-vote:" + poll.id + ":" + profile.pubkeyHex);
+          const ev = await signWithGuardianOrLocal(
+            1018,
+            [["e", poll.id], ["response", opt.code], ["nullifier", voteNul]],
+            opt.code
+          );
+          await relay.publish(ev);
+          showToast("Vote recorded");
+        });
+        wrap.appendChild(b);
+      }
+      card.appendChild(wrap);
+      box.appendChild(card);
+    }
+  }
+
+  $("poll-create-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = ($("poll-new-question")?.value || "").trim();
+    const o1 = ($("poll-new-opt1")?.value || "").trim();
+    const o2 = ($("poll-new-opt2")?.value || "").trim();
+    if (!q || !o1 || !o2) return;
+    const ev = await signWithGuardianOrLocal(1068, [["option", "opt1", o1], ["option", "opt2", o2]], q);
+    ingestNostrEvent(ev);
+    await relay.publish(ev);
+    $("poll-new-question").value = "";
+    $("poll-new-opt1").value = "";
+    $("poll-new-opt2").value = "";
+    showToast("Poll published");
+  });
+
+  $("dm-send-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const toPk = ($("dm-recipient-input")?.value || "").trim().toLowerCase();
+    const txt = ($("dm-msg-input")?.value || "").trim();
+    if (!/^[0-9a-f]{64}$/.test(toPk) || !txt) {
+      showToast("Enter a valid 64-character recipient ID and message");
+      return;
+    }
+    if (!engine) {
+      showToast("Privacy engine still loading");
+      return;
+    }
+    try {
+      const wrapped = engineCall({
+        op: "nip17_wrap_dm",
+        sender_sk_hex: profile.secretKeyHex,
+        recipient_xonly_pk_hex: toPk,
+        plaintext: txt,
+        now_utc: nowSec(),
+      });
+      const ev = wrapped.gift_wrap;
+      seenEventIds.add(ev.id);
+      await relay.publish(ev);
+      appendDmMessage("You", txt);
+      $("dm-msg-input").value = "";
+    } catch (err) {
+      showToast(errText(err));
+    }
+  });
+
+  async function derivePrfKey(prfOutput) {
+    if (!prfOutput) return null;
+    const raw = await crypto.subtle.importKey("raw", prfOutput, "HKDF", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: new TextEncoder().encode("SION-PASSKEY-PRF-V1"), info: new TextEncoder().encode("vault-wrap") },
+      raw,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  }
+
+  $("btn-enable-passkey")?.addEventListener("click", async () => {
+    try {
+      const challenge = new Uint8Array(32);
+      crypto.getRandomValues(challenge);
+      const userId = new Uint8Array(16);
+      crypto.getRandomValues(userId);
+      const prfSalt = new Uint8Array(32);
+      crypto.getRandomValues(prfSalt);
+      const cred = await navigator.credentials.create({
+        publicKey: {
+          challenge,
+          rp: { name: "SION" },
+          user: { id: userId, name: profile.handle, displayName: profile.name },
+          pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+          authenticatorSelection: { userVerification: "required" },
+          extensions: { prf: { eval: { first: prfSalt } } },
+          timeout: 60000,
+        },
+      });
+      if (cred && cred.rawId) {
+        if (!engine) {
+          showToast("Privacy engine still loading");
+          return;
+        }
+        const prfRes = cred.getClientExtensionResults?.()?.prf?.results?.first;
+        const snapJson = engineCall({ op: "export_vault_snapshot" }).snapshot_json || "";
+        const pinForWrap = $("pin-primary")?.value.trim() || "";
+        if (!prfRes || !snapJson || !pinForWrap) {
+          showToast("Enter your Main PIN first and use a PRF-capable Passkey to wrap the vault.");
+          return;
+        }
+        const aesKey = await derivePrfKey(prfRes);
+        if (!aesKey) {
+          showToast("Passkey PRF key derivation failed");
+          return;
+        }
+        const iv = new Uint8Array(12);
+        crypto.getRandomValues(iv);
+        const secretPayload = JSON.stringify({ snapshot_json: snapJson, pin: pinForWrap });
+        const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, new TextEncoder().encode(secretPayload));
+        saveJsonStorage("passkey_cred_id", bytesToBase64(new Uint8Array(cred.rawId)));
+        saveJsonStorage("passkey_prf_salt", bytesToBase64(prfSalt));
+        saveJsonStorage("passkey_wrapped_vault", { iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(ct)) });
+        if ($("btn-unlock-passkey")) $("btn-unlock-passkey").hidden = false;
+        showToast("Hardware Passkey vault lock ready");
+      }
+    } catch (e) {
+      showToast(errText(e));
+    }
+  });
+
+  $("btn-unlock-passkey")?.addEventListener("click", async () => {
+    try {
+      const idB64 = loadJsonStorage("passkey_cred_id", "");
+      if (!idB64) {
+        $("decoy-error").hidden = false;
+        return;
+      }
+      const raw = Uint8Array.from(atob(idB64), (c) => c.charCodeAt(0));
+      const saltB64 = loadJsonStorage("passkey_prf_salt", "");
+      const saltBytes = saltB64 ? Uint8Array.from(atob(saltB64), (c) => c.charCodeAt(0)) : new Uint8Array(32);
+      const challenge = new Uint8Array(32);
+      crypto.getRandomValues(challenge);
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge,
+          allowCredentials: [{ id: raw, type: "public-key" }],
+          userVerification: "required",
+          extensions: { prf: { eval: { first: saltBytes } } },
+          timeout: 60000,
+        },
+      });
+      const wrapped = loadJsonStorage("passkey_wrapped_vault", null);
+      const prfRes = assertion?.getClientExtensionResults?.()?.prf?.results?.first;
+      if (!assertion || !wrapped || !prfRes || !engine) {
+        $("decoy-error").hidden = false;
+        return;
+      }
+      const aesKey = await derivePrfKey(prfRes);
+      const iv = Uint8Array.from(atob(wrapped.iv), (c) => c.charCodeAt(0));
+      const ct = Uint8Array.from(atob(wrapped.ct), (c) => c.charCodeAt(0));
+      const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct);
+      const payload = JSON.parse(new TextDecoder().decode(pt));
+      if (!payload?.snapshot_json || !payload?.pin) {
+        $("decoy-error").hidden = false;
+        return;
+      }
+      engineCall({ op: "import_vault_snapshot", snapshot_json: payload.snapshot_json });
+      const st = engineCall({ op: "unlock_vault", pin: payload.pin });
+      if (st.mode !== "PRIMARY_CITIZEN") {
+        $("decoy-error").hidden = false;
+        return;
+      }
+      $("decoy-shell").hidden = true;
+      $("app-shell").hidden = false;
+      $("decoy-error").hidden = true;
+      if (!relay.ws && !relay.wiped) relay.connect();
+    } catch {
+      $("decoy-error").hidden = false;
+    }
+  });
+
+  $("btn-save-pins")?.addEventListener("click", async () => {
+    const p1 = $("pin-primary")?.value.trim() || "";
+    const p2 = $("pin-duress")?.value.trim() || "";
+    if (p1.length < 4) {
+      showToast("Main PIN or passphrase must be at least 4 characters");
+      return;
+    }
+    if (p2 && p2 === p1) {
+      showToast("Emergency PIN must differ from Main PIN");
+      return;
+    }
+    if (engine) {
+      if (!p2) {
+        showToast("Please also set an emergency PIN");
+        return;
+      }
+      try {
+        const remote = await Promise.resolve(
+          engineCall({ op: "provision_vault_remote", primary_pin: p1, duress_pin: p2 })
+        );
+        await guardianPost("enroll", {
+          npub_hex: remote.npub_xonly_hex,
+          cloud_share: remote.cloud_share,
+          auth_token_sha256: remote.auth_token_sha256,
+          enroll_sig_hex: remote.enroll_sig_hex,
+        });
+        guardianEnrolled = true;
+        saveJsonStorage("guardian_enrolled", true);
+        saveJsonStorage("guardian_npub", remote.npub_xonly_hex);
+        // Scrub plaintext secretKeyHex from BOTH persisted profile AND live memory once split vault is active
+        profile.secretKeyHex = "";
+        profile.pubkeyHex = remote.npub_xonly_hex;
+        const safeProfile = { pubkeyHex: remote.npub_xonly_hex, name: profile.name, handle: profile.handle };
+        saveJsonStorage("profile", safeProfile);
+        persistVaultSnapshot();
+        updateGuardianBadge();
+      } catch (e) {
+        guardianEnrolled = false;
+        saveJsonStorage("guardian_enrolled", false);
+        showToast("Guardian enrollment failed — vault NOT downgraded silently: " + errText(e));
+        return;
+      }
+    } else {
+      const enc = new TextEncoder();
+      pinVault.primaryHash = sha256Hex(enc.encode(p1));
+      pinVault.duressHash = p2 ? sha256Hex(enc.encode(p2)) : "";
+      saveJsonStorage("pins", pinVault);
+    }
+    $("pin-primary").value = "";
+    $("pin-duress").value = "";
+    if ($("pin-strength-label")) $("pin-strength-label").textContent = "";
+    showToast(guardianEnrolled ? "Saved — 2nd key share moved to Guardian server" : "Safety PINs saved");
+  });
+
+  $("btn-lock-app")?.addEventListener("click", () => {
+    leaveAudioRoom();
+    wakeLock.disable().catch(() => null);
+    radioBridge.disconnect().catch(() => null);
+    updateRadioButtons();
+    if (cameraStream) {
+      try { for (const t of cameraStream.getTracks()) t.stop(); } catch {}
+      cameraStream = null;
+    }
+    if ($("toggle-wake-lock")) $("toggle-wake-lock").checked = false;
+    $("vault-dialog")?.close();
+    $("decoy-error").hidden = true;
+    $("unlock-pin-input").value = "";
+    $("app-shell").hidden = true;
+    $("decoy-shell").hidden = false;
+  });
+
+  $("btn-unlock-pin")?.addEventListener("click", async () => {
+    const entered = $("unlock-pin-input")?.value.trim() || "";
+    if (engine && loadJsonStorage("vault_snapshot", "")) {
+      try {
+        const st = engineCall({ op: "unlock_vault", pin: entered });
+        if (st.mode === "DECOY_READ_ONLY") {
+          persistVaultSnapshot();
+          if (st.guardian_auth_token_for_revoke) {
+            guardianPost("revoke", {
+              npub_hex: loadJsonStorage("guardian_npub", ""),
+              auth_token: st.guardian_auth_token_for_revoke,
+            }).catch(() => null);
+          }
+          guardianEnrolled = false;
+          saveJsonStorage("guardian_enrolled", false);
+          triggerDuressCleanup();
+          updateGuardianBadge();
+          $("unlock-pin-input").value = "";
+          $("decoy-error").hidden = true;
+          return;
+        }
+        if (st.active_npub_xonly_hex) saveJsonStorage("guardian_npub", st.active_npub_xonly_hex);
+        $("decoy-shell").hidden = true;
+        $("app-shell").hidden = false;
+        $("decoy-error").hidden = true;
+        if (!relay.ws && !relay.wiped) relay.connect();
+      } catch {
+        $("decoy-error").hidden = false;
+      }
+      return;
+    }
+    if (loadJsonStorage("vault_snapshot", "") && !engine) {
+      showToast("Security engine still loading — please retry unlock shortly.");
+      $("decoy-error").hidden = false;
+      return;
+    }
+    const h = sha256Hex(new TextEncoder().encode(entered));
+    if (pinVault.duressHash && h === pinVault.duressHash) {
+      triggerDuressCleanup();
+      $("unlock-pin-input").value = "";
+      $("decoy-error").hidden = true;
+      return;
+    }
+    if (pinVault.primaryHash && h === pinVault.primaryHash) {
+      $("decoy-shell").hidden = true;
+      $("app-shell").hidden = false;
+      $("decoy-error").hidden = true;
+      if (!relay.ws && !relay.wiped) relay.connect();
+      return;
+    }
+    $("decoy-error").hidden = false;
+  });
+
+  async function collectRealDeviceTelemetry() {
+    const summaryEl = $("node-hw-summary");
+    let batteryPct = 80;
+    let isCharging = false;
+    if (typeof navigator.getBattery === "function") {
+      try {
+        const bat = await navigator.getBattery();
+        batteryPct = Math.round((bat.level || 0.8) * 100);
+        isCharging = Boolean(bat.charging);
+      } catch {}
+    }
+    let storageMb = 50;
+    if (navigator.storage && typeof navigator.storage.estimate === "function") {
+      try {
+        const est = await navigator.storage.estimate();
+        storageMb = Math.round((est.usage || 0) / (1024 * 1024));
+      } catch {}
+    }
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const offlineSim = Boolean($("toggle-offline-sim")?.checked);
+    let linkType = "WifiUnmetered";
+    if (offlineSim || navigator.onLine === false) {
+      linkType = "OfflineRadioOnly";
+    } else if (conn && (conn.saveData || conn.type === "cellular" || conn.effectiveType === "2g" || conn.effectiveType === "3g")) {
+      linkType = "CellularMetered";
+    }
+    const memGb = navigator.deviceMemory ? String(navigator.deviceMemory) + " GB RAM" : "standard RAM";
+    if (summaryEl) {
+      summaryEl.textContent = "Battery: " + batteryPct + "%" + (isCharging ? " (charging)" : "") + " · Network: " + (linkType === "OfflineRadioOnly" ? "Offline" : linkType === "CellularMetered" ? "Mobile data" : "Wi-Fi / unmetered") + " · Used: " + storageMb + " MB · " + memGb;
+    }
+    if (engine) {
+      try {
+        const tick = engineCall({
+          op: "tick_hardware_governor",
+          telemetry: {
+            sampled_at_utc: nowSec(),
+            battery_pct: Math.min(100, Math.max(1, batteryPct)),
+            is_charging: isCharging,
+            thermal_celsius_tenths: 300,
+            swarm_ram_used_mb: 64,
+            storage_used_mb: Math.min(500, Math.max(0, storageMb)),
+            link_type: linkType,
+            estimated_task_network_bytes: 0,
+          },
+        });
+        if ($("governor-status")) {
+          $("governor-status").textContent =
+            (tick.paused_by_governor ? "Paused to protect your phone" : "Running") +
+            " | connection stage " + tick.active_transport_stage +
+            " | queued radio messages " + tick.queued_in865_lora_frames;
+        }
+      } catch {}
+    }
+  }
+
+  function renderGazetteResults(mode, payload) {
+    const list = $("gazette-results-list");
+    const status = $("gazette-status");
+    if (!list) return;
+    list.textContent = "";
+    const rows =
+      mode === "search_gazette_lite" ? (payload.matches || []) :
+      mode === "get_statute_lite" ? (payload.statutes || []) :
+      (payload.rows || []);
+    if (status) status.textContent = rows.length + " offline record(s) found (unsigned local snapshot unless publisher-signed).";
+    for (const row of rows) {
+      const card = document.createElement("div");
+      card.className = "scorecard-strip";
+      const left = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = row.title || ((row.act || "Document") + (row.section ? " §" + row.section : ""));
+      const desc = document.createElement("div");
+      desc.className = "micro-muted";
+      const rawScore = Number(row.readiness_score || 0);
+      const pct = rawScore <= 1 ? Math.round(rawScore * 100) : Math.round(rawScore);
+      desc.textContent = row.summary || row.text || ((row.ministry || "") + " · Readiness " + pct + "%");
+      left.append(title, desc);
+      const badge = document.createElement("span");
+      badge.className = "micro-muted";
+      badge.textContent = row.source_sha256 ? ("SHA " + String(row.source_sha256).slice(0, 8)) : (row.band || "saved");
+      card.append(left, badge);
+      list.appendChild(card);
+    }
+  }
+
+  $("btn-flush-outbox")?.addEventListener("click", async () => {
+    const sent = await relay.flushOutbox(true);
+    showToast("Sent " + sent + " queued item(s)");
+  });
+
+  $("btn-gazette-search")?.addEventListener("click", () => {
+    if (!engine) {
+      if ($("gazette-status")) $("gazette-status").textContent = "Device engine still loading.";
+      return;
+    }
+    const mode = $("gazette-search-mode")?.value || "search_gazette_lite";
+    const q = ($("gazette-search-input")?.value || "").trim();
+    const params =
+      mode === "search_gazette_lite" ? { query: q || "DPDP" } :
+      mode === "get_statute_lite" ? (q ? { act: q } : {}) :
+      (q ? { ministry: q } : {});
+    try {
+      const out = engineCall({ op: "sira_call_edge_mcp", tool_name: mode, params });
+      renderGazetteResults(mode, out.result || {});
+      contrib.gazetteLookups = Number(contrib.gazetteLookups || 0) + 1;
+      saveJsonStorage("contrib", contrib);
+      renderContributionsTable();
+    } catch (err) {
+      if ($("gazette-status")) $("gazette-status").textContent = errText(err);
+    }
+  });
+
+  $("gazette-snapshot-file")?.addEventListener("change", async (e) => {
+    const f = e.target.files?.[0];
+    if (!f || !engine) return;
+    if (f.size > 2 * 1024 * 1024) {
+      if ($("gazette-status")) $("gazette-status").textContent = "Snapshot file too large (max 2 MB).";
+      return;
+    }
+    try {
+      const parsed = JSON.parse(await f.text());
+      const out = engineCall({
+        op: "sira_load_vault2_snapshot",
+        index_sha256: String(parsed.index_sha256 || ""),
+        effectiveness: Array.isArray(parsed.effectiveness) ? parsed.effectiveness : [],
+        gazettes: Array.isArray(parsed.gazettes) ? parsed.gazettes : [],
+        statutes: Array.isArray(parsed.statutes) ? parsed.statutes : [],
+      });
+      if ($("gazette-status")) $("gazette-status").textContent = "Imported " + out.loaded_records + " local record(s) (SHA-256 matched; unsigned local file).";
+    } catch (err) {
+      if ($("gazette-status")) $("gazette-status").textContent = "Could not import snapshot: " + errText(err);
+    }
+  });
+
+  // ---- Wave 7 Hardware, OPFS CDN, Compute, Wake Lock, Audio Join, Multi-Relay, Transparency, Ledger ----
+  const radioBridge = new RadioBridgeController();
+  const opfsStore = new OpfsChunkStore();
+  const wakeLock = new WakeLockController();
+  const AUDIO_ROOM_ID_RE = /^[a-zA-Z0-9_-]{3,64}$/;
+
+  let activeAudioRoomId = "";
+  let activeAudioStream = null;
+  let activeAudioPc = null;
+  let activeAudioMuted = false;
+
+  function updateRadioButtons() {
+    const btnDisc = $("btn-disconnect-radio");
+    if (btnDisc) btnDisc.hidden = !radioBridge.isConnected();
+  }
+
+  radioBridge.onFrame((payload) => {
+    const st = $("radio-bridge-status");
+    const txt = new TextDecoder().decode(payload).slice(0, 120);
+    if (st) st.textContent = "Radio packet verified (" + payload.byteLength + " B): " + txt;
+  });
+
+  $("btn-connect-radio-serial")?.addEventListener("click", async () => {
+    const st = $("radio-bridge-status");
+    try {
+      const info = await radioBridge.connectSerial();
+      if (st) st.textContent = "Connected: " + info.label + " (KISS/CRC-16 active).";
+      updateRadioButtons();
+    } catch (err) {
+      if (st) st.textContent = errText(err);
+    }
+  });
+
+  $("btn-connect-radio-ble")?.addEventListener("click", async () => {
+    const st = $("radio-bridge-status");
+    try {
+      const info = await radioBridge.connectBle();
+      if (st) st.textContent = "Paired Bluetooth LoRa radio: " + info.label + " (KISS/CRC-16 active).";
+      updateRadioButtons();
+    } catch (err) {
+      if (st) st.textContent = errText(err);
+    }
+  });
+
+  $("btn-send-radio-frame")?.addEventListener("click", async () => {
+    const st = $("radio-bridge-status");
+    const wardRec = getSelectedWardRecord();
+    const wardId = String(wardRec.ward?.id || wardRec.id || "IN-KA-BLR-W148").slice(0, 24);
+    const gh7 = String(wardRec.ward?.geohash7 || wardRec.geohash7 || "tdr1v9q").slice(0, 7);
+    const beaconStr = "CIVIC2|" + wardId + "|INFRA_GEN_001|" + gh7 + "|beacon-" + nowSec();
+    const raw = new TextEncoder().encode(beaconStr).slice(0, 250);
+    try {
+      const res = await radioBridge.sendPayload(raw);
+      if (res.mode === "loopback") {
+        if (st) st.textContent = "No radio attached — KISS/CRC-16 loopback verified (" + res.bytesSent + " B framed, " + res.verifiedLen + " B decoded).";
+      } else {
+        if (st) st.textContent = "Sent " + res.bytesSent + " B KISS LoRa beacon via " + res.mode + ".";
+      }
+    } catch (err) {
+      if (st) st.textContent = "Radio send failed: " + errText(err);
+    }
+  });
+
+  $("btn-disconnect-radio")?.addEventListener("click", async () => {
+    await radioBridge.disconnect();
+    updateRadioButtons();
+    if ($("radio-bridge-status")) $("radio-bridge-status").textContent = "Radio disconnected.";
+  });
+
+  // Wake Lock toggle
+  $("toggle-wake-lock")?.addEventListener("change", async (e) => {
+    const st = $("wake-lock-status");
+    if (e.target.checked) {
+      const ok = await wakeLock.enable();
+      if (st) st.textContent = ok ? "Screen will stay awake while this tab is open." : "Your browser does not support keeping the screen awake automatically.";
+    } else {
+      await wakeLock.disable();
+      if (st) st.textContent = "Normal screen sleep restored.";
+    }
+  });
+
+  // OPFS Verified CDN Chunk Cache
+  $("btn-cache-cdn-chunk")?.addEventListener("click", async () => {
+    const st = $("opfs-cache-status");
+    try {
+      const wardRec = getSelectedWardRecord();
+      const wardId = String(wardRec.ward?.id || wardRec.id || "IN-KA-BLR-W148");
+      const sample = new TextEncoder().encode(JSON.stringify({ ward: wardId, kind: "public_gazette_chunk", v: 1, ts: Math.floor(nowSec() / 60) * 60 }));
+      const sha = await sha256HexAsync(sample);
+      await opfsStore.put(sha, sample);
+      const reread = await opfsStore.get(sha);
+      if (!reread) throw new Error("Chunk readback returned empty");
+      const stats = opfsStore.stats();
+      if (st) st.textContent = "Verified SHA-256 " + sha.slice(0, 12) + "… stored in " + stats.backend.toUpperCase() + " (" + stats.chunks + "/" + stats.maxChunks + " chunks, " + stats.totalBytes + " B).";
+      renderContributionsTable();
+    } catch (err) {
+      if (st) st.textContent = "Chunk verification failed: " + errText(err);
+    }
+  });
+
+  // Fail-closed On-Device Compute Runner (WebGPU / WebNN / CPU fallback)
+  $("btn-run-compute-task")?.addEventListener("click", async () => {
+    const st = $("compute-task-status");
+    const consentEnabled = Boolean($("toggle-role-compute")?.checked);
+    const decoyMode = Boolean($("decoy-shell") && !$("decoy-shell").hidden);
+    try {
+      const res = await runOnDeviceComputeTask({
+        classification: "PublicPublishedVerified",
+        items: [
+          "DPDP Act 2023 public summary",
+          "RTI Act 2005 Section 6(1) citizen guide",
+          "Municipal road SLA accountability rule",
+        ],
+        consentEnabled,
+        decoyMode,
+      });
+      if (st) st.textContent = "Completed " + res.processedCount + " public doc(s) via " + res.backend + " in " + res.elapsedMs + " ms (digest " + res.digestHex.slice(0, 12) + "…).";
+      contrib.computeTasks = Number(contrib.computeTasks || 0) + 1;
+      contrib.lastComputeBackend = String(res.backend || "cpu");
+      contrib.lastComputeMs = Number(res.elapsedMs || 0);
+      contrib.lastComputeDigest = String(res.digestHex || "");
+      saveJsonStorage("contrib", contrib);
+      renderContributionsTable();
+    } catch (err) {
+      if (st) st.textContent = "Compute skipped: " + errText(err);
+    }
+  });
+
+  // Live Audio WebRTC Voice Join / Mute / Leave
+  let audioJoinSeq = 0;
+
+  function leaveAudioRoom() {
+    audioJoinSeq += 1;
+    if (activeAudioStream) {
+      for (const track of activeAudioStream.getTracks()) {
+        try { track.stop(); } catch {}
+      }
+      activeAudioStream = null;
+    }
+    if (activeAudioPc) {
+      try { activeAudioPc.close(); } catch {}
+      activeAudioPc = null;
+    }
+    const sink = $("audio-remote-sink");
+    if (sink) sink.srcObject = null;
+    activeAudioRoomId = "";
+    activeAudioMuted = false;
+    if ($("audio-active-bar")) $("audio-active-bar").hidden = true;
+    if ($("btn-audio-mute")) $("btn-audio-mute").textContent = "Mute Mic";
+  }
+
+  function sendAudioSignal(roomId, payload) {
+    if (!profile.secretKeyHex || !AUDIO_ROOM_ID_RE.test(roomId)) return;
+    const ev = signNip01Event(profile.secretKeyHex, {
+      kind: 29211,
+      created_at: nowSec(),
+      tags: [["room", roomId], ["from", p2pMyCode]],
+      content: JSON.stringify(payload),
+    });
+    // Ephemeral signaling only — never persist stale SDP/ICE offers in offline outbox.
+    relay.sendEventNow(ev).catch(() => null);
+  }
+
+  async function handleIncomingAudioSignal(ev, roomId) {
+    if (!activeAudioRoomId || roomId !== activeAudioRoomId || !activeAudioPc) return;
+    if (Math.abs(nowSec() - Number(ev.created_at || 0)) > 120) return;
+    if (typeof ev.content !== "string" || ev.content.length > 16384) return;
+    const from = parseTagValue(ev.tags, "from");
+    if (!from || from === p2pMyCode || ev.pubkey === profile.pubkeyHex) return;
+    let sig;
+    try { sig = JSON.parse(ev.content); } catch { return; }
+    if (!sig || typeof sig !== "object") return;
+    const seq = audioJoinSeq;
+    try {
+      if (sig.kind === "offer" && sig.sdp && typeof sig.sdp.sdp === "string" && sig.sdp.type === "offer") {
+        if (activeAudioPc.signalingState !== "stable") return;
+        await activeAudioPc.setRemoteDescription(sig.sdp);
+        if (seq !== audioJoinSeq || !activeAudioPc) return;
+        const answer = await activeAudioPc.createAnswer();
+        await activeAudioPc.setLocalDescription(answer);
+        if (seq !== audioJoinSeq || !activeAudioPc) return;
+        sendAudioSignal(roomId, { kind: "answer", sdp: answer });
+      } else if (sig.kind === "answer" && sig.sdp && typeof sig.sdp.sdp === "string" && sig.sdp.type === "answer") {
+        if (activeAudioPc.signalingState !== "have-local-offer") return;
+        await activeAudioPc.setRemoteDescription(sig.sdp);
+      } else if (sig.kind === "ice" && sig.candidate && typeof sig.candidate.candidate === "string") {
+        await activeAudioPc.addIceCandidate(sig.candidate);
+      }
+    } catch {}
+  }
+
+  async function joinAudioRoom(roomId, title) {
+    const st = $("audio-room-status");
+    if (!AUDIO_ROOM_ID_RE.test(roomId)) {
+      if (st) st.textContent = "Invalid room ID.";
+      return;
+    }
+    leaveAudioRoom();
+    const mySeq = audioJoinSeq;
+    if (!(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function")) {
+      if (st) st.textContent = "Live voice rooms require HTTPS (:8443) and microphone access.";
+      return;
+    }
+    let stream = null;
+    let pc = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (mySeq !== audioJoinSeq) {
+        for (const t of stream.getTracks()) t.stop();
+        return;
+      }
+      await fetchIceConfig();
+      if (mySeq !== audioJoinSeq) {
+        for (const t of stream.getTracks()) t.stop();
+        return;
+      }
+      pc = new RTCPeerConnection({ iceServers: cachedIceServers });
+      for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
+      pc.addEventListener("track", (e) => {
+        const sink = $("audio-remote-sink");
+        if (sink && e.streams && e.streams[0]) sink.srcObject = e.streams[0];
+      });
+      pc.addEventListener("icecandidate", (e) => {
+        if (mySeq === audioJoinSeq && e.candidate) sendAudioSignal(roomId, { kind: "ice", candidate: e.candidate });
+      });
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      if (mySeq !== audioJoinSeq) {
+        for (const t of stream.getTracks()) t.stop();
+        pc.close();
+        return;
+      }
+      activeAudioRoomId = roomId;
+      activeAudioStream = stream;
+      activeAudioPc = pc;
+      activeAudioMuted = false;
+      sendAudioSignal(roomId, { kind: "offer", sdp: offer });
+      if ($("audio-active-title")) $("audio-active-title").textContent = "Live: " + title;
+      if ($("audio-active-bar")) $("audio-active-bar").hidden = false;
+      if (st) st.textContent = "Joined voice room: " + title;
+    } catch (err) {
+      if (stream) {
+        for (const t of stream.getTracks()) {
+          try { t.stop(); } catch {}
+        }
+      }
+      if (pc) {
+        try { pc.close(); } catch {}
+      }
+      if (st) st.textContent = "Microphone unavailable: " + errText(err);
+    }
+  }
+
+  $("btn-audio-mute")?.addEventListener("click", () => {
+    if (!activeAudioStream) return;
+    activeAudioMuted = !activeAudioMuted;
+    for (const track of activeAudioStream.getAudioTracks()) track.enabled = !activeAudioMuted;
+    if ($("btn-audio-mute")) $("btn-audio-mute").textContent = activeAudioMuted ? "Unmute Mic" : "Mute Mic";
+  });
+
+  $("btn-audio-leave")?.addEventListener("click", () => {
+    leaveAudioRoom();
+    if ($("audio-room-status")) $("audio-room-status").textContent = "Left audio room.";
+  });
+
+  function renderAudioRoomsList(rooms) {
+    const ul = $("audio-rooms-list");
+    if (!ul) return;
+    ul.textContent = "";
+    for (const rm of (rooms || []).slice(0, 10)) {
+      const li = document.createElement("li");
+      li.className = "diag-item";
+      const label = document.createElement("span");
+      const safeTitle = String(rm.title || rm.room_id || "Room");
+      label.textContent = safeTitle + " (" + (rm.speakers?.length ?? 0) + " speaking)";
+      const joinBtn = document.createElement("button");
+      joinBtn.type = "button";
+      joinBtn.className = "btn-secondary-sm";
+      joinBtn.textContent = "Join Voice";
+      const roomId = String(rm.room_id || "");
+      joinBtn.addEventListener("click", () => { joinAudioRoom(roomId, safeTitle).catch(() => null); });
+      li.append(label, joinBtn);
+      ul.appendChild(li);
+    }
+  }
+
+  async function refreshAudioRoomsList() {
+    const st = $("audio-room-status");
+    try {
+      const listRes = await fetch("/api/cdn/v1/audio/rooms");
+      if (!listRes.ok) throw new Error("status " + listRes.status);
+      const data = await listRes.json();
+      renderAudioRoomsList(data.rooms || []);
+      if (st) st.textContent = "Loaded " + (data.rooms?.length || 0) + " live room(s).";
+    } catch {
+      if (st) st.textContent = "Audio rooms need a secure live connection.";
+    }
+  }
+
+  $("btn-audio-refresh")?.addEventListener("click", () => {
+    refreshAudioRoomsList().catch(() => null);
+  });
+
+  $("btn-audio-create")?.addEventListener("click", async () => {
+    const title = ($("audio-room-title")?.value || "").trim();
+    const st = $("audio-room-status");
+    if (!title) {
+      if (st) st.textContent = "Please enter a room topic first.";
+      return;
+    }
+    if (!profile.pubkeyHex) {
+      if (st) st.textContent = "Please unlock your account before starting an audio room.";
+      return;
+    }
+    const roomId = "room-" + Date.now().toString(36);
+    try {
+      const signed = engineCall({
+        op: "sign_live_audio_room",
+        room_id: roomId,
+        title,
+        now_utc: nowSec(),
+      });
+      if (!signed?.signed_event) throw new Error("signing unavailable");
+      const res = await fetch("/api/cdn/v1/audio/rooms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(signed.signed_event),
+      });
+      if (!res.ok) throw new Error("status " + res.status);
+      if ($("audio-room-title")) $("audio-room-title").value = "";
+      if (st) st.textContent = "Audio room created: " + title;
+      const listRes = await fetch("/api/cdn/v1/audio/rooms");
+      if (listRes.ok) {
+        const data = await listRes.json();
+        renderAudioRoomsList(data.rooms || []);
+      }
+    } catch {
+      if (st) st.textContent = "Audio rooms need a secure live connection.";
+    }
+  });
+
+  // Backup Relays & NIP-65 Relay List Manager
+  function renderRelayList() {
+    const ul = $("relay-list");
+    if (!ul) return;
+    ul.textContent = "";
+    for (const url of relay.customRelays) {
+      const li = document.createElement("li");
+      li.className = "diag-item";
+      const span = document.createElement("span");
+      span.textContent = url;
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "btn-secondary-sm";
+      rmBtn.textContent = "Remove";
+      rmBtn.addEventListener("click", () => {
+        relay.removeBackupRelay(url);
+        saveJsonStorage("custom_relays", relay.customRelays);
+        renderRelayList();
+        if ($("relay-manager-status")) $("relay-manager-status").textContent = "Removed backup relay.";
+      });
+      li.append(span, rmBtn);
+      ul.appendChild(li);
+    }
+  }
+
+  relay.connectAllBackups(loadJsonStorage("custom_relays", []));
+  renderRelayList();
+
+  $("btn-relay-add")?.addEventListener("click", () => {
+    const input = $("relay-url-input");
+    const st = $("relay-manager-status");
+    const isMinor = localStorage.getItem("sion_age_tier_v1") !== "adult18_plus";
+    const expectedProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+    try {
+      const added = relay.addBackupRelay(input?.value || "", { isMinor, originHost: location.host, expectedProtocol });
+      saveJsonStorage("custom_relays", relay.customRelays);
+      if (input) input.value = "";
+      renderRelayList();
+      if (st) st.textContent = "Added backup relay: " + added;
+    } catch (err) {
+      if (st) st.textContent = errText(err);
+    }
+  });
+
+  $("btn-relay-publish-nip65")?.addEventListener("click", async () => {
+    const st = $("relay-manager-status");
+    if (!profile.secretKeyHex) {
+      if (st) st.textContent = "Unlock your account first.";
+      return;
+    }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const tags = [["r", proto + "//" + location.host + "/relay"]];
+    if (localStorage.getItem("sion_age_tier_v1") === "adult18_plus") {
+      for (const u of relay.customRelays) tags.push(["r", u]);
+    }
+    const ev = signNip01Event(profile.secretKeyHex, {
+      kind: 10002,
+      created_at: nowSec(),
+      tags,
+      content: "",
+    });
+    const out = await relay.publish(ev);
+    if (st) st.textContent = out.ok ? "Relay list saved to network." : "Relay list queued for sync when online.";
+  });
+
+  // Public Transparency & Takedown Log
+  $("btn-refresh-transparency")?.addEventListener("click", async () => {
+    const summary = $("transparency-summary");
+    const ul = $("transparency-list");
+    if (ul) ul.textContent = "";
+    try {
+      const res = await fetch("/api/compliance/v1/legal/transparency");
+      if (!res.ok) throw new Error("status " + res.status);
+      const data = await res.json();
+      if (summary) {
+        const delayHrs = Math.round(Number(data.band_delay_secs || 0) / 3600);
+        summary.textContent =
+          "Legal notices published: " + Number(data.publishable_legal || 0) +
+          " · Rejected (deficient): " + Number(data.deficient_rejected || 0) +
+          " · Restored: " + Number(data.restored || 0) +
+          " · Delay band: " + delayHrs + "h";
+      }
+      if (ul) {
+        const bands = [
+          ["Restricted media band", String(data.csam_silent_band ?? "0")],
+          ["Confidential order band", String(data.rule16_confidential_band ?? "0")],
+        ];
+        for (const [label, val] of bands) {
+          const li = document.createElement("li");
+          li.className = "diag-item";
+          const left = document.createElement("span");
+          left.textContent = label;
+          const right = document.createElement("strong");
+          right.textContent = val;
+          li.append(left, right);
+          ul.appendChild(li);
+        }
+      }
+    } catch {
+      if (summary) summary.textContent = "Transparency log needs a secure live connection (HTTPS :8443).";
+    }
+  });
+
+  // Creator & Node Ledger Summary
+  renderContributionsTable();
+  detectComputeCapabilityTier().then((info) => {
+    const el = $("compute-tier-summary");
+    if (!el) return;
+    const gpuLabel = info.tier === "heavy_gpu" ? "Heavy GPU" : (info.tier === "mid_gpu" ? "Mid GPU" : "CPU Micro");
+    const diskLabel = info.storageTier === "storage_node" ? "Storage Node" : "Relay/Micro-Task";
+    const bufPart = info.maxBufferMb > 0 ? ` · WebGPU ${info.maxBufferMb} MB` : "";
+    el.textContent = `Hardware Tier: ${gpuLabel}${bufPart} · Disk Tier: ${diskLabel} (${info.freeGb} GB / ${info.freePct}%)`;
+  }).catch(() => null);
+  $("btn-refresh-ledger")?.addEventListener("click", async () => {
+    const st = $("creator-ledger-summary");
+    const stats = opfsStore.stats();
+    try {
+      const res = await fetch("/api/billing/v1/analytics/rollup");
+      if (!res.ok) throw new Error("status " + res.status);
+      const data = await res.json();
+      lastReachLabel = data.suppressed || data.noisy_rounded_count == null
+        ? "Hidden below privacy threshold"
+        : "~" + Number(data.noisy_rounded_count);
+      const rollupTxt = data.suppressed || data.noisy_rounded_count == null
+        ? "Views (" + String(data.key || "IN") + "): hidden for privacy (below threshold)"
+        : "Views (" + String(data.key || "IN") + "): ~" + Number(data.noisy_rounded_count);
+      if (st) {
+        st.textContent = rollupTxt +
+          " · Local verified chunks: " + stats.chunks + " (" + stats.totalBytes + " B)" +
+          " · Payouts: OFF pending legal & PayU sign-off.";
+      }
+    } catch {
+      lastReachLabel = "Needs live HTTPS :8443";
+      if (st) {
+        st.textContent = "Local verified chunks: " + stats.chunks + " (" + stats.totalBytes + " B)" +
+          " · Live rollup needs HTTPS :8443. Payouts remain OFF pending legal & PayU sign-off.";
+      }
+    }
+    renderContributionsTable();
+  });
+
+  $("btn-lan-refresh")?.addEventListener("click", async () => {
+    const st = $("lan-cluster-status");
+    try {
+      const res = await fetch("/api/cdn/v1/lan/plan");
+      if (res.status === 503) {
+        if (st) st.textContent = "No extra home Wi-Fi helper devices connected yet.";
+        return;
+      }
+      if (!res.ok) throw new Error("status " + res.status);
+      const data = await res.json();
+      if (st) st.textContent = "Active home Wi-Fi helpers: " + (data.plan?.length || 0);
+    } catch {
+      if (st) st.textContent = "Home Wi-Fi check needs a secure live connection.";
+    }
+  });
+
+  const ageInput = $("age-birth-year");
+  if (ageInput) ageInput.max = String(new Date().getUTCFullYear());
+  try {
+    if (localStorage.getItem("sion_age_tier_v1") === "minor_under18") {
+      if ($("age-gate-status")) $("age-gate-status").textContent = "Safety defaults ON (under 18): outside servers, payouts, and tracking stay locked.";
+      if ($("select-payout-mode")) $("select-payout-mode").disabled = true;
+    }
+  } catch {}
+  $("btn-age-check")?.addEventListener("click", async () => {
+    const st = $("age-gate-status");
+    const rawYear = Number($("age-birth-year")?.value || 0);
+    const nowYear = new Date().getUTCFullYear();
+    if (!Number.isInteger(rawYear) || rawYear < 1900 || rawYear > nowYear) {
+      if (st) st.textContent = "Please enter a valid 4-digit birth year.";
+      return;
+    }
+    const applyDecision = (d, sourceLabel) => {
+      const tier = d.tier === "adult18_plus" ? "adult18_plus" : "minor_under18";
+      try { localStorage.setItem("sion_age_tier_v1", tier); } catch {}
+      if (tier === "minor_under18") {
+        relay.disconnectBackups();
+        localStorage.removeItem(STORAGE_PREFIX + "custom_relays");
+        renderRelayList();
+      }
+      if ($("select-payout-mode")) $("select-payout-mode").disabled = tier === "minor_under18";
+      if (st) {
+        st.textContent = tier === "minor_under18"
+          ? "Safety defaults ON (under 18): outside servers, payouts, and tracking stay locked (" + sourceLabel + ")."
+          : "Adult account (18+): no tracking or profiling is ever used (" + sourceLabel + ").";
+      }
+    };
+    try {
+      const res = await fetch("/api/compliance/v1/age/evaluate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ birth_year: rawYear }),
+      });
+      if (!res.ok) throw new Error("status " + res.status);
+      applyDecision(await res.json(), "checked");
+    } catch {
+      const approxAge = nowYear - rawYear - 1;
+      applyDecision({ tier: approxAge >= 18 ? "adult18_plus" : "minor_under18" }, "offline check");
+    }
+  });
+
+  // Sandboxed Community Mini-App Loader (opaque Origin pinning, zero inline scripts, zero key/duress access)
+  let activeMiniAppFrame = null;
+  let activeMiniAppPerms = new Set();
+  let pinnedMiniAppOrigin = null;
+  let miniAppRateWindow = 0;
+  let miniAppRateCount = 0;
+  const MINIAPP_FORBIDDEN_METHODS = new Set([
+    "export_nsec",
+    "get_private_key",
+    "read_duress_pin",
+    "wipe_vault",
+    "raw_sign_without_prompt",
+    "get_vault_snapshot",
+  ]);
+  function closeMiniApp() {
+    const host = $("miniapp-sandbox-host");
+    const st = $("miniapp-status");
+    const closeBtn = $("btn-miniapp-close");
+    activeMiniAppFrame = null;
+    activeMiniAppPerms = new Set();
+    pinnedMiniAppOrigin = null;
+    if (host) { host.textContent = ""; host.hidden = true; }
+    if (closeBtn) closeBtn.hidden = true;
+    if (st) st.textContent = "Mini-App closed.";
+  }
+  function triggerDuressCleanup() {
+    duressWiped = true;
+    for (const k of Object.keys(replyStore)) delete replyStore[k];
+    for (const k of Object.keys(repostEventIds)) delete repostEventIds[k];
+    for (const k of Object.keys(myReactionEventIds)) delete myReactionEventIds[k];
+    likedIds.clear();
+    repostedIds.clear();
+    seenReactionByActor.clear();
+    seenRepostByActor.clear();
+    seenMeTooByActor.clear();
+    reactionEventMeta.clear();
+    if (typeof nodeLimits === "object" && nodeLimits !== null) {
+      for (const k of Object.keys(nodeLimits)) delete nodeLimits[k];
+    }
+    if (typeof socialPosts !== "undefined" && Array.isArray(socialPosts)) socialPosts.length = 0;
+    if (typeof stories !== "undefined" && Array.isArray(stories)) stories.length = 0;
+    if (typeof civicIssues !== "undefined" && Array.isArray(civicIssues)) civicIssues.length = 0;
+    if (typeof chatRooms !== "undefined" && chatRooms.clear) chatRooms.clear();
+    if (typeof chatMessages !== "undefined" && chatMessages.clear) chatMessages.clear();
+    if (typeof dmMessages !== "undefined") {
+      if (Array.isArray(dmMessages)) dmMessages.length = 0;
+      else if (dmMessages.clear) dmMessages.clear();
+    }
+    if (typeof pendingWelcomes !== "undefined" && Array.isArray(pendingWelcomes)) pendingWelcomes.length = 0;
+    if (typeof recentSignedEvents !== "undefined" && Array.isArray(recentSignedEvents)) recentSignedEvents.length = 0;
+    cachedIceServers = [];
+    if (relay) {
+      relay.wiped = true;
+      clearTimeout(relay.reconnectTimer);
+      if (relay.ws) { try { relay.ws.close(); } catch {} relay.ws = null; }
+    }
+    if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+      try { navigator.serviceWorker.controller.postMessage({ type: "SION_WIPE" }); } catch {}
+    }
+    for (const k of [
+      "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
+      "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault",
+      "guardian_npub", "guardian_enrolled", "vault_snapshot",
+      "liked", "reposted", "repostEventIds", "myReactionEventIds", "node_limits", "alert_prefs", "pollVotes", "credits", "contrib", "p2p_code", "prefs",
+    ]) {
+      localStorage.removeItem(STORAGE_PREFIX + k);
+    }
+    localStorage.removeItem(OUTBOX_STORAGE_KEY);
+    localStorage.removeItem("sion_sira_node_roles_v1");
+    localStorage.removeItem("sion_age_tier_v1");
+    localStorage.removeItem(STORAGE_PREFIX + "enabled_modules");
+    if ($("alert-scope-select")) $("alert-scope-select").value = "my_city";
+    if ($("alert-urgency-select")) $("alert-urgency-select").value = "important_civic";
+    if ($("toggle-quiet-hours")) $("toggle-quiet-hours").checked = true;
+    if (typeof enabledModules !== "undefined") {
+      enabledModules = new Set(
+        HORIZON_MODULES.filter((m) => m.required || m.defaultEnabled).map((m) => m.id)
+      );
+      if (typeof renderFeatureToggles === "function") renderFeatureToggles();
+    }
+    if ($("btn-unlock-passkey")) $("btn-unlock-passkey").hidden = true;
+    profile.secretKeyHex = "";
+    profile.pubkeyHex = "";
+    pinVault.primaryHash = "";
+    pinVault.duressHash = "";
+    guardianEnrolled = false;
+    contrib = {
+      computeTasks: 0,
+      lastComputeBackend: "none",
+      lastComputeMs: 0,
+      lastComputeDigest: "",
+      civicReports: 0,
+      gazetteLookups: 0,
+    };
+    lastReachLabel = "Not refreshed yet";
+    if ($("creator-ledger-summary")) $("creator-ledger-summary").textContent = "";
+    renderContributionsTable();
+    if (p2pChannel) { try { p2pChannel.close(); } catch {} p2pChannel = null; }
+    if (p2pConn) { try { p2pConn.close(); } catch {} p2pConn = null; }
+    if (cameraStream) { try { for (const t of cameraStream.getTracks()) t.stop(); } catch {} cameraStream = null; }
+    closeMiniApp();
+    leaveAudioRoom();
+    radioBridge.disconnect().catch(() => null);
+    updateRadioButtons();
+    wakeLock.disable().catch(() => null);
+    opfsStore.wipeAll().catch(() => null).finally(() => renderContributionsTable());
+    relay.disconnectBackups();
+    relay.outbox = [];
+    renderOutboxBadge(0);
+    renderRelayList();
+    if ($("age-birth-year")) $("age-birth-year").value = "";
+    if ($("age-gate-status")) $("age-gate-status").textContent = "";
+    if ($("opfs-cache-status")) $("opfs-cache-status").textContent = "";
+    if ($("compute-task-status")) $("compute-task-status").textContent = "";
+    if ($("wake-lock-status")) $("wake-lock-status").textContent = "";
+    if ($("toggle-wake-lock")) $("toggle-wake-lock").checked = false;
+  }
+  window.addEventListener("message", (ev) => {
+    if (!activeMiniAppFrame || ev.source !== activeMiniAppFrame.contentWindow) return;
+    if ("Origin" in globalThis && typeof globalThis.Origin?.from === "function") {
+      try {
+        const senderOrigin = globalThis.Origin.from(ev);
+        if (!senderOrigin.opaque) return;
+        if (!pinnedMiniAppOrigin) {
+          pinnedMiniAppOrigin = senderOrigin;
+        } else if (!senderOrigin.isSameOrigin(pinnedMiniAppOrigin)) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    } else if (ev.origin !== "null") {
+      return;
+    }
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object" || typeof msg.id !== "string" || typeof msg.method !== "string") return;
+    try {
+      if (JSON.stringify(msg).length > 65536) return;
+    } catch { return; }
+    const win = Math.floor(Date.now() / 60000);
+    if (win !== miniAppRateWindow) { miniAppRateWindow = win; miniAppRateCount = 0; }
+    if (miniAppRateCount >= 60) return;
+    miniAppRateCount += 1;
+    const safeMethod = msg.method.slice(0, 64);
+    const reply = (ok, payload) => {
+      try {
+        activeMiniAppFrame.contentWindow.postMessage(
+          ok ? { id: msg.id, ok: true, result: payload } : { id: msg.id, ok: false, error: payload },
+          "*"
+        );
+      } catch {}
+    };
+    if (MINIAPP_FORBIDDEN_METHODS.has(safeMethod)) {
+      reply(false, "Blocked: Mini-Apps can never access keys or emergency controls.");
+      return;
+    }
+    if (safeMethod === "ward.get_coarse_geo" && activeMiniAppPerms.has("read_ward_geo")) {
+      const wardRec = getSelectedWardRecord();
+      reply(true, { ward: String(wardRec.ward?.id || wardRec.id || "IN-KA-BLR-W148") });
+      return;
+    }
+    reply(false, "Permission not granted for " + safeMethod);
+  });
+
+  $("btn-miniapp-water")?.addEventListener("click", () => {
+    closeMiniApp();
+    const host = $("miniapp-sandbox-host");
+    const st = $("miniapp-status");
+    const closeBtn = $("btn-miniapp-close");
+    if (!host) return;
+    host.textContent = "";
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.setAttribute("title", "Ward Water Tracker Mini-App");
+    iframe.style.width = "100%";
+    iframe.style.height = "150px";
+    iframe.style.border = "1px solid #cbd5e1";
+    iframe.style.borderRadius = "8px";
+    iframe.setAttribute("src", "/miniapps/ward-water-tracker/index.html");
+    activeMiniAppPerms = new Set(["read_ward_geo"]);
+    activeMiniAppFrame = iframe;
+    host.appendChild(iframe);
+    host.hidden = false;
+    if (closeBtn) closeBtn.hidden = false;
+    if (st) st.textContent = "Mini-App running in locked sandbox (area code only).";
+  });
+
+  $("btn-miniapp-close")?.addEventListener("click", closeMiniApp);
+
+  window.addEventListener("online", () => {
+    relay.flushOutbox(true).catch(() => null);
+    collectRealDeviceTelemetry().catch(() => null);
+  });
+  window.addEventListener("offline", () => {
+    collectRealDeviceTelemetry().catch(() => null);
+  });
+
+  const MODULE_DOM_MAP = {
+    civic_fix: { dock: "dock-civic", card: "card-app-civic" },
+    private_chat: { dock: "dock-chat", card: "card-app-chat" },
+    polls: { dock: "dock-polls", card: "card-app-polls" },
+    bazaar: { dock: "dock-bazaar", card: "card-app-bazaar" },
+    phone_node: { dock: "dock-node", card: "card-app-node" },
+  };
+  let enabledModules = new Set(
+    HORIZON_MODULES.filter((m) => m.required || m.defaultEnabled).map((m) => m.id)
+  );
+  try {
+    const savedMods = JSON.parse(localStorage.getItem(STORAGE_PREFIX + "enabled_modules") || "null");
+    if (Array.isArray(savedMods)) {
+      const next = new Set();
+      for (const m of HORIZON_MODULES) {
+        if (m.required || savedMods.includes(m.id)) next.add(m.id);
+      }
+      enabledModules = next;
+    }
+  } catch {}
+  function applyEnabledModules() {
+    for (const mod of HORIZON_MODULES) {
+      const dom = MODULE_DOM_MAP[mod.id];
+      const on = mod.required || enabledModules.has(mod.id);
+      if (dom?.dock && $(dom.dock)) $(dom.dock).hidden = !on;
+      if (dom?.card && $(dom.card)) $(dom.card).hidden = !on;
+    }
+  }
+  function renderFeatureToggles() {
+    const list = $("feature-toggles-list");
+    if (!list) return;
+    list.textContent = "";
+    for (const mod of HORIZON_MODULES) {
+      const label = document.createElement("label");
+      label.className = "role-pill node-toggle";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = mod.required || enabledModules.has(mod.id);
+      cb.disabled = Boolean(mod.required);
+      cb.addEventListener("change", () => {
+        if (mod.required) return;
+        if (cb.checked) enabledModules.add(mod.id);
+        else enabledModules.delete(mod.id);
+        try {
+          localStorage.setItem(
+            STORAGE_PREFIX + "enabled_modules",
+            JSON.stringify(Array.from(enabledModules))
+          );
+        } catch {}
+        applyEnabledModules();
+      });
+      const text = document.createElement("span");
+      const titleFallback = mod.id.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+      const translated = t(prefs.lang || "en-IN", mod.titleKey);
+      const niceTitle = translated && translated !== mod.titleKey ? translated : titleFallback;
+      text.textContent = mod.required ? `${niceTitle} (Core)` : niceTitle;
+      label.appendChild(cb);
+      label.appendChild(text);
+      list.appendChild(label);
+    }
+    applyEnabledModules();
+  }
+
+  // Boot UI (fail-closed: boot locked whenever vault snapshot or primaryHash exists)
+  const hasLockVault = Boolean(loadJsonStorage("vault_snapshot", "") || pinVault.primaryHash);
+  if (hasLockVault && $("app-shell") && $("decoy-shell")) {
+    $("app-shell").hidden = true;
+    $("decoy-shell").hidden = false;
+  }
+  const PRESETS = {
+    optimal: { gb: 5, hrs: 6, temp: 370, bat: 30 },
+    high_earning: { gb: 15, hrs: 10, temp: 385, bat: 20 },
+  };
+  let nodeLimits = loadPlainObject("node_limits");
+  function updateEarningsAdvisorUi() {
+    const planEl = $("select-data-plan");
+    const gbEl = $("slider-daily-gb");
+    const hrsEl = $("slider-active-hrs");
+    const readEl = $("earnings-advisor-readout");
+    const noteEl = $("earnings-advisor-note");
+    if (!planEl || !gbEl || !hrsEl || !readEl || !noteEl) return;
+    const plan = (planEl.value === "unlimited_5g" || planEl.value === "fiber_wifi") ? planEl.value : "capped_4g";
+    const gb = Math.max(1, Math.min(30, Number(gbEl.value) || 5));
+    const hrs = Math.max(1, Math.min(16, Number(hrsEl.value) || 6));
+    if ($("out-daily-gb")) $("out-daily-gb").textContent = gb + " GB";
+    if ($("out-active-hrs")) $("out-active-hrs").textContent = hrs + " hrs";
+    if (plan === "capped_4g") {
+      planEl.value = "capped_4g";
+      readEl.textContent = "Cellular sharing PAUSED — ₹0/day on Capped 4G";
+      noteEl.textContent = "Capped 4G or unknown plan detected: bulk cellular CDN blocked to protect your data pack. Switch to Wi-Fi or Unlimited 5G to earn.";
+    } else {
+      const hourFactor = Math.min(8, hrs) / 8;
+      const monthlyLow = Math.round(gb * hourFactor * 0.65 * 2 * 30);
+      const monthlyHigh = Math.round(gb * hourFactor * 0.95 * 2 * 30);
+      const cov = Math.round((monthlyHigh * 100) / 349);
+      readEl.textContent = `Est. ₹${monthlyLow}–₹${monthlyHigh}/mo (~${cov}% of ₹349 recharge)`;
+      noteEl.textContent = "Hard safety limits always on: max 39.0 C heat, min 20% battery.";
+    }
+    nodeLimits = { plan, gb, hrs };
+    saveJsonStorage("node_limits", nodeLimits);
+  }
+  function wireEarningsAdvisor() {
+    const planEl = $("select-data-plan");
+    const gbEl = $("slider-daily-gb");
+    const hrsEl = $("slider-active-hrs");
+    if (!planEl || !gbEl || !hrsEl) return;
+    if (nodeLimits.plan) planEl.value = nodeLimits.plan;
+    if (nodeLimits.gb) gbEl.value = String(Math.max(1, Math.min(30, Number(nodeLimits.gb))));
+    if (nodeLimits.hrs) hrsEl.value = String(Math.max(1, Math.min(16, Number(nodeLimits.hrs))));
+    document.querySelectorAll(".preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = PRESETS[btn.dataset.preset];
+        if (p) {
+          gbEl.value = String(p.gb);
+          hrsEl.value = String(p.hrs);
+          if ($("slider-temp")) $("slider-temp").value = String(Math.min(390, p.temp));
+          if ($("slider-battery")) $("slider-battery").value = String(Math.max(20, p.bat));
+          updateSliderOutputs();
+        }
+        updateEarningsAdvisorUi();
+      });
+    });
+    [planEl, gbEl, hrsEl].forEach((el) => el.addEventListener("input", updateEarningsAdvisorUi));
+    updateEarningsAdvisorUi();
+  }
+
+  setupSiblingAndHttpsLinks();
+  applyThemeAndSenior();
+  populateLanguages();
+  populateStates();
+  updateHeaderAvatar();
+  renderStories();
+  applyLanguage(prefs.lang || "en-IN");
+  renderFeatureToggles();
+  updateSliderOutputs();
+  wireEarningsAdvisor();
+  renderOutboxBadge(relay.outbox.length);
+  if (!hasLockVault) relay.connect();
+  bootEngine();
+}
+
+mountBrowserUi();
