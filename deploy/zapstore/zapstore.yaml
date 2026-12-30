@@ -19,5 +19,4 @@ companion_consumer_app:
   name: SiON Horizon
   flavour: civicPlay
 assets:
-  - apps/mobile-client/android/app/build/outputs/apk/civicFullOpen/release/app-civicFullOpen-arm64-v8a-release.apk
-  - apps/mobile-client/android/app/build/outputs/apk/civicFullOpen/release/app-civicFullOpen-armeabi-v7a-release.apk
+  - apps/mobile-client/android/app/build/outputs/apk/civicFullOpen/release/app-civicFullOpen-release.apk
