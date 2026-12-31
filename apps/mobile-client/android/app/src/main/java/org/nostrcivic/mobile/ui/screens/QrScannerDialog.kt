@@ -2,6 +2,7 @@ package org.nostrcivic.mobile.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -12,6 +13,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,6 +21,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,15 +36,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import org.nostrcivic.mobile.security.QrPairingCodec
 import org.nostrcivic.mobile.security.QrScanResult
@@ -71,12 +75,46 @@ fun QrScannerDialog(
     var manualUri by remember { mutableStateOf("") }
     val delivered = remember { AtomicBoolean(false) }
 
+    val reader = remember {
+        MultiFormatReader().apply {
+            setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+        }
+    }
+
     val permLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
         if (!granted) {
-            statusMsg = "Camera permission declined — paste the link below instead."
+            statusMsg = "Camera permission declined — pick a QR photo or paste the link below."
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        try {
+            val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            if (bmp == null) {
+                statusMsg = "Could not open that image."
+                return@rememberLauncherForActivityResult
+            }
+            val w = bmp.width
+            val h = bmp.height
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            val src = RGBLuminanceSource(w, h, pixels)
+            val raw = runCatching { reader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text }.getOrNull()
+            reader.reset()
+            if (raw.isNullOrBlank()) {
+                statusMsg = "No QR code found in that image — try a clearer screenshot."
+            } else {
+                val parsed = QrPairingCodec.parseQrPayload(raw)
+                if (parsed is QrScanResult.Invalid) statusMsg = parsed.error else onScanned(parsed)
+            }
+        } catch (e: Exception) {
+            statusMsg = "Could not scan photo: ${e.message}"
         }
     }
 
@@ -89,12 +127,6 @@ fun QrScannerDialog(
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) {
         onDispose { analyzerExecutor.shutdown() }
-    }
-
-    val reader = remember {
-        MultiFormatReader().apply {
-            setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
-        }
     }
 
     AlertDialog(
@@ -152,6 +184,16 @@ fun QrScannerDialog(
                     )
                 }
                 Text(statusMsg, style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { photoPickerLauncher.launch("image/*") }, modifier = Modifier.weight(1f)) {
+                        Text("Pick QR Photo")
+                    }
+                    if (!hasCameraPermission) {
+                        OutlinedButton(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }, modifier = Modifier.weight(1f)) {
+                            Text("Enable Camera")
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = manualUri,
                     onValueChange = { manualUri = it },

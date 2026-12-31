@@ -303,4 +303,39 @@ class OnboardingV2Test {
         val decoded = com.google.zxing.qrcode.QRCodeReader().decode(bitmap)
         assertEquals(expectedUri, decoded.text)
     }
+
+    @Test
+    fun guestBrowsingAndDiscoverablePasskeyOptionsMatch1PasswordRequirements() {
+        val dispatcher = Dispatchers.Unconfined
+        val backend = FakeOnboardingBackend()
+        val vault = InMemoryVaultPreferencesStore()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = dispatcher,
+            ioScope = CoroutineScope(dispatcher)
+        )
+        // Fresh install starts unsigned in Guest mode without trapping behind onboarding
+        assertFalse(ctrl.isSignedIn())
+        assertFalse(ctrl.state.value.showOnboardingSheet)
+        assertFalse(ctrl.requireSignedIn("Sign in to comment"))
+        assertTrue(ctrl.state.value.showOnboardingSheet)
+        assertEquals("Sign in to comment", ctrl.state.value.onboardingPromptReason)
+        ctrl.dismissOnboardingSheet()
+        assertFalse(ctrl.state.value.showOnboardingSheet)
+
+        // Passkey JSON must OMIT authenticatorAttachment and set residentKey="required" (1Password!)
+        val createJson = JSONObject(
+            OnboardingV2Helpers.buildPasskeyCreateJson("sion.siranetwork.org", "@asha", "Asha", "chal123", "uid123")
+        )
+        val sel = createJson.getJSONObject("authenticatorSelection")
+        assertFalse(sel.has("authenticatorAttachment"))
+        assertEquals("required", sel.getString("residentKey"))
+        assertTrue(sel.getBoolean("requireResidentKey"))
+
+        val getJson = JSONObject(OnboardingV2Helpers.buildPasskeyGetJson("sion.siranetwork.org", "chal456"))
+        assertEquals(0, getJson.getJSONArray("allowCredentials").length())
+        assertEquals("sion.siranetwork.org", getJson.getString("rpId"))
+    }
 }

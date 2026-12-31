@@ -5,59 +5,68 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0f17" />
   <title>SiON Help Center</title>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=31" />
 </head>
 <body class="theme-dark">
-  <main class="info-page-wrap">
-    <header class="info-header">
-      <a class="onb-brand" href="/" style="text-decoration:none;color:inherit;">
-        <span class="brand-tile" aria-hidden="true">S</span>
-        <strong>SiON</strong>
-      </a>
-      <nav class="info-nav" aria-label="Information Pages">
-        <a href="/">Open App</a>
-        <a href="/about.html">About</a>
-        <a href="/blog.html">Blog</a>
-        <a href="/help.html" aria-current="page">Help</a>
-      </nav>
+  <div class="horizon-shell">
+    <header class="horizon-header">
+      <div class="header-inner">
+        <a href="/" class="brand-btn info-brand-link" aria-label="Back to SiON Feed">
+          <span class="brand-tile" aria-hidden="true">S</span>
+          <span class="brand-text-wrap"><strong>SiON</strong><span class="status-pill">Help</span></span>
+        </a>
+        <nav class="horizon-pill-nav" aria-label="Information Pages">
+          <a class="pill-tab" href="/">Feed</a>
+          <a class="pill-tab" href="/about.html">About</a>
+          <a class="pill-tab" href="/blog.html">Blog</a>
+          <a class="pill-tab active" href="/help.html" aria-current="page">Help</a>
+        </nav>
+        <div class="header-controls">
+          <button type="button" id="btn-info-aa" class="icon-pill-btn" aria-pressed="false" title="Larger Text">Aa+</button>
+          <button type="button" id="btn-info-theme" class="icon-pill-btn" aria-pressed="true" title="Switch Light / Dark Theme">Light</button>
+        </div>
+      </div>
     </header>
 
-    <section class="info-card">
-      <h1>SiON Help Center</h1>
-      <p>Simple answers to common questions about signing in, keeping your account safe, and recovering access.</p>
-    </section>
+    <main class="horizon-main info-main">
+      <section class="horizon-card info-card">
+        <h1>SiON Help Center</h1>
+        <p>Simple answers to common questions about browsing, signing in, passkeys, and recovering access.</p>
+      </section>
 
-    <section class="info-card vault-stack">
-      <details class="help-article" open>
-        <summary>How do Fingerprint Unlock and PIN work?</summary>
-        <p>Your Account PIN locks your private key safely on your device. Turning on Fingerprint / Face Unlock lets you unlock SiON with one tap instead of typing your PIN every time. If Fingerprint is unavailable in a browser, your PIN always works.</p>
-      </details>
+      <section class="horizon-card info-card vault-stack">
+        <details class="help-article" open>
+          <summary>Can I browse posts without creating an account?</summary>
+          <p>Yes! Anyone opening a link can read the feed immediately. You are only asked to sign in or create an account when you comment, reply, post, react, follow someone, vote, or join private chats.</p>
+        </details>
 
-      <details class="help-article">
-        <summary>What if I lose my phone or forget my PIN without saving my 12 words?</summary>
-        <p>Because SiON uses a split-key safety lock, even SiON administrators cannot read your private chats or recover a lost device key. However, if you want to reuse your username, an admin can revoke the old device link and release your @handle so you can start fresh. To protect yourself going forward, save your 12-word Backup Word Card on paper or link a second device using QR.</p>
-      </details>
+        <details class="help-article">
+          <summary>Can I save my Passkey in 1Password, Bitwarden, or Google Password Manager?</summary>
+          <p>Yes. SiON creates standard discoverable passkeys with no lock-in to your phone sensor alone, so 1Password, Bitwarden, and Google Password Manager can all save and autofill your SiON passkey seamlessly.</p>
+        </details>
 
-      <details class="help-article">
-        <summary>How do I link my phone and computer together?</summary>
-        <p>On your already signed-in device, open <strong>Your Account → Sync, Backup &amp; Advanced → Create Link QR Code</strong>. On the new device, choose <strong>I Already Have an Account → Link from Your Other Device (Scan QR)</strong> and scan it within 5 minutes. Everything transfers encrypted end-to-end.</p>
-      </details>
+        <details class="help-article">
+          <summary>What if I lose my phone or forget my PIN without saving my 12 words?</summary>
+          <p>Because SiON uses a split-key safety lock, even administrators cannot read your private chats or recover a lost device key. However, an admin can revoke the old device link and release your @handle so you can start fresh. Save your 12-word Backup Word Card on paper or link a second device using QR.</p>
+        </details>
 
-      <details class="help-article">
-        <summary>What is the Extra Privacy PIN?</summary>
-        <p>It is an optional second PIN you can set inside Your Account &amp; Safety Lock. Entering your normal PIN opens SiON. Entering the Extra Privacy PIN hides your private chats and opens a harmless household ledger screen instead.</p>
-      </details>
+        <details class="help-article">
+          <summary>How do I link my phone and computer using QR?</summary>
+          <p>On your already signed-in device, open <strong>Your Account → Sync, Backup &amp; Advanced → Create Link QR Code</strong>. On the new device, choose <strong>Sign In → I Already Have an Account → Scan QR</strong> within 5 minutes. You can also upload a screenshot of the QR if your camera is busy.</p>
+        </details>
 
-      <details class="help-article">
-        <summary>What is a Backup Word Card (12 Words)?</summary>
-        <p>It is a printable list of 12 ordinary words that recreates your exact account if you ever lose every phone and computer. Keep it on paper somewhere safe — never share it with anyone, including support staff.</p>
-      </details>
+        <details class="help-article">
+          <summary>What is the Extra Privacy PIN?</summary>
+          <p>It is an optional second PIN you can set inside Your Account &amp; Safety Lock. Entering your normal PIN opens SiON. Entering the Extra Privacy PIN hides your private chats and opens a harmless household ledger screen instead.</p>
+        </details>
 
-      <details class="help-article">
-        <summary>What is an External Signer (bunker://)?</summary>
-        <p>Everyday users can ignore this completely — SiON handles your security automatically. If you already use another Nostr signer app (such as Amber or nsec.app), you can scan its <code>bunker://</code> QR code from Welcome or Advanced Settings.</p>
-      </details>
-    </section>
-  </main>
+        <details class="help-article">
+          <summary>What is an External Signer (bunker://)?</summary>
+          <p>Everyday users can ignore this completely. If you already use a Nostr signer app (like Amber or nsec.app), tap <strong>Connect External Signer (Scan bunker:// QR)</strong> from Sign In or Advanced Settings to scan or upload its QR code.</p>
+        </details>
+      </section>
+    </main>
+  </div>
+  <script src="/info_page.js?v=31" defer></script>
 </body>
 </html>

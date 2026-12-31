@@ -59,7 +59,7 @@ fn to_async_resp(r: HttpResponse) -> AsyncHttpResponse {
     AsyncHttpResponse {
         status_code: r.status_code,
         content_type: "application/json",
-        extra_headers: vec![],
+        extra_headers: r.extra_headers,
         body: r.body,
     }
 }
@@ -316,6 +316,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         |_m, _p| MAX_HTTP_BODY_BYTES,
         move |req: ParsedRequest| {
             let btree_headers: BTreeMap<String, String> = req.headers.into_iter().collect();
+            if req.method == "POST" && req.path.split('?').next() == Some("/auth/email-otp/request") {
+                let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&req.body);
+                let (email_raw, purpose_raw) = match parsed {
+                    Ok(v) => (
+                        v.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        v.get("purpose").and_then(|x| x.as_str()).unwrap_or("signup").to_string(),
+                    ),
+                    Err(_) => return to_async_resp(HttpResponse::err(400, "Bad Request", "invalid email-otp JSON")),
+                };
+                let issued = match svc_h.lock() {
+                    Ok(mut guard) => {
+                        let cfg = guard.smtp_config().clone();
+                        guard.issue_email_otp(&email_raw, &purpose_raw, req.now_utc).map(|x| (x, cfg))
+                    }
+                    Err(_) => return to_async_resp(HttpResponse::err(500, "Internal Server Error", "lock poisoned")),
+                };
+                let ((to_email, code, purpose), smtp_cfg) = match issued {
+                    Ok(v) => v,
+                    Err(resp) => return to_async_resp(resp),
+                };
+                let send_res = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(
+                        guardian_cosigner::smtp_otp::send_smtp_otp_email(&smtp_cfg, &to_email, &code, purpose),
+                    )
+                });
+                return match send_res {
+                    Ok(()) => to_async_resp(HttpResponse::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "sent": true,
+                            "purpose": purpose.as_str(),
+                            "expires_in_secs": guardian_cosigner::smtp_otp::OTP_TTL_SECS,
+                        }),
+                    )),
+                    Err(err) => to_async_resp(HttpResponse::err(502, "Bad Gateway", format!("Could not send email: {err}"))),
+                };
+            }
             let resp = match svc_h.lock() {
                 Ok(mut guard) => guard.handle_http_request_with_headers(
                     &req.method,

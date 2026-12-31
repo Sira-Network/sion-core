@@ -94,6 +94,9 @@ fun OnboardingWizardScreen(
     onOpenAdvanced: () -> Unit,
     onOpenQrScanner: () -> Unit = {},
     onOpenExtraLock: () -> Unit,
+    onRequestEmailOtp: (String) -> Unit = {},
+    onVerifyEmailOtp: (String, String) -> Unit = { _, _ -> },
+    onDismiss: () -> Unit = {},
     onPrivateGoogleClick: () -> Unit,
     onFinish: () -> Unit
 ) {
@@ -106,6 +109,8 @@ fun OnboardingWizardScreen(
     var handle by remember(state.handle) {
         mutableStateOf(if (state.handle == "@neighbor") "" else state.handle.trimStart('@'))
     }
+    var emailInput by remember { mutableStateOf("") }
+    var emailCodeInput by remember { mutableStateOf("") }
     var showPinFallback by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var wordsInput by remember { mutableStateOf("") }
@@ -119,6 +124,25 @@ fun OnboardingWizardScreen(
         verticalArrangement = Arrangement.Center
     ) {
         HorizonCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("SiON Account", style = MaterialTheme.typography.labelLarge, color = hc.muted)
+                TextButton(onClick = onDismiss) { Text("× Keep Browsing", color = hc.accent) }
+            }
+            if (!state.onboardingPromptReason.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(hc.accentSoft)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    Text(state.onboardingPromptReason, style = MaterialTheme.typography.bodySmall, color = hc.text)
+                }
+            }
             when (step) {
                 1 -> {
                     Row(
@@ -224,6 +248,45 @@ fun OnboardingWizardScreen(
                                     onCheckHandle(sug)
                                 }) { Text("@$sug") }
                             }
+                        }
+                    }
+                    // Built-in Gmail / Email OTP verification (zero Cloudflare Turnstile!)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(hc.surface2)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Gmail / Email Verification (Zero Email Stored)", style = MaterialTheme.typography.labelMedium, color = hc.muted)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = emailInput,
+                                onValueChange = { emailInput = it },
+                                label = { Text("you@gmail.com") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(onClick = { onRequestEmailOtp(emailInput) }) { Text("Send") }
+                        }
+                        if (!state.emailVerified) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedTextField(
+                                    value = emailCodeInput,
+                                    onValueChange = { emailCodeInput = it.filter(Char::isDigit).take(6) },
+                                    label = { Text("6-digit code") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = { onVerifyEmailOtp(emailInput, emailCodeInput) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent)
+                                ) { Text("Verify", color = Color.White) }
+                            }
+                        }
+                        if (state.emailOtpStatus.isNotBlank()) {
+                            Text(state.emailOtpStatus, style = MaterialTheme.typography.bodySmall, color = if (state.emailVerified) hc.green else hc.muted)
                         }
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

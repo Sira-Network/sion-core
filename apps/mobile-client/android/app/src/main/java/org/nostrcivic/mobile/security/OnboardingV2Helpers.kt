@@ -94,6 +94,24 @@ object OnboardingV2Helpers {
             .filter { validateHandle(it).ok }
     }
 
+    /**
+     * Builds WebAuthn / Android CredentialManager discoverable passkey creation JSON.
+     * Explicitly OMITS `authenticatorAttachment` and sets `residentKey: "required"` so
+     * 1Password, Bitwarden, and Google Password Manager appear in the system chooser.
+     */
+    fun buildPasskeyCreateJson(rpId: String, handle: String, displayName: String, challengeB64Url: String, userIdB64Url: String): String {
+        val cleanHandle = handle.trim().trimStart('@').ifEmpty { "member" }
+        val escName = displayName.ifBlank { cleanHandle }.replace("\"", "").take(64)
+        return """{"challenge":"$challengeB64Url","rp":{"id":"$rpId","name":"SiON"},"user":{"id":"$userIdB64Url","name":"$cleanHandle@siranetwork.org","displayName":"$escName"},"pubKeyCredParams":[{"type":"public-key","alg":-7},{"type":"public-key","alg":-257},{"type":"public-key","alg":-8}],"authenticatorSelection":{"residentKey":"required","requireResidentKey":true,"userVerification":"preferred"},"timeout":60000}"""
+    }
+
+    /**
+     * Builds discoverable passkey assertion JSON (`allowCredentials: []`) so 1Password /
+     * OS passkey picker lists saved SiON passkeys automatically.
+     */
+    fun buildPasskeyGetJson(rpId: String, challengeB64Url: String): String =
+        """{"challenge":"$challengeB64Url","rpId":"$rpId","allowCredentials":[],"userVerification":"preferred","timeout":60000}"""
+
     private fun isBlockedIpv4Parts(a: Int, b: Int, c: Int, d: Int): Boolean {
         if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return true
         if (a == 0 || a == 10 || a == 127) return true

@@ -11,6 +11,8 @@
 //! - Single-use Round-1 nonces held strictly in RAM with TTL and active-session cap.
 //! - Instant permanent revocation (`/revoke`) triggered automatically on Duress PIN.
 
+pub mod smtp_otp;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -55,6 +57,7 @@ pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 pub struct HttpResponse {
     pub status_code: u16,
     pub status_text: &'static str,
+    pub extra_headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
 }
 
@@ -64,8 +67,14 @@ impl HttpResponse {
         Self {
             status_code: code,
             status_text: text,
+            extra_headers: Vec::new(),
             body,
         }
+    }
+
+    pub fn with_header(mut self, name: &'static str, value: String) -> Self {
+        self.extra_headers.push((name, value));
+        self
     }
 
     pub fn err(code: u16, text: &'static str, msg: impl Into<String>) -> Self {
@@ -329,6 +338,8 @@ pub struct GuardianCosignerService {
     oidc_google_issuer: String,
     oidc_pinned_jwks: Vec<OidcPublicJwkRecord>,
     admin_token: Option<String>,
+    otp_store: smtp_otp::EmailOtpStore,
+    smtp_config: smtp_otp::SmtpConfig,
 }
 
 impl fmt::Debug for GuardianCosignerService {
@@ -378,6 +389,8 @@ impl GuardianCosignerService {
                 .unwrap_or_else(|| "https://accounts.google.com".to_string()),
             oidc_pinned_jwks: Self::load_oidc_pinned_jwks_from_env(),
             admin_token: Self::load_admin_token_from_env(),
+            otp_store: smtp_otp::EmailOtpStore::new(master_key).map_err(|_| GuardianError::Crypto)?,
+            smtp_config: smtp_otp::SmtpConfig::from_env(),
         })
     }
 
@@ -504,11 +517,45 @@ impl GuardianCosignerService {
                 .unwrap_or_else(|| "https://accounts.google.com".to_string()),
             oidc_pinned_jwks: Self::load_oidc_pinned_jwks_from_env(),
             admin_token: Self::load_admin_token_from_env(),
+            otp_store: smtp_otp::EmailOtpStore::new(master_key).map_err(|_| GuardianError::Crypto)?,
+            smtp_config: smtp_otp::SmtpConfig::from_env(),
         };
         if migrated_from_v1 {
             svc.persist_state(&svc.state)?;
         }
         Ok(svc)
+    }
+
+    pub fn smtp_config(&self) -> &smtp_otp::SmtpConfig {
+        &self.smtp_config
+    }
+
+    pub fn issue_email_otp(
+        &mut self,
+        email_raw: &str,
+        purpose_raw: &str,
+        now_utc: i64,
+    ) -> Result<(String, String, smtp_otp::OtpPurpose), HttpResponse> {
+        let email = smtp_otp::validate_email_strict(email_raw)
+            .map_err(|e| HttpResponse::err(400, "Bad Request", e))?;
+        let Some(purpose) = smtp_otp::OtpPurpose::parse(purpose_raw) else {
+            return Err(HttpResponse::err(400, "Bad Request", "purpose must be 'signup' or 'admin'"));
+        };
+        if purpose == smtp_otp::OtpPurpose::Admin && !self.smtp_config.is_admin_email(&email) {
+            return Err(HttpResponse::err(403, "Forbidden", "This email is not authorized for Admin Console access."));
+        }
+        if !self.smtp_config.is_configured() {
+            return Err(HttpResponse::err(
+                503,
+                "Service Unavailable",
+                "Email verification is not configured yet. Add SION_SMTP_USER and SION_SMTP_APP_PASSWORD in deploy/docker/.env.",
+            ));
+        }
+        let code = self
+            .otp_store
+            .issue_code(&email, purpose, now_utc)
+            .map_err(|(c, m)| HttpResponse::err(c, "Rejected", m))?;
+        Ok((email, code, purpose))
     }
 
     pub fn enrolled_count(&self) -> usize {
@@ -637,7 +684,23 @@ impl GuardianCosignerService {
                     "role": format!("{:?}", self.role),
                     "turn_enabled": self.turn_config.is_configured(),
                     "zklogin_google_enabled": self.oidc_google_client_id.is_some(),
+                    "email_otp_enabled": self.smtp_config.is_configured(),
                 }),
+            ),
+            ("POST", "/auth/email-otp/request") => self.handle_email_otp_request(body, now_utc),
+            ("POST", "/auth/email-otp/verify") => self.handle_email_otp_verify(body, now_utc),
+            ("GET", "/auth/admin-session/check") => match self.require_admin(headers) {
+                Ok(()) => HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "admin_authenticated": true })),
+                Err(resp) => resp,
+            },
+            ("POST", "/auth/admin-session/logout") => HttpResponse::json(
+                200,
+                "OK",
+                &serde_json::json!({ "ok": true }),
+            )
+            .with_header(
+                "Set-Cookie",
+                "sion_admin_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0".to_string(),
             ),
             ("GET", "/ice-config") | ("POST", "/ice-config") => {
                 self.handle_ice_config(headers, now_utc)
@@ -1703,12 +1766,35 @@ impl GuardianCosignerService {
         Ok(h)
     }
 
+    fn extract_admin_cookie(headers: &BTreeMap<String, String>) -> Option<&str> {
+        let raw = headers.get("cookie")?;
+        for part in raw.split(';') {
+            let kv = part.trim();
+            if let Some(val) = kv.strip_prefix("sion_admin_session=") {
+                let t = val.trim();
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            }
+        }
+        None
+    }
+
     fn require_admin(&self, headers: &BTreeMap<String, String>) -> Result<(), HttpResponse> {
+        let now_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Some(cookie_tok) = Self::extract_admin_cookie(headers) {
+            if self.otp_store.verify_signed_token(cookie_tok, smtp_otp::OtpPurpose::Admin, now_utc) {
+                return Ok(());
+            }
+        }
         let Some(expected) = self.admin_token.as_deref() else {
             return Err(HttpResponse::err(
                 503,
                 "Service Unavailable",
-                "admin token not configured (GUARDIAN_ADMIN_TOKEN / SION_OWNER_TOKEN missing)",
+                "Admin auth not configured (sign in with Gmail OTP or set GUARDIAN_ADMIN_TOKEN)",
             ));
         };
         let got = headers
@@ -1718,9 +1804,88 @@ impl GuardianCosignerService {
         let exp_hash = Sha256::digest(expected.as_bytes());
         let got_hash = Sha256::digest(got.as_bytes());
         if got.is_empty() || !bool::from(got_hash.as_slice().ct_eq(exp_hash.as_slice())) {
-            return Err(HttpResponse::err(401, "Unauthorized", "valid Owner Pass required"));
+            return Err(HttpResponse::err(401, "Unauthorized", "Valid Gmail OTP session or Owner Pass required"));
         }
         Ok(())
+    }
+
+    fn handle_email_otp_request(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct Req {
+            email: String,
+            #[serde(default = "default_signup")]
+            purpose: String,
+        }
+        fn default_signup() -> String { "signup".to_string() }
+        let Ok(req) = serde_json::from_slice::<Req>(body) else {
+            return HttpResponse::err(400, "Bad Request", "invalid email-otp request JSON");
+        };
+        match self.issue_email_otp(&req.email, &req.purpose, now_utc) {
+            Ok((_email, _code, purpose)) => HttpResponse::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "sent": true,
+                    "purpose": purpose.as_str(),
+                    "expires_in_secs": smtp_otp::OTP_TTL_SECS,
+                }),
+            ),
+            Err(resp) => resp,
+        }
+    }
+
+    fn handle_email_otp_verify(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct Req {
+            email: String,
+            code: String,
+            #[serde(default = "default_signup")]
+            purpose: String,
+        }
+        fn default_signup() -> String { "signup".to_string() }
+        let Ok(req) = serde_json::from_slice::<Req>(body) else {
+            return HttpResponse::err(400, "Bad Request", "invalid email-otp verify JSON");
+        };
+        let email = match smtp_otp::validate_email_strict(&req.email) {
+            Ok(e) => e,
+            Err(err) => return HttpResponse::err(400, "Bad Request", err),
+        };
+        let Some(purpose) = smtp_otp::OtpPurpose::parse(&req.purpose) else {
+            return HttpResponse::err(400, "Bad Request", "purpose must be 'signup' or 'admin'");
+        };
+        if purpose == smtp_otp::OtpPurpose::Admin && !self.smtp_config.is_admin_email(&email) {
+            return HttpResponse::err(403, "Forbidden", "This email is not authorized for Admin Console access.");
+        }
+        match self.otp_store.verify_code(&email, &req.code, purpose, now_utc) {
+            Ok(token) => {
+                if purpose == smtp_otp::OtpPurpose::Admin {
+                    let cookie = format!(
+                        "sion_admin_session={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}",
+                        smtp_otp::ADMIN_SESSION_TTL_SECS
+                    );
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({ "ok": true, "verified": true, "admin_authenticated": true }),
+                    )
+                    .with_header("Set-Cookie", cookie)
+                } else {
+                    let prefix = token.split('.').nth(2).unwrap_or("").to_string();
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({
+                            "ok": true,
+                            "verified": true,
+                            "signup_proof_token": token,
+                            "email_hash_prefix": prefix,
+                        }),
+                    )
+                }
+            }
+            Err((c, msg)) => HttpResponse::err(c, "Unauthorized", msg),
+        }
     }
 
     fn handle_admin_list_users(&self, headers: &BTreeMap<String, String>) -> HttpResponse {

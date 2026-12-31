@@ -29,8 +29,8 @@ android {
         // API 26 supports Android Go (1-2 GB RAM) through modern flagships
         minSdk = 26
         targetSdk = 37
-        versionCode = 221
-        versionName = "2.2.1"
+        versionCode = 222
+        versionName = "2.2.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -124,6 +124,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.credentials:credentials:1.5.0")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.camera:camera-core:1.4.1")

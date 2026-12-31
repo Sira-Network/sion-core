@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0f17" />
   <title>SION</title>
   <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=31" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -92,21 +92,20 @@
           <button type="button" id="btn-easy-view" class="icon-pill-btn" aria-pressed="false" title="Larger Text &amp; Buttons">Aa+</button>
           <button type="button" id="btn-theme" class="icon-pill-btn" aria-pressed="true" title="Switch Light / Dark Theme">Theme</button>
           <select id="sel-language" class="lang-select" aria-label="Language"></select>
+          <button type="button" id="btn-header-menu" class="icon-pill-btn" popovertarget="header-menu-popover" aria-label="More Links &amp; App Download">Menu</button>
           <button type="button" id="btn-open-account" class="avatar-pill-btn" aria-label="Account &amp; Safety Lock">
             <span id="header-avatar-initials">GD</span>
           </button>
         </div>
       </div>
-      <nav class="info-subbar" aria-label="Quick Links">
-        <button type="button" id="btn-top-store-picker" class="info-subbar-btn">Get Android App</button>
-        <span aria-hidden="true">·</span>
-        <a href="/about.html">About</a>
-        <span aria-hidden="true">·</span>
-        <a href="/blog.html">Blog</a>
-        <span aria-hidden="true">·</span>
-        <a href="/help.html">Help</a>
-      </nav>
     </header>
+
+    <div id="header-menu-popover" popover="auto" class="horizon-popover-menu" role="menu" aria-label="SiON Links">
+      <button type="button" id="btn-menu-store-picker" class="popover-menu-item" role="menuitem">Get Android App</button>
+      <a href="/about.html" class="popover-menu-item" role="menuitem">About SiON</a>
+      <a href="/blog.html" class="popover-menu-item" role="menuitem">Blog &amp; Updates</a>
+      <a href="/help.html" class="popover-menu-item" role="menuitem">Help Center</a>
+    </div>
 
     <!-- Single-Column Centered Content Stream -->
     <main class="horizon-main">
@@ -910,13 +909,14 @@
   </div>
 
   <!-- First-Visit Android App Store Picker -->
-  <dialog id="store-picker-dialog" class="horizon-dialog store-picker-dialog" aria-labelledby="store-picker-title">
+  <dialog id="store-picker-dialog" class="horizon-dialog store-picker-dialog" closedby="any" aria-labelledby="store-picker-title">
     <div class="onb-step">
       <div class="onb-top">
         <div class="onb-brand">
           <span class="brand-tile" aria-hidden="true">S</span>
           <strong id="store-picker-title">Get SiON on Your Phone</strong>
         </div>
+        <button type="button" id="btn-close-store-picker" class="btn-back-pill" aria-label="Close">×</button>
       </div>
       <p class="onb-lead">Install the verified Android app for instant alerts, offline access, and smoother Fingerprint Unlock — or continue right here in your browser.</p>
       <div class="store-grid">
@@ -988,7 +988,7 @@
           <strong id="vault-status-pin" class="pill-state">Not set</strong>
         </div>
         <div class="status-pill-card">
-          <span class="pill-label">Fingerprint / Face</span>
+          <span class="pill-label">Passkey / Fingerprint</span>
           <strong id="vault-status-bio" class="pill-state">Off</strong>
         </div>
         <div class="status-pill-card">
@@ -998,6 +998,10 @@
         <div class="status-pill-card">
           <span class="pill-label">Backup Share #2</span>
           <strong id="vault-status-guardian" class="pill-state">Local only</strong>
+        </div>
+        <div class="status-pill-card status-pill-wide">
+          <span class="pill-label">External Signer (bunker://)</span>
+          <strong id="vault-status-bunker" class="pill-state">Built-in Guardian</strong>
         </div>
       </div>
 
@@ -1037,8 +1041,13 @@
     </div>
   </dialog>
 
-  <!-- 4-Screen Zero-Jargon Welcome Onboarding Overlay -->
-  <dialog id="onboarding-dialog" class="horizon-dialog onb-dialog" aria-label="Welcome to SiON">
+  <!-- 4-Screen Zero-Jargon Welcome Onboarding Overlay (Always Dismissible!) -->
+  <dialog id="onboarding-dialog" class="horizon-dialog onb-dialog" closedby="any" aria-label="Sign in or create a SiON account">
+    <div class="dialog-head onb-dismiss-bar">
+      <span class="eyebrow-label">SiON Account</span>
+      <button type="button" id="btn-close-onboarding" class="btn-back-pill">× Keep Browsing</button>
+    </div>
+    <div id="onb-context-banner" class="dialog-feedback is-warn" hidden></div>
     <div id="onb-feedback" class="dialog-feedback" role="status" aria-live="polite" hidden></div>
     <div id="onb-step-1" class="onb-step">
       <div class="onb-top">
@@ -1053,6 +1062,7 @@
       <button type="button" id="onb-start-fresh" class="btn-horizon-primary onb-cta">Create Account (10 Seconds)</button>
       <button type="button" id="onb-toggle-existing" class="btn-back-pill onb-cta">I Already Have an Account</button>
       <div id="onb-existing-sheet" class="onb-sheet" hidden>
+        <button type="button" id="onb-opt-passkey" class="btn-horizon-primary onb-sheet-btn">Sign In with Passkey (1Password / Device)</button>
         <button type="button" id="onb-opt-qr" class="btn-back-pill onb-sheet-btn">Link from Your Other Device (Scan QR)</button>
         <button type="button" id="onb-opt-bunker-qr" class="btn-back-pill onb-sheet-btn">Connect External Signer (Scan bunker:// QR)</button>
         <button type="button" id="onb-opt-google" class="btn-back-pill onb-sheet-btn">Continue Privately with Google</button>
@@ -1080,6 +1090,18 @@
         <small id="onb-handle-status" class="micro-muted" aria-live="polite"></small>
       </label>
       <div id="onb-handle-suggestions" class="onb-suggestions" hidden></div>
+      <div class="onb-otp-box">
+        <span class="pill-label">Gmail / Email Verification (Stops Bots — Zero Email Stored)</span>
+        <div class="reply-box">
+          <input id="onb-email-input" type="email" class="horizon-input" placeholder="you@gmail.com" autocomplete="email" />
+          <button type="button" id="onb-email-send-btn" class="btn-back-pill">Send Code</button>
+        </div>
+        <div id="onb-email-code-row" class="reply-box" hidden>
+          <input id="onb-email-code-input" type="text" inputmode="numeric" maxlength="6" class="horizon-input" placeholder="6-digit code" autocomplete="one-time-code" />
+          <button type="button" id="onb-email-verify-btn" class="btn-horizon-primary">Verify</button>
+        </div>
+        <small id="onb-email-status" class="micro-muted" aria-live="polite"></small>
+      </div>
       <div class="onb-nav-row">
         <button type="button" id="onb-back-1" class="btn-back-pill">← Back</button>
         <button type="button" id="onb-next-3" class="btn-horizon-primary onb-cta">Looks Good →</button>
@@ -1206,14 +1228,19 @@
     </div>
   </dialog>
 
-  <!-- Live Camera QR Scanner Dialog -->
-  <dialog id="qr-scanner-dialog" class="horizon-dialog" aria-labelledby="qr-scan-title">
+  <!-- Live Camera QR Scanner Dialog (jsQR offline + BarcodeDetector + Photo Upload) -->
+  <dialog id="qr-scanner-dialog" class="horizon-dialog" closedby="any" aria-labelledby="qr-scan-title">
     <div class="dialog-head">
       <strong id="qr-scan-title">Scan QR Code</strong>
       <button type="button" id="btn-close-qr-scan" class="btn-back-pill">Close</button>
     </div>
     <div class="vault-stack">
       <video id="qr-scan-video" autoplay playsinline muted class="camera-preview"></video>
+      <canvas id="qr-scan-canvas" hidden></canvas>
+      <div class="dialog-actions">
+        <button type="button" id="btn-qr-flip-cam" class="btn-back-pill">Switch Camera</button>
+        <label class="btn-back-pill qr-upload-label">Scan from Photo<input id="qr-file-input" type="file" accept="image/*" hidden /></label>
+      </div>
       <p id="qr-scan-status" class="micro-muted" aria-live="polite">Point your camera at the SiON QR code.</p>
       <div class="reply-box">
         <input id="qr-manual-uri" type="text" class="horizon-input" placeholder="Or paste sion-pair:// or bunker:// link" autocomplete="off" />
@@ -1224,7 +1251,7 @@
 
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="app.js"></script>
+  <script type="module" src="app.js?v=31"></script>
   <script src="trust_config.js" defer></script>
   <script src="pwa_frontier.js" defer></script>
   <script src="unified_wave15.js" defer></script>

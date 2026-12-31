@@ -1402,8 +1402,48 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 .picker-info-links a { color: var(--accent); text-decoration: none; font-weight: 600; }
 .horizon-footer { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 14px; padding: 16px 12px 92px; font-size: 0.84rem; color: var(--muted); }
 .horizon-footer a { color: var(--accent); text-decoration: none; font-weight: 600; }
-.info-subbar { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 10px; padding: 4px 12px 8px; font-size: 0.8rem; color: var(--muted); }
-.info-subbar a, .info-subbar-btn { color: var(--accent); text-decoration: none; font-weight: 600; background: transparent; border: none; padding: 0; font: inherit; cursor: pointer; }
+
+/* In-theme Popover Menu (replaces cramped subbar inside sticky header) */
+.horizon-popover-menu {
+  margin: 0;
+  inset: auto;
+  top: 64px;
+  right: 16px;
+  min-width: 200px;
+  padding: 6px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+.horizon-popover-menu:is(:popover-open, .\:popover-open) { display: flex; }
+.popover-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  text-decoration: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.popover-menu-item:hover, .popover-menu-item:focus-visible { background: var(--accent-soft); color: var(--accent); }
+.info-brand-link { text-decoration: none; color: inherit; }
+.info-main { padding-bottom: 48px; }
+.pill-tab { text-decoration: none; }
+.avatar-pill-btn.is-guest { width: auto; padding: 0 12px; font-size: 0.8rem; }
+.status-pill-wide { grid-column: 1 / -1; }
+.onb-dismiss-bar { margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.onb-otp-box { padding: 10px 12px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.qr-upload-label { display: inline-flex; align-items: center; cursor: pointer; }
 
 /* Plain-English static info pages (About, Blog, Help) */
 .info-page-wrap { max-width: 720px; margin: 0 auto; padding: 24px 16px 48px; display: flex; flex-direction: column; gap: 16px; }

@@ -107,7 +107,9 @@ fun HorizonApp(
                 }
             }
             VaultMode.UNLOCKED -> {
-                if (!state.onboardingComplete) {
+                // Guest Browsing First: ONLY show OnboardingWizardScreen when user explicitly opens Sign In
+                // or taps an interactive action (never trap visitors on a welcome wall!).
+                if (state.showOnboardingSheet) {
                     val uiScope = rememberCoroutineScope()
                     OnboardingWizardScreen(
                         state = state,
@@ -138,6 +140,9 @@ fun HorizonApp(
                             controller.finishOnboarding()
                             controller.setAccountDialogVisible(true)
                         },
+                        onRequestEmailOtp = controller::requestEmailOtp,
+                        onVerifyEmailOtp = controller::verifyEmailOtp,
+                        onDismiss = controller::dismissOnboardingSheet,
                         onPrivateGoogleClick = onPrivateGoogleClick,
                         onFinish = controller::finishOnboarding
                     )
@@ -227,21 +232,27 @@ fun HorizonApp(
                                     }
                                 }
                             }
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(hc.accentSoft)
-                                    .border(1.dp, hc.border, CircleShape)
-                                    .clickable { controller.setAccountDialogVisible(true) },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    state.displayName.take(2).uppercase(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = hc.accent,
-                                    fontWeight = FontWeight.Bold
-                                )
+                            if (controller.isSignedIn()) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(hc.accentSoft)
+                                        .border(1.dp, hc.border, CircleShape)
+                                        .clickable { controller.setAccountDialogVisible(true) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        state.displayName.take(2).uppercase(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = hc.accent,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            } else {
+                                HeaderPill("Sign In", active = true) {
+                                    controller.openOnboardingSheet("Sign in or create an account to post, comment, and chat.")
+                                }
                             }
                         }
                     }
@@ -283,12 +294,36 @@ fun HorizonApp(
                                 t = controller::t,
                                 onSetFilter = controller::setFeedFilter,
                                 onSetSort = controller::setFeedSort,
-                                onPublish = controller::publishPost,
-                                onLike = controller::toggleLike,
-                                onReact = controller::toggleReaction,
-                                onRepost = controller::toggleRepost,
-                                onReply = controller::addReply,
-                                onFollow = controller::toggleFollow,
+                                onPublish = { txt, ai, att ->
+                                    if (controller.requireSignedIn("Sign in or create an account to share a post.")) {
+                                        controller.publishPost(txt, ai, att)
+                                    }
+                                },
+                                onLike = { id ->
+                                    if (controller.requireSignedIn("Sign in or create an account to react to posts.")) {
+                                        controller.toggleLike(id)
+                                    }
+                                },
+                                onReact = { id, rx ->
+                                    if (controller.requireSignedIn("Sign in or create an account to react to posts.")) {
+                                        controller.toggleReaction(id, rx)
+                                    }
+                                },
+                                onRepost = { id ->
+                                    if (controller.requireSignedIn("Sign in or create an account to repost.")) {
+                                        controller.toggleRepost(id)
+                                    }
+                                },
+                                onReply = { id, txt ->
+                                    if (controller.requireSignedIn("Sign in or create an account to comment or reply.")) {
+                                        controller.addReply(id, txt)
+                                    }
+                                },
+                                onFollow = { pk ->
+                                    if (controller.requireSignedIn("Sign in or create an account to follow neighbors.")) {
+                                        controller.toggleFollow(pk)
+                                    }
+                                },
                                 onTakeCameraPhoto = onTakeCameraPhoto,
                                 onPickGalleryPhoto = onPickGalleryPhoto,
                                 onToggleVoiceRecord = onToggleVoiceRecord

@@ -1,0 +1,41 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "org.sira.sion.node",
+      "sha256_cert_fingerprints": [
+        "18:F9:33:94:64:96:60:8C:FB:41:E1:6E:E3:BE:BB:5C:04:4F:5C:74:17:10:91:D9:AF:2D:22:BD:F4:25:09:F9"
+      ]
+    }
+  },
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "org.sira.sion.floss",
+      "sha256_cert_fingerprints": [
+        "18:F9:33:94:64:96:60:8C:FB:41:E1:6E:E3:BE:BB:5C:04:4F:5C:74:17:10:91:D9:AF:2D:22:BD:F4:25:09:F9"
+      ]
+    }
+  },
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls",
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "org.sira.sion.horizon",
+      "sha256_cert_fingerprints": [
+        "18:F9:33:94:64:96:60:8C:FB:41:E1:6E:E3:BE:BB:5C:04:4F:5C:74:17:10:91:D9:AF:2D:22:BD:F4:25:09:F9"
+      ]
+    }
+  }
+]

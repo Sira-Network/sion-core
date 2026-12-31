@@ -15,7 +15,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.credentials.CreatePublicKeyCredentialRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.core.content.ContextCompat
+import org.nostrcivic.mobile.security.OnboardingV2Helpers
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -121,7 +126,46 @@ class MainActivity : FragmentActivity() {
         false
     }
 
+    private fun tryCredentialManagerPasskeyEnroll(pinToSeal: String, vault: HardwareKeystoreVault, onResult: (Boolean) -> Unit): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        return try {
+            val mgr = CredentialManager.create(this)
+            val rnd = java.security.SecureRandom()
+            val chal = ByteArray(32).also(rnd::nextBytes)
+            val uid = ByteArray(16).also(rnd::nextBytes)
+            val b64 = { b: ByteArray ->
+                android.util.Base64.encodeToString(b, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+            }
+            val json = OnboardingV2Helpers.buildPasskeyCreateJson(
+                rpId = "sion.siranetwork.org",
+                handle = controller.state.value.handle,
+                displayName = controller.state.value.displayName,
+                challengeB64Url = b64(chal),
+                userIdB64Url = b64(uid)
+            )
+            val req = CreatePublicKeyCredentialRequest(json)
+            mainScope.launch {
+                try {
+                    mgr.createCredential(this@MainActivity, req)
+                    vault.putBoolean("passkey_1p_enrolled", true)
+                    promptBiometricEnrollLocal(vault, pinToSeal, onResult)
+                } catch (_: Exception) {
+                    // Fallback gracefully to device BiometricPrompt (user may cancel 1Password or prefer local sensor)
+                    promptBiometricEnrollLocal(vault, pinToSeal, onResult)
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun promptBiometricEnroll(vault: HardwareKeystoreVault, pinToSeal: String, onResult: (Boolean) -> Unit) {
+        if (tryCredentialManagerPasskeyEnroll(pinToSeal, vault, onResult)) return
+        promptBiometricEnrollLocal(vault, pinToSeal, onResult)
+    }
+
+    private fun promptBiometricEnrollLocal(vault: HardwareKeystoreVault, pinToSeal: String, onResult: (Boolean) -> Unit) {
         runOnUiThread {
             if (!isBiometricAvailable() || pinToSeal.length < 4) {
                 onResult(false)

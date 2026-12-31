@@ -252,6 +252,11 @@ data class HorizonUiState(
     val miniAppStatus: String = "Mini-apps run isolated with zero key/PIN/chat access.",
     val showAccountDialog: Boolean = false,
     val onboardingComplete: Boolean = false,
+    val showOnboardingSheet: Boolean = false,
+    val onboardingPromptReason: String? = null,
+    val externalBunkerConnected: Boolean = false,
+    val emailOtpStatus: String = "",
+    val emailVerified: Boolean = false,
     val biometricEnabled: Boolean = false,
     val handleCheckMessage: String = "",
     val handleAvailable: Boolean? = null,
@@ -408,6 +413,7 @@ class SionHorizonController(
         val wasLocked = vault.getBoolean(VAULT_LOCKED_KEY, hasVaultSnapshot)
         val savedOnboardingComplete = vault.getBoolean(ONBOARDING_COMPLETE_KEY, hasVaultSnapshot)
         val savedBiometricEnabled = vault.getBoolean(BIOMETRIC_ENABLED_KEY, false)
+        val savedBunkerConnected = !vault.getString("external_bunker_pubkey").isNullOrBlank()
         val savedHasDuress = vault.getBoolean(HAS_DURESS_PIN_KEY, false)
         val savedGuardianSynced = !vault.getUnsealedSecret(GUARDIAN_SHARE_KEY).isNullOrBlank()
         val startMode = if (hasVaultSnapshot || wasLocked) VaultMode.LOCKED else VaultMode.UNLOCKED
@@ -441,6 +447,7 @@ class SionHorizonController(
             hasDuressPinConfigured = savedHasDuress,
             guardianSynced = savedGuardianSynced,
             onboardingComplete = savedOnboardingComplete,
+            externalBunkerConnected = savedBunkerConnected,
             biometricEnabled = savedBiometricEnabled,
             enabledModules = savedMods,
             ageTier = savedTier,
@@ -896,6 +903,68 @@ class SionHorizonController(
         }
     }
 
+    fun isSignedIn(): Boolean =
+        _state.value.onboardingComplete || _state.value.hasPinsConfigured || _state.value.externalBunkerConnected
+
+    fun requireSignedIn(reason: String = "Sign in or create an account to continue."): Boolean {
+        if (isSignedIn()) return true
+        _state.update {
+            it.copy(showOnboardingSheet = true, onboardingPromptReason = reason)
+        }
+        return false
+    }
+
+    fun openOnboardingSheet(reason: String? = null) {
+        _state.update { it.copy(showOnboardingSheet = true, onboardingPromptReason = reason) }
+    }
+
+    fun dismissOnboardingSheet() {
+        _state.update { it.copy(showOnboardingSheet = false, onboardingPromptReason = null) }
+    }
+
+    fun requestEmailOtp(rawEmail: String) {
+        val email = rawEmail.trim().lowercase()
+        if (!email.contains('@') || !email.contains('.')) {
+            _state.update { it.copy(emailOtpStatus = "Enter a valid Gmail / email address.") }
+            return
+        }
+        _state.update { it.copy(emailOtpStatus = "Sending 6-digit code…") }
+        ioScope.launch(ioDispatcher) {
+            val body = JSONObject().put("email", email).put("purpose", "signup").toString()
+            val client = networkClient ?: SionNetworkClient()
+            client.postBoundedJson("$GUARDIAN_BASE_URL/auth/email-otp/request", body).onSuccess {
+                _state.update { it.copy(emailOtpStatus = "✓ 6-digit code sent! Check your inbox (valid 10 min).") }
+            }.onFailure { err ->
+                _state.update { it.copy(emailOtpStatus = err.message ?: "Could not send code right now.") }
+            }
+        }
+    }
+
+    fun verifyEmailOtp(rawEmail: String, rawCode: String) {
+        val email = rawEmail.trim().lowercase()
+        val code = rawCode.trim()
+        if (code.length != 6 || code.any { !it.isDigit() }) {
+            _state.update { it.copy(emailOtpStatus = "Enter the 6-digit code from your email.") }
+            return
+        }
+        ioScope.launch(ioDispatcher) {
+            val body = JSONObject().put("email", email).put("code", code).put("purpose", "signup").toString()
+            val client = networkClient ?: SionNetworkClient()
+            client.postBoundedJson("$GUARDIAN_BASE_URL/auth/email-otp/verify", body).onSuccess { respStr ->
+                val tok = runCatching { JSONObject(respStr).optString("signup_proof_token", "") }.getOrDefault("")
+                if (tok.isNotBlank()) vault.putSealedSecret("signup_email_proof_token", tok)
+                _state.update {
+                    it.copy(
+                        emailVerified = true,
+                        emailOtpStatus = "✓ Email verified! Your email address is NOT stored."
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(emailOtpStatus = err.message ?: "Incorrect or expired code.") }
+            }
+        }
+    }
+
     fun connectBunker(rawUri: String) {
         val parsed = OnboardingV2Helpers.validateBunkerUri(rawUri)
         if (!parsed.ok) {
@@ -904,11 +973,16 @@ class SionHorizonController(
         }
         vault.putString("external_bunker_pubkey", parsed.pubkeyHex)
         vault.putStringSet("external_bunker_relays", parsed.relays.toSet())
+        vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
         _state.update {
             it.copy(
+                externalBunkerConnected = true,
+                onboardingComplete = true,
+                showOnboardingSheet = false,
+                onboardingPromptReason = null,
                 bunkerStatus = "Verified signer ${parsed.pubkeyHex.take(10)}… on ${parsed.relays.size} wss:// relay(s).",
                 errorBanner = null,
-                statusToast = "External signer saved."
+                statusToast = "✓ External signer saved."
             )
         }
     }
@@ -918,6 +992,8 @@ class SionHorizonController(
         _state.update {
             it.copy(
                 onboardingComplete = true,
+                showOnboardingSheet = false,
+                onboardingPromptReason = null,
                 backupWordsPreview = null,
                 errorBanner = null,
                 statusToast = "Welcome to SiON!"

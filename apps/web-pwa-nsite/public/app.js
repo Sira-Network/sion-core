@@ -43,6 +43,58 @@ import {
   parseQrPayload,
   renderQrSvg,
 } from "./qr_codec.js";
+import jsQR from "./vendor/jsqr.js";
+
+/**
+ * Pure WebAuthn option builders compatible with 1Password, Bitwarden, Google Password Manager,
+ * hardware security keys, and built-in biometrics.
+ * - Explicitly OMITS `authenticatorAttachment` so password managers (1Password etc.) appear.
+ * - Sets `residentKey: "required"` + `requireResidentKey: true` for discoverable passkeys.
+ */
+export function buildPasskeyCreateOptions({ challenge, userId, handle, displayName, hostname, prfSalt, includePrf = true }) {
+  const cleanHandle = String(handle || "member").trim().replace(/^@+/, "") || "member";
+  const opts = {
+    challenge,
+    rp: { id: hostname, name: "SiON" },
+    user: {
+      id: userId,
+      name: `${cleanHandle}@siranetwork.org`,
+      displayName: String(displayName || cleanHandle).slice(0, 64),
+    },
+    pubKeyCredParams: [
+      { alg: -7, type: "public-key" },
+      { alg: -257, type: "public-key" },
+      { alg: -8, type: "public-key" },
+    ],
+    authenticatorSelection: {
+      residentKey: "required",
+      requireResidentKey: true,
+      userVerification: "preferred",
+    },
+    timeout: 60000,
+  };
+  if (includePrf && prfSalt) {
+    opts.extensions = { prf: { eval: { first: prfSalt } } };
+  }
+  return opts;
+}
+
+export function buildPasskeyGetOptions({ challenge, hostname, mode = "webauthn_idb", storedCredIdBytes = null, prfSalt = null }) {
+  const opts = {
+    challenge,
+    rpId: hostname,
+    userVerification: "preferred",
+    timeout: 60000,
+  };
+  if (mode === "prf" && storedCredIdBytes && prfSalt) {
+    opts.allowCredentials = [{ id: storedCredIdBytes, type: "public-key" }];
+    opts.extensions = { prf: { eval: { first: prfSalt } } };
+  } else {
+    // Empty allowCredentials lets 1Password / Bitwarden / OS passkey picker show saved passkeys.
+    opts.allowCredentials = [];
+  }
+  return opts;
+}
 
 const MAX_WEBP_BUDGET_BYTES = 22 * 1024;
 const MAX_VOICE_B64_CHARS = 32 * 1024;
@@ -1000,8 +1052,38 @@ function mountBrowserUi() {
   let qrScannerStream = null;
   let qrScannerRaf = 0;
   let qrScannerCallback = null;
+  let qrScannerParentId = "";
+  let qrScannerFacing = "environment";
   let lastPairUri = "";
+  let pendingSignupEmailProof = "";
   window.addEventListener("pagehide", () => { unlockedSessionPin = ""; });
+
+  function isSignedIn() {
+    return Boolean(
+      loadJsonStorage("vault_snapshot", "") ||
+      loadJsonStorage("nip46_bunker", null) ||
+      loadJsonStorage("use_nip07", false) ||
+      loadJsonStorage("onboarding_v2_done", false)
+    );
+  }
+
+  function requireSignedIn(reason = "Sign in or create an account to continue.") {
+    if (isSignedIn()) return true;
+    const dlg = $("onboarding-dialog");
+    const banner = $("onb-context-banner");
+    if (banner) {
+      banner.textContent = reason;
+      banner.hidden = false;
+    }
+    if (dlg) {
+      for (const id of ["onb-step-1", "onb-step-2", "onb-step-3", "onb-step-4", "onb-restore-words", "onb-restore-qr"]) {
+        const el = $(id);
+        if (el) el.hidden = id !== "onb-step-1";
+      }
+      if (!dlg.open) dlg.showModal?.();
+    }
+    return false;
+  }
 
   function setDialogFeedback(id, msg, kind = "ok") {
     const el = $(id);
@@ -1023,6 +1105,8 @@ function mountBrowserUi() {
     const hasBio = Boolean(loadJsonStorage("passkey_cred_id", ""));
     const hasDuress = Boolean(loadJsonStorage("has_duress_pin", false)) || Boolean(pinVault.duressHash);
     const hasGuardian = Boolean(guardianEnrolled);
+    const bunkerCfg = loadJsonStorage("nip46_bunker", null);
+    const hasBunker = Boolean(bunkerCfg && bunkerCfg.pubkeyHex);
     const setPill = (id, text, on) => {
       const el = $(id);
       if (!el) return;
@@ -1033,8 +1117,9 @@ function mountBrowserUi() {
     setPill("vault-status-bio", hasBio ? "✓ Active" : "Off", hasBio);
     setPill("vault-status-duress", hasDuress ? "✓ Active" : "Off", hasDuress);
     setPill("vault-status-guardian", hasGuardian ? "✓ Synced" : "Local only", hasGuardian);
+    setPill("vault-status-bunker", hasBunker ? `✓ Connected (${bunkerCfg.pubkeyHex.slice(0, 8)}…)` : "Built-in Guardian", hasBunker);
     if ($("btn-enable-passkey")) {
-      $("btn-enable-passkey").textContent = hasBio ? "Reset Fingerprint / Face" : "Turn On Fingerprint / Face";
+      $("btn-enable-passkey").textContent = hasBio ? "Reset Passkey / Fingerprint" : "Save Passkey (1Password / Device)";
     }
   }
 
@@ -1200,9 +1285,17 @@ function mountBrowserUi() {
   }
 
   function updateHeaderAvatar() {
+    const signedIn = isSignedIn();
     const ini = initialsOf(profile.name);
-    if ($("header-avatar-initials")) $("header-avatar-initials").textContent = ini;
-    if ($("social-avatar")) $("social-avatar").textContent = ini;
+    const acctBtn = $("btn-open-account");
+    if (acctBtn) {
+      acctBtn.classList.toggle("is-guest", !signedIn);
+      acctBtn.setAttribute("aria-label", signedIn ? "Account & Safety Lock" : "Sign In or Create Account");
+    }
+    if ($("header-avatar-initials")) {
+      $("header-avatar-initials").textContent = signedIn ? ini : "Sign In";
+    }
+    if ($("social-avatar")) $("social-avatar").textContent = signedIn ? ini : "S";
     if ($("profile-name")) $("profile-name").value = profile.name || "";
     if ($("profile-handle")) $("profile-handle").value = profile.handle || "";
   }
@@ -1459,6 +1552,7 @@ function mountBrowserUi() {
     followBtn.className = "follow-pill-btn" + (isFollowed ? " following" : "");
     followBtn.textContent = isFollowed ? t(lang, "followingBtn") : t(lang, "followBtn");
     followBtn.addEventListener("click", () => {
+      if (!requireSignedIn("Sign in or create an account to follow neighbors.")) return;
       if (following.has(post.pubkey)) following.delete(post.pubkey);
       else following.add(post.pubkey);
       saveJsonStorage("following", Array.from(following));
@@ -1524,6 +1618,7 @@ function mountBrowserUi() {
       pill.setAttribute("aria-label", label + (count > 0 ? " (" + count + ")" : ""));
       pill.appendChild(document.createTextNode(count > 0 ? `${r.emoji} ${count}` : r.emoji));
       pill.addEventListener("click", async () => {
+        if (!requireSignedIn("Sign in or create an account to react to posts.")) return;
         const currentCounts = ensurePostReactionCounts(post);
         const activeNow = r.code === "support"
           ? (likedIds.has(post.id) || Boolean(myReactionEventIds[rKey]))
@@ -1589,6 +1684,7 @@ function mountBrowserUi() {
       " " + t(lang, isReposted ? "undoRepostBtn" : "repostBtn") + " (" + post.reposts + ")"
     ));
     repostBtn.addEventListener("click", async () => {
+      if (!requireSignedIn("Sign in or create an account to repost.")) return;
       if (repostedIds.has(post.id)) {
         const prevEvId = repostEventIds[post.id];
         repostedIds.delete(post.id);
@@ -1665,6 +1761,7 @@ function mountBrowserUi() {
     rSend.className = "btn-secondary-sm";
     rSend.textContent = t(lang, "sendReply");
     rSend.addEventListener("click", async () => {
+      if (!requireSignedIn("Sign in or create an account to comment or reply.")) return;
       const txt = rInput.value.trim();
       if (!txt) return;
       if (!replyStore[post.id]) replyStore[post.id] = [];
@@ -3255,6 +3352,7 @@ function mountBrowserUi() {
 
   $("social-composer-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!requireSignedIn("Sign in or create an account to share a post.")) return;
     const text = $("social-text")?.value.trim() || "";
     const dm = draftMedia.social;
     if (!text && !dm.imageDataUrl && !dm.audioDataUrl) return;
@@ -3327,6 +3425,7 @@ function mountBrowserUi() {
 
   $("civic-report-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!requireSignedIn("Sign in or create an account to file a civic report.")) return;
     const title = $("issue-title")?.value.trim() || "";
     const summary = $("issue-description")?.value.trim() || "";
     if (!title && !summary) return;
@@ -3459,6 +3558,7 @@ function mountBrowserUi() {
   // Polls & Bazaar
   for (const btn of document.querySelectorAll("[data-poll-opt]")) {
     btn.addEventListener("click", async () => {
+      if (!requireSignedIn("Sign in or create an account to vote in polls.")) return;
       const opt = btn.dataset.pollOpt;
       if (pollVotes.voted === opt) return;
       pollVotes.voted = opt;
@@ -3516,8 +3616,12 @@ function mountBrowserUi() {
     $(id)?.addEventListener("input", updateSliderOutputs);
   }
 
-  // Profile & Duress PIN Vault
+  // Profile & Duress PIN Vault (Guests open dismissible Sign-In dialog)
   $("btn-open-account")?.addEventListener("click", () => {
+    if (!isSignedIn()) {
+      requireSignedIn("Sign in or create an account to comment, post, and customize SiON.");
+      return;
+    }
     updateHeaderAvatar();
     clearDialogFeedback("vault-feedback");
     refreshVaultStatusPills();
@@ -3565,6 +3669,7 @@ function mountBrowserUi() {
   });
 
   $("btn-create-chat-room")?.addEventListener("click", () => {
+    if (!requireSignedIn("Sign in or create an account to create a Private Chat group.")) return;
     if (!engine) { showToast(t(prefs.lang || "en-IN", "nodeEngineOff")); return; }
     const roomId = ($("chat-room-name")?.value.trim() || ("ward-group-" + nowSec())).slice(0, 40);
     try {
@@ -3622,6 +3727,7 @@ function mountBrowserUi() {
 
   $("chat-msg-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!requireSignedIn("Sign in or create an account to send private messages.")) return;
     if (!engine || !activeChatRoom) { showToast("Create or join a group first"); return; }
     const text = $("chat-msg-input")?.value.trim() || "";
     if (!text) return;
@@ -3759,6 +3865,7 @@ function mountBrowserUi() {
 
   $("poll-create-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!requireSignedIn("Sign in or create an account to create a neighborhood poll.")) return;
     const q = ($("poll-new-question")?.value || "").trim();
     const o1 = ($("poll-new-opt1")?.value || "").trim();
     const o2 = ($("poll-new-opt2")?.value || "").trim();
@@ -3774,6 +3881,7 @@ function mountBrowserUi() {
 
   $("dm-send-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!requireSignedIn("Sign in or create an account to send direct messages.")) return;
     const toPk = ($("dm-recipient-input")?.value || "").trim().toLowerCase();
     const txt = ($("dm-msg-input")?.value || "").trim();
     if (!/^[0-9a-f]{64}$/.test(toPk) || !txt) {
@@ -3894,36 +4002,26 @@ function mountBrowserUi() {
     crypto.getRandomValues(userId);
     const prfSalt = new Uint8Array(32);
     crypto.getRandomValues(prfSalt);
-    const rpConfig = { id: location.hostname, name: "SiON" };
-    const baseOpts = {
-      challenge,
-      rp: rpConfig,
-      user: { id: userId, name: profile.handle || "member", displayName: profile.name || "Member" },
-      pubKeyCredParams: [
-        { alg: -7, type: "public-key" },   // ES256 (universal Android/Chrome)
-        { alg: -257, type: "public-key" }, // RS256 fallback
-        { alg: -8, type: "public-key" },   // EdDSA
-      ],
-      authenticatorSelection: {
-        authenticatorAttachment: "platform",
-        userVerification: "required",
-        residentKey: "preferred",
-      },
-      timeout: 60000,
-    };
+    // Discoverable passkey without authenticatorAttachment so 1Password, Bitwarden,
+    // Google Password Manager, and built-in biometrics ALL appear in the chooser!
+    const optsWithPrf = buildPasskeyCreateOptions({
+      challenge, userId, handle: profile.handle, displayName: profile.name,
+      hostname: location.hostname, prfSalt, includePrf: true,
+    });
+    const optsNoPrf = buildPasskeyCreateOptions({
+      challenge, userId, handle: profile.handle, displayName: profile.name,
+      hostname: location.hostname, prfSalt, includePrf: false,
+    });
 
     try {
       let cred = null;
       let triedWithoutPrf = false;
       try {
-        cred = await navigator.credentials.create({
-          publicKey: { ...baseOpts, extensions: { prf: { eval: { first: prfSalt } } } },
-        });
+        cred = await navigator.credentials.create({ publicKey: optsWithPrf });
       } catch (firstErr) {
-        // Retry without PRF extension if browser rejects PRF (common on older Chrome/Android)
         if (firstErr?.name === "NotSupportedError" || firstErr?.name === "UnknownError") {
           triedWithoutPrf = true;
-          cred = await navigator.credentials.create({ publicKey: baseOpts });
+          cred = await navigator.credentials.create({ publicKey: optsNoPrf });
         } else {
           throw firstErr;
         }
@@ -3984,7 +4082,9 @@ function mountBrowserUi() {
       const wrapped = loadJsonStorage("passkey_wrapped_vault", null);
       const mode = loadJsonStorage("passkey_mode", "prf");
       if (!idB64 || !wrapped || !engine) {
-        showErr("Fingerprint unlock isn't set up yet — enter your PIN.");
+        const msg = "No saved passkey linked to this browser yet — use QR Link or Backup Word Card first, then save your Passkey inside Account Settings.";
+        showErr(msg);
+        showToast(msg);
         return;
       }
       const raw = Uint8Array.from(atob(idB64), (c) => c.charCodeAt(0));
@@ -3992,15 +4092,13 @@ function mountBrowserUi() {
       const saltBytes = saltB64 ? Uint8Array.from(atob(saltB64), (c) => c.charCodeAt(0)) : new Uint8Array(32);
       const challenge = new Uint8Array(32);
       crypto.getRandomValues(challenge);
-      const reqOpts = {
+      const reqOpts = buildPasskeyGetOptions({
         challenge,
-        allowCredentials: [{ id: raw, type: "public-key" }],
-        userVerification: "required",
-        timeout: 60000,
-      };
-      if (mode === "prf") {
-        reqOpts.extensions = { prf: { eval: { first: saltBytes } } };
-      }
+        hostname: location.hostname,
+        mode,
+        storedCredIdBytes: raw,
+        prfSalt: saltBytes,
+      });
       const assertion = await navigator.credentials.get({ publicKey: reqOpts });
       if (!assertion || !assertion.response?.clientDataJSON || !assertion.response?.authenticatorData || !assertion.response?.signature) {
         showErr("Fingerprint verification failed — enter your PIN.");
@@ -4014,9 +4112,9 @@ function mountBrowserUi() {
         return;
       }
       const authFlags = new Uint8Array(assertion.response.authenticatorData)[32] || 0;
-      // Require User Present (0x01) AND User Verified (0x04)
-      if ((authFlags & 0x05) !== 0x05) {
-        showErr("Device did not confirm fingerprint — enter your PIN.");
+      // Require User Present (0x01) — allows password managers like 1Password that handle UV internally
+      if ((authFlags & 0x01) !== 0x01) {
+        showErr("Passkey did not confirm user presence — enter your PIN.");
         return;
       }
       let aesKey = null;
@@ -5325,6 +5423,28 @@ function mountBrowserUi() {
       $("advanced-dialog")?.showModal?.();
     });
 
+    // Always-available dismiss buttons (Welcome screen NEVER traps users!)
+    $("btn-close-onboarding")?.addEventListener("click", () => {
+      if ($("onb-context-banner")) $("onb-context-banner").hidden = true;
+      dlg.close?.();
+    });
+    $("btn-close-store-picker")?.addEventListener("click", () => {
+      saveJsonStorage("store_picker_dismissed", true);
+      $("store-picker-dialog")?.close?.();
+    });
+    // Fallback click-outside light dismiss for browsers without closedby="any"
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e, d) => {
+        const r = d.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      for (const d of document.querySelectorAll('dialog[closedby="any"]')) {
+        let downOut = false;
+        d.addEventListener("pointerdown", (e) => { downOut = outside(e, d); });
+        d.addEventListener("pointerup", (e) => { if (downOut && outside(e, d)) d.close?.(); });
+      }
+    }
+
     // Helper: stop camera tracks cleanly for QR scanner
     const stopQrScanner = () => {
       if (qrScannerRaf) { cancelAnimationFrame(qrScannerRaf); qrScannerRaf = 0; }
@@ -5336,6 +5456,14 @@ function mountBrowserUi() {
       if (vid) vid.srcObject = null;
     };
 
+    const restoreParentAfterQr = () => {
+      if (qrScannerParentId) {
+        const pid = qrScannerParentId;
+        qrScannerParentId = "";
+        $(pid)?.showModal?.();
+      }
+    };
+
     const handleScannedQrText = (rawText) => {
       const parsed = parseQrPayload(rawText);
       if (parsed.kind === "invalid") {
@@ -5343,62 +5471,142 @@ function mountBrowserUi() {
         return false;
       }
       stopQrScanner();
+      const cb = qrScannerCallback;
+      qrScannerCallback = null;
+      qrScannerParentId = "";
       $("qr-scanner-dialog")?.close?.();
-      if (typeof qrScannerCallback === "function") {
-        const cb = qrScannerCallback;
-        qrScannerCallback = null;
-        cb(parsed);
-      }
+      if (typeof cb === "function") cb(parsed);
       return true;
     };
 
-    const openQrScanner = async (onParsed) => {
-      qrScannerCallback = onParsed;
-      const statusEl = $("qr-scan-status");
-      if ($("qr-manual-uri")) $("qr-manual-uri").value = "";
-      if (statusEl) statusEl.textContent = "Starting camera…";
-      $("qr-scanner-dialog")?.showModal?.();
-      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-        if (statusEl) statusEl.textContent = "Camera needs HTTPS. Paste the link below instead.";
-        $("qr-manual-uri")?.focus?.();
-        return;
+    const decodeCanvasWithJsQr = (canvas) => {
+      try {
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx || canvas.width < 16 || canvas.height < 16) return "";
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const found = jsQR(img.data, img.width, img.height, { inversionAttempts: "attemptBoth" });
+        return found && found.data ? found.data : "";
+      } catch {
+        return "";
       }
-      if (typeof window.BarcodeDetector === "undefined") {
-        if (statusEl) statusEl.textContent = "Live camera QR scan isn't built into this browser — paste the link below.";
+    };
+
+    const startQrCameraStream = async () => {
+      stopQrScanner();
+      const statusEl = $("qr-scan-status");
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        if (statusEl) statusEl.textContent = "Camera needs HTTPS. Upload a QR photo or paste the link below.";
         $("qr-manual-uri")?.focus?.();
         return;
       }
       try {
-        const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
-        qrScannerStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } } });
+        qrScannerStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: qrScannerFacing }, width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
         const vid = $("qr-scan-video");
         if (!vid) return;
         vid.srcObject = qrScannerStream;
         await vid.play();
         if (statusEl) statusEl.textContent = "Point your camera at the SiON QR code.";
-        const tick = async () => {
+        const detector = typeof window.BarcodeDetector !== "undefined"
+          ? new window.BarcodeDetector({ formats: ["qr_code"] })
+          : null;
+        const canvas = $("qr-scan-canvas") || document.createElement("canvas");
+        let lastScanMs = 0;
+        const tick = async (nowMs) => {
           if (!qrScannerStream || !$("qr-scanner-dialog")?.open) return;
-          try {
-            const codes = await detector.detect(vid);
-            if (codes && codes.length > 0 && codes[0].rawValue) {
-              if (handleScannedQrText(codes[0].rawValue)) return;
+          if (vid.readyState >= 2 && nowMs - lastScanMs > 120) {
+            lastScanMs = nowMs;
+            try {
+              if (detector) {
+                const codes = await detector.detect(vid);
+                if (codes && codes.length > 0 && codes[0].rawValue) {
+                  if (handleScannedQrText(codes[0].rawValue)) return;
+                }
+              }
+            } catch {}
+            // Universal offline jsQR fallback (works on Chrome Android, Firefox, Safari, Desktop!)
+            const vw = Math.min(vid.videoWidth || 0, 640);
+            const vh = Math.min(vid.videoHeight || 0, 640);
+            if (vw > 0 && vh > 0) {
+              canvas.width = vw;
+              canvas.height = vh;
+              const ctx = canvas.getContext("2d", { willReadFrequently: true });
+              if (ctx) {
+                ctx.drawImage(vid, 0, 0, vw, vh);
+                const val = decodeCanvasWithJsQr(canvas);
+                if (val && handleScannedQrText(val)) return;
+              }
             }
-          } catch {}
+          }
           qrScannerRaf = requestAnimationFrame(tick);
         };
         qrScannerRaf = requestAnimationFrame(tick);
       } catch (e) {
-        if (statusEl) statusEl.textContent = "Camera unavailable (" + errText(e) + ") — paste the link below.";
+        if (statusEl) statusEl.textContent = "Camera blocked or unavailable (" + errText(e) + "). Upload a QR photo or paste the link below.";
         $("qr-manual-uri")?.focus?.();
       }
     };
+
+    const openQrScanner = async (onParsed, parentDialogId = "") => {
+      // Close parent modal FIRST so mobile browsers never freeze stacked modal dialogs!
+      if (parentDialogId) {
+        $(parentDialogId)?.close?.();
+        qrScannerParentId = parentDialogId;
+      } else {
+        qrScannerParentId = "";
+      }
+      qrScannerCallback = onParsed;
+      if ($("qr-manual-uri")) $("qr-manual-uri").value = "";
+      if ($("qr-scan-status")) $("qr-scan-status").textContent = "Starting camera…";
+      $("qr-scanner-dialog")?.showModal?.();
+      await startQrCameraStream();
+    };
+
+    $("btn-qr-flip-cam")?.addEventListener("click", async () => {
+      qrScannerFacing = qrScannerFacing === "environment" ? "user" : "environment";
+      await startQrCameraStream();
+    });
+    $("qr-file-input")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const bmp = await createImageBitmap(file);
+        const canvas = $("qr-scan-canvas") || document.createElement("canvas");
+        const maxSide = 960;
+        const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+        canvas.width = Math.max(1, Math.round(bmp.width * scale));
+        canvas.height = Math.max(1, Math.round(bmp.height * scale));
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+        bmp.close?.();
+        const val = decodeCanvasWithJsQr(canvas);
+        if (!val) {
+          if ($("qr-scan-status")) $("qr-scan-status").textContent = "No QR code found in that image — try a sharper screenshot.";
+          return;
+        }
+        handleScannedQrText(val);
+      } catch (err) {
+        if ($("qr-scan-status")) $("qr-scan-status").textContent = "Could not read image: " + errText(err);
+      } finally {
+        e.target.value = "";
+      }
+    });
 
     $("btn-close-qr-scan")?.addEventListener("click", () => {
       stopQrScanner();
       qrScannerCallback = null;
       $("qr-scanner-dialog")?.close?.();
+      restoreParentAfterQr();
     });
-    $("qr-scanner-dialog")?.addEventListener("close", stopQrScanner);
+    $("qr-scanner-dialog")?.addEventListener("close", () => {
+      stopQrScanner();
+      if (qrScannerCallback) {
+        qrScannerCallback = null;
+        restoreParentAfterQr();
+      }
+    });
     $("btn-qr-manual-use")?.addEventListener("click", () => {
       handleScannedQrText($("qr-manual-uri")?.value || "");
     });
@@ -5467,18 +5675,77 @@ function mountBrowserUi() {
     $("onb-back-1")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
     $("onb-opt-words")?.addEventListener("click", () => showOnboardingStep("onb-restore-words"));
     $("onb-restore-back")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
+    $("onb-opt-passkey")?.addEventListener("click", async () => {
+      dlg.close?.();
+      await unlockWebBiometric();
+      updateHeaderAvatar();
+    });
     $("onb-opt-qr")?.addEventListener("click", () => showOnboardingStep("onb-restore-qr"));
     $("onb-opt-bunker-qr")?.addEventListener("click", () => {
       openQrScanner((parsed) => {
         if (parsed.kind !== "bunker") {
-          showToast("That QR is not a bunker:// external signer link.");
+          setDialogFeedback("onb-feedback", "That QR is not a bunker:// external signer link.", "err");
+          dlg.showModal?.();
           return;
         }
         saveJsonStorage("nip46_bunker", { pubkeyHex: parsed.pubkeyHex, relays: parsed.relays });
         saveJsonStorage("onboarding_v2_done", true);
-        dlg.close();
+        profile.pubkeyHex = parsed.pubkeyHex;
+        saveJsonStorage("profile", { pubkeyHex: profile.pubkeyHex, name: profile.name, handle: profile.handle });
+        updateHeaderAvatar();
+        refreshVaultStatusPills();
         showToast(`✓ External signer connected (${parsed.relays[0]})`);
-      });
+      }, "onboarding-dialog");
+    });
+
+    // Built-in Gmail / Email OTP verification inside Step 2 (zero Cloudflare Turnstile!)
+    $("onb-email-send-btn")?.addEventListener("click", async () => {
+      const email = $("onb-email-input")?.value.trim() || "";
+      const st = $("onb-email-status");
+      if (!email || !email.includes("@")) {
+        if (st) st.textContent = "Enter a valid Gmail / email address.";
+        return;
+      }
+      if (st) st.textContent = "Sending 6-digit code…";
+      try {
+        const resp = await fetch("/api/guardian/auth/email-otp/request", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, purpose: "signup" }),
+        });
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (st) st.textContent = j.error || `Could not send code (HTTP ${resp.status}).`;
+          return;
+        }
+        if ($("onb-email-code-row")) $("onb-email-code-row").hidden = false;
+        if (st) st.textContent = "✓ 6-digit code sent! Check your inbox (expires in 10 min).";
+        $("onb-email-code-input")?.focus?.();
+      } catch (e) {
+        if (st) st.textContent = "Email service unreachable: " + errText(e);
+      }
+    });
+    $("onb-email-verify-btn")?.addEventListener("click", async () => {
+      const email = $("onb-email-input")?.value.trim() || "";
+      const code = $("onb-email-code-input")?.value.trim() || "";
+      const st = $("onb-email-status");
+      try {
+        const resp = await fetch("/api/guardian/auth/email-otp/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, code, purpose: "signup" }),
+        });
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          if (st) st.textContent = j.error || "Incorrect or expired code.";
+          return;
+        }
+        pendingSignupEmailProof = j.signup_proof_token || "";
+        if ($("onb-email-code-row")) $("onb-email-code-row").hidden = true;
+        if (st) st.textContent = "✓ Email verified! Your email address is NOT stored.";
+      } catch (e) {
+        if (st) st.textContent = "Verification failed: " + errText(e);
+      }
     });
     $("onb-pair-back")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
     $("onb-opt-google")?.addEventListener("click", () => {
@@ -5733,11 +6000,12 @@ function mountBrowserUi() {
     $("onb-pair-scan-btn")?.addEventListener("click", () => {
       openQrScanner((parsed) => {
         if (parsed.kind !== "pair") {
-          showToast("That QR is not a SiON device-link code.");
+          setDialogFeedback("onb-feedback", "That QR is not a SiON device-link code.", "err");
+          dlg.showModal?.();
           return;
         }
         executePairClaim(parsed.pairId, parsed.claimToken, parsed.keyHex);
-      });
+      }, "onboarding-dialog");
     });
 
     $("onb-pair-claim-btn")?.addEventListener("click", async () => {
@@ -5757,18 +6025,22 @@ function mountBrowserUi() {
       await executePairClaim(pairId, claimToken, keyHex);
     });
 
-    // Advanced: Scan bunker:// QR directly into external signer input
+    // Advanced: Scan bunker:// QR directly into external signer input (no nested dialog!)
     $("btn-adv-scan-bunker")?.addEventListener("click", () => {
       openQrScanner((parsed) => {
+        $("advanced-dialog")?.showModal?.();
         if (parsed.kind !== "bunker") {
           setDialogFeedback("adv-feedback", "That QR is not a bunker:// external signer link.", "err");
           return;
         }
         if ($("adv-bunker-uri")) $("adv-bunker-uri").value = parsed.uri;
         saveJsonStorage("nip46_bunker", { pubkeyHex: parsed.pubkeyHex, relays: parsed.relays });
+        saveJsonStorage("onboarding_v2_done", true);
+        updateHeaderAvatar();
+        refreshVaultStatusPills();
         if ($("adv-signer-status")) $("adv-signer-status").textContent = `✓ External signer configured (${parsed.relays[0]})`;
         setDialogFeedback("adv-feedback", "✓ External signer scanned & saved!", "ok");
-      });
+      }, "advanced-dialog");
     });
 
     // Advanced: NIP-46 bunker:// & NIP-07 window.nostr
@@ -5805,29 +6077,23 @@ function mountBrowserUi() {
       }
     });
 
-    // Store Picker first-visit chooser (shown before onboarding on fresh browser visits)
+    // Guest-first Store Picker (Welcome screen NEVER traps users — browse feed freely!)
     const storeDlg = $("store-picker-dialog");
-    const openOnboardingIfNeeded = () => {
-      if (!hasLockVault && !loadJsonStorage("onboarding_v2_done", false)) {
-        showOnboardingStep("onb-step-1");
-        dlg.showModal?.();
-      }
+    const openStorePicker = () => {
+      try { $("header-menu-popover")?.hidePopover?.(); } catch {}
+      storeDlg?.showModal?.();
     };
-    $("btn-open-store-picker")?.addEventListener("click", () => storeDlg?.showModal?.());
-    $("btn-top-store-picker")?.addEventListener("click", () => storeDlg?.showModal?.());
+    $("btn-open-store-picker")?.addEventListener("click", openStorePicker);
+    $("btn-menu-store-picker")?.addEventListener("click", openStorePicker);
     $("btn-continue-browser")?.addEventListener("click", () => {
       saveJsonStorage("store_picker_dismissed", true);
       storeDlg?.close?.();
-      openOnboardingIfNeeded();
     });
 
-    // Show Store Picker once on fresh installs, then onboarding (never block returning locked vaults)
-    if (!hasLockVault && !loadJsonStorage("onboarding_v2_done", false)) {
-      if (storeDlg && !loadJsonStorage("store_picker_dismissed", false)) {
-        storeDlg.showModal?.();
-      } else {
-        openOnboardingIfNeeded();
-      }
+    // If user arrived directly on a shared post (?post=... or #post-...), skip Store Picker completely!
+    const hasPostDeepLink = new URLSearchParams(location.search).has("post") || location.hash.startsWith("#post-");
+    if (!hasLockVault && !isSignedIn() && !hasPostDeepLink && storeDlg && !loadJsonStorage("store_picker_dismissed", false)) {
+      storeDlg.showModal?.();
     }
   }
 
