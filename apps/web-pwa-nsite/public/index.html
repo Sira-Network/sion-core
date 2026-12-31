@@ -97,6 +97,15 @@
           </button>
         </div>
       </div>
+      <nav class="info-subbar" aria-label="Quick Links">
+        <button type="button" id="btn-top-store-picker" class="info-subbar-btn">Get Android App</button>
+        <span aria-hidden="true">·</span>
+        <a href="/about.html">About</a>
+        <span aria-hidden="true">·</span>
+        <a href="/blog.html">Blog</a>
+        <span aria-hidden="true">·</span>
+        <a href="/help.html">Help</a>
+      </nav>
     </header>
 
     <!-- Single-Column Centered Content Stream -->
@@ -892,7 +901,52 @@
       <button type="button" class="dock-btn" data-view="node" id="dock-node">My Phone Node</button>
       <button type="button" class="dock-btn" data-view="apps" id="dock-apps">Apps</button>
     </nav>
+    <footer class="horizon-footer" aria-label="SiON Links">
+      <button type="button" id="btn-open-store-picker" class="btn-link-subtle">Get Android App</button>
+      <a href="/about.html">About</a>
+      <a href="/blog.html">Blog</a>
+      <a href="/help.html">Help</a>
+    </footer>
   </div>
+
+  <!-- First-Visit Android App Store Picker -->
+  <dialog id="store-picker-dialog" class="horizon-dialog store-picker-dialog" aria-labelledby="store-picker-title">
+    <div class="onb-step">
+      <div class="onb-top">
+        <div class="onb-brand">
+          <span class="brand-tile" aria-hidden="true">S</span>
+          <strong id="store-picker-title">Get SiON on Your Phone</strong>
+        </div>
+      </div>
+      <p class="onb-lead">Install the verified Android app for instant alerts, offline access, and smoother Fingerprint Unlock — or continue right here in your browser.</p>
+      <div class="store-grid">
+        <a class="store-card" href="https://zapstore.dev/apps/org.sira.sion.node" target="_blank" rel="noopener noreferrer">
+          <span class="store-icon store-zap" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+          <span class="store-meta"><strong>Zapstore</strong><small>Decentralized Android store · Auto-updates</small></span>
+        </a>
+        <a class="store-card" href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/Sira-Network/sion-core" target="_blank" rel="noopener noreferrer">
+          <span class="store-icon store-obt" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></span>
+          <span class="store-meta"><strong>Obtainium</strong><small>Direct GitHub APK auto-updater</small></span>
+        </a>
+        <a class="store-card" href="https://github.com/Sira-Network/sion-core/releases/latest" target="_blank" rel="noopener noreferrer">
+          <span class="store-icon store-apk" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg></span>
+          <span class="store-meta"><strong>Direct Verified APK</strong><small>Signed release · VirusTotal &amp; Sigstore verified</small></span>
+        </a>
+        <a class="store-card" href="https://gitlab.com/fdroid/fdroiddata/-/merge_requests/65051" target="_blank" rel="noopener noreferrer">
+          <span class="store-icon store-fd" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>
+          <span class="store-meta"><strong>F-Droid (In Review)</strong><small>100% open-source submission</small></span>
+        </a>
+      </div>
+      <button type="button" id="btn-continue-browser" class="btn-horizon-primary onb-cta">Continue in Browser →</button>
+      <div class="picker-info-links">
+        <a href="/about.html">About</a>
+        <span aria-hidden="true">·</span>
+        <a href="/blog.html">Blog</a>
+        <span aria-hidden="true">·</span>
+        <a href="/help.html">Help</a>
+      </div>
+    </div>
+  </dialog>
 
   <!-- Story Viewer Dialog -->
   <dialog id="story-dialog" class="horizon-dialog">
@@ -922,12 +976,33 @@
   </dialog>
 
   <!-- Account & Safety PIN Dialog -->
-  <dialog id="vault-dialog" class="horizon-dialog">
+  <dialog id="vault-dialog" class="horizon-dialog" aria-labelledby="profile-heading">
     <div class="dialog-head">
       <strong id="profile-heading">Your Account &amp; Safety Lock</strong>
-      <button type="button" id="btn-close-vault" class="btn-back-pill">Cancel</button>
+      <button type="button" id="btn-close-vault" class="btn-back-pill">Close</button>
     </div>
     <div class="vault-stack">
+      <div class="status-pills-grid" aria-label="Security Status">
+        <div class="status-pill-card">
+          <span class="pill-label">Account PIN</span>
+          <strong id="vault-status-pin" class="pill-state">Not set</strong>
+        </div>
+        <div class="status-pill-card">
+          <span class="pill-label">Fingerprint / Face</span>
+          <strong id="vault-status-bio" class="pill-state">Off</strong>
+        </div>
+        <div class="status-pill-card">
+          <span class="pill-label">Extra Privacy PIN</span>
+          <strong id="vault-status-duress" class="pill-state">Off</strong>
+        </div>
+        <div class="status-pill-card">
+          <span class="pill-label">Backup Share #2</span>
+          <strong id="vault-status-guardian" class="pill-state">Local only</strong>
+        </div>
+      </div>
+
+      <div id="vault-feedback" class="dialog-feedback" role="status" aria-live="polite" hidden></div>
+
       <label class="field-group">
         <span id="lbl-display-name">Your Name</span>
         <input id="profile-name" type="text" class="horizon-input" maxlength="40" placeholder="Neighborhood Member" />
@@ -942,7 +1017,7 @@
       <p id="safety-pin-note" class="micro-muted">Set a simple PIN or Fingerprint to lock SiON. The Extra Privacy PIN is optional — it hides your chats and opens a harmless screen if someone ever forces you to unlock.</p>
       <label class="field-group">
         <span id="lbl-primary-pin">Account PIN</span>
-        <input id="pin-primary" type="password" class="horizon-input" maxlength="128" placeholder="6+ digits or passphrase" autocomplete="new-password" />
+        <input id="pin-primary" type="password" class="horizon-input" maxlength="128" placeholder="Enter new PIN (6+ digits or passphrase)" autocomplete="new-password" />
         <small id="pin-strength-label" class="micro-muted"></small>
       </label>
       <label class="field-group">
@@ -950,9 +1025,9 @@
         <input id="pin-duress" type="password" class="horizon-input" maxlength="128" placeholder="Optional second secret PIN" autocomplete="new-password" />
       </label>
       <div class="dialog-actions">
-        <button type="button" id="btn-enable-passkey" class="btn-back-pill" hidden>Use Fingerprint / Face</button>
-        <button type="button" id="btn-save-pins" class="btn-back-pill">Save Lock</button>
-        <button type="button" id="btn-lock-app" class="btn-horizon-primary">Lock Screen Now</button>
+        <button type="button" id="btn-save-pins" class="btn-horizon-primary">Save Lock</button>
+        <button type="button" id="btn-enable-passkey" class="btn-back-pill" hidden>Turn On Fingerprint / Face</button>
+        <button type="button" id="btn-lock-app" class="btn-back-pill">Lock Screen Now</button>
       </div>
       <hr class="dialog-divider" />
       <div class="dialog-actions">
@@ -964,6 +1039,7 @@
 
   <!-- 4-Screen Zero-Jargon Welcome Onboarding Overlay -->
   <dialog id="onboarding-dialog" class="horizon-dialog onb-dialog" aria-label="Welcome to SiON">
+    <div id="onb-feedback" class="dialog-feedback" role="status" aria-live="polite" hidden></div>
     <div id="onb-step-1" class="onb-step">
       <div class="onb-top">
         <div class="onb-brand">
@@ -977,10 +1053,17 @@
       <button type="button" id="onb-start-fresh" class="btn-horizon-primary onb-cta">Create Account (10 Seconds)</button>
       <button type="button" id="onb-toggle-existing" class="btn-back-pill onb-cta">I Already Have an Account</button>
       <div id="onb-existing-sheet" class="onb-sheet" hidden>
-        <button type="button" id="onb-opt-qr" class="btn-back-pill onb-sheet-btn">Link from Your Other Device (QR Code)</button>
+        <button type="button" id="onb-opt-qr" class="btn-back-pill onb-sheet-btn">Link from Your Other Device (Scan QR)</button>
+        <button type="button" id="onb-opt-bunker-qr" class="btn-back-pill onb-sheet-btn">Connect External Signer (Scan bunker:// QR)</button>
         <button type="button" id="onb-opt-google" class="btn-back-pill onb-sheet-btn">Continue Privately with Google</button>
         <button type="button" id="onb-opt-words" class="btn-back-pill onb-sheet-btn">Restore with Backup Word Card</button>
-        <p class="micro-muted">Need an external signer? Open <em>Settings → Sync, Backup &amp; Advanced</em>.</p>
+      </div>
+      <div class="picker-info-links">
+        <a href="/about.html">About</a>
+        <span aria-hidden="true">·</span>
+        <a href="/blog.html">Blog</a>
+        <span aria-hidden="true">·</span>
+        <a href="/help.html">Help</a>
       </div>
     </div>
 
@@ -1014,12 +1097,18 @@
           <div class="micro-muted">Quick, private, stays on your device</div>
         </div>
       </div>
-      <label class="field-group" for="onb-pin-input">
-        <span>Quick 6-digit PIN (used as backup unlock)</span>
-        <input id="onb-pin-input" type="password" inputmode="numeric" class="horizon-input" maxlength="64" placeholder="Enter 4–6+ digit PIN" autocomplete="new-password" />
-      </label>
-      <button type="button" id="onb-enable-bio" class="btn-horizon-primary onb-cta">Save PIN &amp; Turn On Fingerprint</button>
-      <button type="button" id="onb-save-pin" class="btn-back-pill onb-cta">Save PIN Only →</button>
+      <div id="onb-step3-stage-pin">
+        <label class="field-group" for="onb-pin-input">
+          <span>Quick 6-digit PIN (used as backup unlock)</span>
+          <input id="onb-pin-input" type="password" inputmode="numeric" class="horizon-input" maxlength="64" placeholder="Enter 4–6+ digit PIN" autocomplete="new-password" />
+        </label>
+        <button type="button" id="onb-save-pin" class="btn-horizon-primary onb-cta">Save PIN &amp; Continue →</button>
+      </div>
+      <div id="onb-step3-stage-bio" class="onb-bio-stage" hidden>
+        <p class="dialog-feedback is-ok">✓ PIN &amp; Backup saved! Now add Fingerprint Unlock in one tap:</p>
+        <button type="button" id="onb-bio-now" class="btn-horizon-primary onb-cta">Tap to Scan Your Fingerprint</button>
+        <button type="button" id="onb-skip-bio" class="btn-back-pill onb-cta">Skip Fingerprint for Now →</button>
+      </div>
       <button type="button" id="onb-open-help" class="btn-link-subtle">How does SiON keep my account safe?</button>
     </div>
 
@@ -1051,9 +1140,16 @@
 
     <div id="onb-restore-qr" class="onb-step" hidden>
       <h2 class="onb-heading">Link from Your Other Device</h2>
-      <p class="micro-muted">Paste the one-time pairing code shown on your phone or browser.</p>
-      <input id="onb-pair-code-input" type="text" class="horizon-input" placeholder="Pair code (16 chars)" autocomplete="off" />
-      <input id="onb-pair-token-input" type="password" class="horizon-input" placeholder="One-time secret key" autocomplete="off" />
+      <p class="micro-muted">Scan the QR code shown under <em>Your Account → Sync, Backup &amp; Advanced</em> on your other phone or computer.</p>
+      <button type="button" id="onb-pair-scan-btn" class="btn-horizon-primary onb-cta">Scan QR Code with Camera</button>
+      <details class="tech-details">
+        <summary>Or paste link / code manually</summary>
+        <div class="vault-stack">
+          <input id="onb-pair-uri-input" type="text" class="horizon-input" placeholder="sion-pair://..." autocomplete="off" />
+          <input id="onb-pair-code-input" type="text" class="horizon-input" placeholder="Pair code (16 chars)" autocomplete="off" />
+          <input id="onb-pair-token-input" type="password" class="horizon-input" placeholder="One-time secret key" autocomplete="off" />
+        </div>
+      </details>
       <div class="onb-nav-row">
         <button type="button" id="onb-pair-back" class="btn-back-pill">← Back</button>
         <button type="button" id="onb-pair-claim-btn" class="btn-horizon-primary onb-cta">Link Device</button>
@@ -1071,20 +1167,25 @@
   </dialog>
 
   <!-- Sync, Backup & Advanced Signer Dialog -->
-  <dialog id="advanced-dialog" class="horizon-dialog">
+  <dialog id="advanced-dialog" class="horizon-dialog" aria-labelledby="advanced-dialog-title">
     <div class="dialog-head">
-      <strong>Sync, Backup &amp; Advanced</strong>
+      <strong id="advanced-dialog-title">Sync, Backup &amp; Advanced</strong>
       <button type="button" id="btn-close-advanced" class="btn-back-pill">Close</button>
     </div>
+    <div id="adv-feedback" class="dialog-feedback" role="status" aria-live="polite" hidden></div>
     <div class="vault-stack">
       <div class="onb-adv-card">
         <strong>Share Your Handle on Other Apps</strong>
         <div id="adv-share-handle" class="micro-muted"></div>
       </div>
       <div class="onb-adv-card">
-        <strong>Link Another Device (One-Time Code)</strong>
-        <p class="micro-muted">Valid for 2 minutes. Encrypted end-to-end before leaving this device.</p>
-        <button type="button" id="btn-adv-create-pair" class="btn-back-pill">Create Link Code</button>
+        <strong>Link Another Device (QR Code)</strong>
+        <p class="micro-muted">Valid for 5 minutes. Encrypted end-to-end before leaving this device.</p>
+        <div class="dialog-actions">
+          <button type="button" id="btn-adv-create-pair" class="btn-horizon-primary">Create Link QR Code</button>
+          <button type="button" id="btn-adv-copy-pair" class="btn-back-pill" hidden>Copy Link</button>
+        </div>
+        <div id="adv-pair-qr" class="qr-box" hidden></div>
         <div id="adv-pair-output" class="micro-muted" hidden></div>
       </div>
       <div class="onb-adv-card">
@@ -1096,6 +1197,7 @@
         <strong>External Signer (Power Users)</strong>
         <input id="adv-bunker-uri" type="text" class="horizon-input" placeholder="bunker://pubkey?relay=wss://..." autocomplete="off" />
         <div class="dialog-actions">
+          <button type="button" id="btn-adv-scan-bunker" class="btn-back-pill">Scan bunker:// QR</button>
           <button type="button" id="btn-adv-connect-bunker" class="btn-back-pill">Connect bunker://</button>
           <button type="button" id="btn-adv-use-nip07" class="btn-back-pill">Use Browser Signer</button>
         </div>
@@ -1104,7 +1206,23 @@
     </div>
   </dialog>
 
-  <div id="horizon-toast" class="horizon-toast" role="status" aria-live="polite" hidden></div>
+  <!-- Live Camera QR Scanner Dialog -->
+  <dialog id="qr-scanner-dialog" class="horizon-dialog" aria-labelledby="qr-scan-title">
+    <div class="dialog-head">
+      <strong id="qr-scan-title">Scan QR Code</strong>
+      <button type="button" id="btn-close-qr-scan" class="btn-back-pill">Close</button>
+    </div>
+    <div class="vault-stack">
+      <video id="qr-scan-video" autoplay playsinline muted class="camera-preview"></video>
+      <p id="qr-scan-status" class="micro-muted" aria-live="polite">Point your camera at the SiON QR code.</p>
+      <div class="reply-box">
+        <input id="qr-manual-uri" type="text" class="horizon-input" placeholder="Or paste sion-pair:// or bunker:// link" autocomplete="off" />
+        <button type="button" id="btn-qr-manual-use" class="btn-horizon-primary">Use Link</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
   <script type="module" src="app.js"></script>
   <script src="trust_config.js" defer></script>

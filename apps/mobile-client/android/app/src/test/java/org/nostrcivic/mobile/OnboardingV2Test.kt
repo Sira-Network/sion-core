@@ -226,4 +226,81 @@ class OnboardingV2Test {
         ctrl.saveSinglePin("654321")
         assertEquals("2".repeat(64), backend.lastProvisionJson?.optString("existing_secret_hex"))
     }
+
+    @Test
+    fun qrPairingCodecValidatesAndRejectsHostilePayloads() {
+        val pid = "0123456789abcdef"
+        val tok = "0123456789abcdef0123456789abcdef"
+        val key = "a".repeat(64)
+        val uri = org.nostrcivic.mobile.security.QrPairingCodec.buildPairingUri(pid, tok, key)
+        val parsed = org.nostrcivic.mobile.security.QrPairingCodec.parseQrPayload(uri)
+        assertTrue(parsed is org.nostrcivic.mobile.security.QrScanResult.PairCode)
+        val pair = parsed as org.nostrcivic.mobile.security.QrScanResult.PairCode
+        assertEquals(pid, pair.pairId)
+        assertEquals(tok, pair.claimToken)
+        assertEquals(key, pair.keyHex)
+
+        // Malicious / SSRF payloads must fail closed
+        assertTrue(org.nostrcivic.mobile.security.QrPairingCodec.parseQrPayload("javascript:alert(1)") is org.nostrcivic.mobile.security.QrScanResult.Invalid)
+        assertTrue(org.nostrcivic.mobile.security.QrPairingCodec.parseQrPayload("sion-pair://$pid/evil?t=$tok&k=$key") is org.nostrcivic.mobile.security.QrScanResult.Invalid)
+        assertTrue(org.nostrcivic.mobile.security.QrPairingCodec.parseQrPayload("bunker://$key?relay=wss://[::ffff:127.0.0.1]/") is org.nostrcivic.mobile.security.QrScanResult.Invalid)
+        assertTrue(org.nostrcivic.mobile.security.QrPairingCodec.parseQrPayload("bunker://$key?relay=wss://relay.damus.io") is org.nostrcivic.mobile.security.QrScanResult.BunkerUri)
+    }
+
+    @Test
+    fun volatileSessionPinClearedOnLockAndDuress() {
+        val dispatcher = Dispatchers.Unconfined
+        val backend = FakeOnboardingBackend()
+        val vault = InMemoryVaultPreferencesStore()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = true),
+            ioDispatcher = dispatcher,
+            ioScope = CoroutineScope(dispatcher)
+        )
+        ctrl.savePins("123456", "999999")
+        assertEquals("123456", ctrl.getVolatileSessionPin())
+        assertTrue(ctrl.state.value.hasDuressPinConfigured)
+        assertTrue(ctrl.state.value.accountFeedback?.startsWith("✓") == true)
+        ctrl.lockScreen()
+        assertEquals("", ctrl.getVolatileSessionPin())
+        ctrl.unlockWithPin("123456")
+        assertEquals("123456", ctrl.getVolatileSessionPin())
+        ctrl.lockScreen()
+        backend.unlockResponseMode = "DECOY_READ_ONLY"
+        ctrl.unlockWithPin("999999")
+        assertEquals("", ctrl.getVolatileSessionPin())
+    }
+
+    @Test
+    fun webQrCodecMatrixDecodesWithRealZxing() {
+        val stream = javaClass.classLoader!!.getResourceAsStream("web_qr_sample.txt")
+        assertNotNull("web_qr_sample.txt fixture must exist", stream)
+        val lines = stream!!.bufferedReader().readLines().filter { it.isNotBlank() }
+        val expectedUri = lines.first()
+        val matrixLines = lines.drop(1)
+        val n = matrixLines.size
+        val quiet = 4
+        val scale = 4
+        val imgSize = (n + quiet * 2) * scale
+        val lum = ByteArray(imgSize * imgSize) { 0xFF.toByte() }
+        for (r in 0 until n) {
+            for (c in 0 until n) {
+                if (matrixLines[r][c] == '1') {
+                    for (dy in 0 until scale) {
+                        for (dx in 0 until scale) {
+                            val y = (r + quiet) * scale + dy
+                            val x = (c + quiet) * scale + dx
+                            lum[y * imgSize + x] = 0x00
+                        }
+                    }
+                }
+            }
+        }
+        val source = com.google.zxing.PlanarYUVLuminanceSource(lum, imgSize, imgSize, 0, 0, imgSize, imgSize, false)
+        val bitmap = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+        val decoded = com.google.zxing.qrcode.QRCodeReader().decode(bitmap)
+        assertEquals(expectedUri, decoded.text)
+    }
 }

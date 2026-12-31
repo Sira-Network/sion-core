@@ -37,6 +37,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -91,6 +92,7 @@ fun OnboardingWizardScreen(
     onRestoreWords: (String, onDone: () -> Unit) -> Unit,
     onOpenHelp: () -> Unit,
     onOpenAdvanced: () -> Unit,
+    onOpenQrScanner: () -> Unit = {},
     onOpenExtraLock: () -> Unit,
     onPrivateGoogleClick: () -> Unit,
     onFinish: () -> Unit
@@ -169,8 +171,11 @@ fun OnboardingWizardScreen(
 
                     if (showExisting) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(onClick = onOpenQrScanner, modifier = Modifier.fillMaxWidth()) {
+                                Text("Scan QR to Link or Connect Signer")
+                            }
                             OutlinedButton(onClick = onOpenAdvanced, modifier = Modifier.fillMaxWidth()) {
-                                Text("Link from Your Other Device (QR Code)")
+                                Text("Manual Pairing & Advanced Options")
                             }
                             OutlinedButton(onClick = onPrivateGoogleClick, modifier = Modifier.fillMaxWidth()) {
                                 Text("Continue Privately with Google")
@@ -385,6 +390,8 @@ fun HelpCenterDialog(onDismiss: () -> Unit) {
 @Composable
 fun AdvancedSyncDialog(
     state: HorizonUiState,
+    onCreatePairQr: () -> Unit = {},
+    onOpenQrScanner: () -> Unit = {},
     onConnectBunker: (String) -> Unit,
     onPrivateGoogleClick: () -> Unit,
     onDismiss: () -> Unit
@@ -392,6 +399,11 @@ fun AdvancedSyncDialog(
     val hc = LocalHorizonColors.current
     var bunkerInput by remember { mutableStateOf("") }
     val shareHandle = "${state.handle.trimStart('@')}@siranetwork.org"
+    val qrBitmap = remember(state.pairQrUri) {
+        state.pairQrUri?.let { uri ->
+            runCatching { org.nostrcivic.mobile.security.QrPairingCodec.encodeQrBitmap(uri, 420) }.getOrNull()
+        }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Sync, Backup & Advanced") },
@@ -404,6 +416,40 @@ fun AdvancedSyncDialog(
                     Text("Share Your Handle on Other Apps", style = MaterialTheme.typography.labelLarge, color = hc.text, fontWeight = FontWeight.Bold)
                     Text(shareHandle, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = hc.muted)
                 }
+                Column(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(hc.surface2).padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Link Another Device (QR Code)", style = MaterialTheme.typography.labelLarge, color = hc.text, fontWeight = FontWeight.Bold)
+                    Text("Valid for 5 minutes. Encrypted end-to-end before leaving this phone.", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                    Button(
+                        onClick = onCreatePairQr,
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Create Link QR Code", color = Color.White) }
+                    OutlinedButton(onClick = onOpenQrScanner, modifier = Modifier.fillMaxWidth()) {
+                        Text("Scan QR Code with Camera")
+                    }
+                    if (qrBitmap != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White)
+                                .padding(12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            androidx.compose.foundation.Image(
+                                bitmap = qrBitmap.asImageBitmap(),
+                                contentDescription = "Device linking QR code",
+                                modifier = Modifier.size(196.dp)
+                            )
+                        }
+                    }
+                    if (state.pairStatusMessage.isNotBlank()) {
+                        Text(state.pairStatusMessage, style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                    }
+                }
                 OutlinedButton(onClick = onPrivateGoogleClick, modifier = Modifier.fillMaxWidth()) {
                     Text("Continue Privately with Google")
                 }
@@ -414,8 +460,13 @@ fun AdvancedSyncDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedButton(onClick = { onConnectBunker(bunkerInput) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Connect bunker:// Signer")
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onOpenQrScanner, modifier = Modifier.weight(1f)) {
+                        Text("Scan QR")
+                    }
+                    OutlinedButton(onClick = { onConnectBunker(bunkerInput) }, modifier = Modifier.weight(1f)) {
+                        Text("Connect")
+                    }
                 }
                 if (state.bunkerStatus.isNotBlank()) {
                     Text(state.bunkerStatus, style = MaterialTheme.typography.bodySmall, color = hc.muted)

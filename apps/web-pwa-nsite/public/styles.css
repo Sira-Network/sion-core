@@ -1348,3 +1348,68 @@ body.sion-air-mode #btn-air-mode {
 .help-article { padding: 12px; border-radius: 14px; border: 1px solid var(--border); background: var(--surface-2); }
 .help-article summary { font-weight: 600; cursor: pointer; }
 .help-article p { margin: 8px 0 0; color: var(--muted); font-size: 0.92em; }
+
+/* Dialog top-layer scroll containment, inline feedback & status pills */
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
+.dialog-feedback {
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+}
+.dialog-feedback.is-ok { border-color: var(--green, #16a34a); background: rgba(22, 163, 74, 0.14); color: var(--green, #16a34a); }
+.dialog-feedback.is-warn { border-color: #f59e0b; background: rgba(245, 158, 11, 0.14); color: #d97706; }
+.dialog-feedback.is-err { border-color: var(--danger, #ef4444); background: rgba(239, 68, 68, 0.14); color: var(--danger, #ef4444); }
+.status-pills-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.status-pill-card { padding: 8px 10px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
+.pill-label { font-size: 0.72rem; color: var(--muted); font-weight: 600; }
+.pill-state { font-size: 0.84rem; color: var(--muted); }
+.pill-state.is-on { color: var(--green, #16a34a); }
+.onb-bio-stage { display: flex; flex-direction: column; gap: 10px; }
+
+/* QR code display box */
+.qr-box { display: flex; justify-content: center; padding: 12px; border-radius: 14px; background: #ffffff; border: 1px solid var(--border); margin-top: 6px; }
+.sion-qr-svg { display: block; max-width: 100%; height: auto; border-radius: 6px; }
+
+/* First-visit Store Picker & footer */
+.store-picker-dialog { max-width: 460px; width: calc(100% - 24px); }
+.store-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.store-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  text-decoration: none;
+  transition: border-color 0.15s ease;
+}
+.store-card:hover { border-color: var(--accent); }
+.store-icon { width: 40px; height: 40px; border-radius: 12px; display: inline-flex; align-items: center; justify-content: center; color: #fff; flex-shrink: 0; }
+.store-zap { background: linear-gradient(135deg, #6366f1, #8b5cf6); }
+.store-obt { background: linear-gradient(135deg, #0ea5e9, #0284c7); }
+.store-apk { background: linear-gradient(135deg, #10b981, #059669); }
+.store-fd { background: linear-gradient(135deg, #f59e0b, #d97706); }
+.store-meta { display: flex; flex-direction: column; gap: 2px; }
+.store-meta small { color: var(--muted); font-size: 0.78rem; }
+.picker-info-links { display: flex; justify-content: center; gap: 10px; font-size: 0.85rem; color: var(--muted); margin-top: 4px; }
+.picker-info-links a { color: var(--accent); text-decoration: none; font-weight: 600; }
+.horizon-footer { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 14px; padding: 16px 12px 92px; font-size: 0.84rem; color: var(--muted); }
+.horizon-footer a { color: var(--accent); text-decoration: none; font-weight: 600; }
+.info-subbar { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 10px; padding: 4px 12px 8px; font-size: 0.8rem; color: var(--muted); }
+.info-subbar a, .info-subbar-btn { color: var(--accent); text-decoration: none; font-weight: 600; background: transparent; border: none; padding: 0; font: inherit; cursor: pointer; }
+
+/* Plain-English static info pages (About, Blog, Help) */
+.info-page-wrap { max-width: 720px; margin: 0 auto; padding: 24px 16px 48px; display: flex; flex-direction: column; gap: 16px; }
+.info-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.info-nav { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.info-nav a { color: var(--accent); text-decoration: none; font-weight: 600; font-size: 0.9rem; }
+.info-card { background: var(--surface-solid, var(--surface)); border: 1px solid var(--border); border-radius: 18px; padding: 18px 20px; box-shadow: var(--shadow); }
+.info-card h1, .info-card h2 { margin: 0 0 8px; }
+.info-card p, .info-card li { color: var(--muted); line-height: 1.55; }

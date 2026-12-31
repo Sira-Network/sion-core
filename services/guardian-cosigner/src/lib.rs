@@ -141,7 +141,7 @@ impl GuardianRole {
 const MAX_CONSUMED_RECOVERY_PROOFS: usize = 16_384;
 const MAX_HANDLES: usize = 50_000;
 const MAX_PAIR_MAILBOXES: usize = 256;
-const PAIR_TTL_SECS: i64 = 120;
+const PAIR_TTL_SECS: i64 = 300;
 const MAX_PAIR_CIPHERTEXT_BYTES: usize = 32_768;
 const HANDLE_CLAIM_SKEW_SECS: i64 = 300;
 const MAX_HANDLE_CLAIMS_PER_MIN: u32 = 30;

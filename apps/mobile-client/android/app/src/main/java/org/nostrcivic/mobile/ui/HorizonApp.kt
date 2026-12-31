@@ -133,6 +133,7 @@ fun HorizonApp(
                         },
                         onOpenHelp = { controller.setHelpDialogVisible(true) },
                         onOpenAdvanced = { controller.setAdvancedDialogVisible(true) },
+                        onOpenQrScanner = { controller.setQrScannerVisible(true) },
                         onOpenExtraLock = {
                             controller.finishOnboarding()
                             controller.setAccountDialogVisible(true)
@@ -146,9 +147,17 @@ fun HorizonApp(
                     if (state.showAdvancedDialog) {
                         AdvancedSyncDialog(
                             state = state,
+                            onCreatePairQr = controller::createDevicePairQr,
+                            onOpenQrScanner = { controller.setQrScannerVisible(true) },
                             onConnectBunker = controller::connectBunker,
                             onPrivateGoogleClick = onPrivateGoogleClick,
                             onDismiss = { controller.setAdvancedDialogVisible(false) }
+                        )
+                    }
+                    if (state.showQrScannerDialog) {
+                        org.nostrcivic.mobile.ui.screens.QrScannerDialog(
+                            onScanned = controller::handleQrScanResult,
+                            onDismiss = { controller.setQrScannerVisible(false) }
                         )
                     }
                     return@HorizonTheme
@@ -446,10 +455,11 @@ fun HorizonApp(
                         onSaveProfile = controller::saveProfile,
                         onSavePins = { primary, duress -> controller.savePins(primary, duress) },
                         onEnableBiometric = { pin ->
-                            if (pin.length < 4) {
-                                controller.saveSinglePin("") // triggers plain-English PIN validation error
+                            val resolved = pin.ifBlank { controller.getVolatileSessionPin() }
+                            if (resolved.length < 4) {
+                                controller.saveSinglePin("") // triggers clear inline validation error
                             } else {
-                                onBiometricEnroll(pin) { ok ->
+                                onBiometricEnroll(resolved) { ok ->
                                     if (ok) controller.enableBiometric()
                                 }
                             }
@@ -466,9 +476,17 @@ fun HorizonApp(
                 if (state.showAdvancedDialog) {
                     AdvancedSyncDialog(
                         state = state,
+                        onCreatePairQr = controller::createDevicePairQr,
+                        onOpenQrScanner = { controller.setQrScannerVisible(true) },
                         onConnectBunker = controller::connectBunker,
                         onPrivateGoogleClick = onPrivateGoogleClick,
                         onDismiss = { controller.setAdvancedDialogVisible(false) }
+                    )
+                }
+                if (state.showQrScannerDialog) {
+                    org.nostrcivic.mobile.ui.screens.QrScannerDialog(
+                        onScanned = controller::handleQrScanResult,
+                        onDismiss = { controller.setQrScannerVisible(false) }
                     )
                 }
             }

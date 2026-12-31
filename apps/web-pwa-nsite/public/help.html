@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en-IN" dir="ltr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f17" />
+  <title>SiON Help Center</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="theme-dark">
+  <main class="info-page-wrap">
+    <header class="info-header">
+      <a class="onb-brand" href="/" style="text-decoration:none;color:inherit;">
+        <span class="brand-tile" aria-hidden="true">S</span>
+        <strong>SiON</strong>
+      </a>
+      <nav class="info-nav" aria-label="Information Pages">
+        <a href="/">Open App</a>
+        <a href="/about.html">About</a>
+        <a href="/blog.html">Blog</a>
+        <a href="/help.html" aria-current="page">Help</a>
+      </nav>
+    </header>
+
+    <section class="info-card">
+      <h1>SiON Help Center</h1>
+      <p>Simple answers to common questions about signing in, keeping your account safe, and recovering access.</p>
+    </section>
+
+    <section class="info-card vault-stack">
+      <details class="help-article" open>
+        <summary>How do Fingerprint Unlock and PIN work?</summary>
+        <p>Your Account PIN locks your private key safely on your device. Turning on Fingerprint / Face Unlock lets you unlock SiON with one tap instead of typing your PIN every time. If Fingerprint is unavailable in a browser, your PIN always works.</p>
+      </details>
+
+      <details class="help-article">
+        <summary>What if I lose my phone or forget my PIN without saving my 12 words?</summary>
+        <p>Because SiON uses a split-key safety lock, even SiON administrators cannot read your private chats or recover a lost device key. However, if you want to reuse your username, an admin can revoke the old device link and release your @handle so you can start fresh. To protect yourself going forward, save your 12-word Backup Word Card on paper or link a second device using QR.</p>
+      </details>
+
+      <details class="help-article">
+        <summary>How do I link my phone and computer together?</summary>
+        <p>On your already signed-in device, open <strong>Your Account → Sync, Backup &amp; Advanced → Create Link QR Code</strong>. On the new device, choose <strong>I Already Have an Account → Link from Your Other Device (Scan QR)</strong> and scan it within 5 minutes. Everything transfers encrypted end-to-end.</p>
+      </details>
+
+      <details class="help-article">
+        <summary>What is the Extra Privacy PIN?</summary>
+        <p>It is an optional second PIN you can set inside Your Account &amp; Safety Lock. Entering your normal PIN opens SiON. Entering the Extra Privacy PIN hides your private chats and opens a harmless household ledger screen instead.</p>
+      </details>
+
+      <details class="help-article">
+        <summary>What is a Backup Word Card (12 Words)?</summary>
+        <p>It is a printable list of 12 ordinary words that recreates your exact account if you ever lose every phone and computer. Keep it on paper somewhere safe — never share it with anyone, including support staff.</p>
+      </details>
+
+      <details class="help-article">
+        <summary>What is an External Signer (bunker://)?</summary>
+        <p>Everyday users can ignore this completely — SiON handles your security automatically. If you already use another Nostr signer app (such as Amber or nsec.app), you can scan its <code>bunker://</code> QR code from Welcome or Advanced Settings.</p>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

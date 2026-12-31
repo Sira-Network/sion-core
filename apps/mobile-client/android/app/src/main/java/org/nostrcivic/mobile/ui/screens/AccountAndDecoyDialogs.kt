@@ -63,6 +63,27 @@ fun AccountSafetyDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                // Live Security Status Badges
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StatusMiniCard("Account PIN", if (state.hasPinsConfigured) "✓ Set" else "Not set", state.hasPinsConfigured, Modifier.weight(1f))
+                    StatusMiniCard("Fingerprint", if (state.biometricEnabled) "✓ Active" else "Off", state.biometricEnabled, Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StatusMiniCard("Extra Lock", if (state.hasDuressPinConfigured) "✓ Active" else "Off", state.hasDuressPinConfigured, Modifier.weight(1f))
+                    StatusMiniCard("Backup #2", if (state.guardianSynced) "✓ Synced" else "Local", state.guardianSynced, Modifier.weight(1f))
+                }
+                if (!state.accountFeedback.isNullOrBlank()) {
+                    val fg = if (state.accountFeedbackIsError) hc.danger else hc.green
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(fg.copy(alpha = 0.14f))
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text(state.accountFeedback, style = MaterialTheme.typography.bodySmall, color = fg, fontWeight = FontWeight.SemiBold)
+                    }
+                }
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Display Name") }, singleLine = true)
                 OutlinedTextField(value = handle, onValueChange = { handle = it }, label = { Text("Username") }, singleLine = true)
                 OutlinedButton(onClick = { onSaveProfile(name, handle) }, modifier = Modifier.fillMaxWidth()) {
@@ -70,7 +91,7 @@ fun AccountSafetyDialog(
                 }
                 if (biometricAvailable) {
                     OutlinedButton(onClick = { onEnableBiometric(primaryPin) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Turn On Fingerprint Unlock")
+                        Text(if (state.biometricEnabled) "Reset Fingerprint Unlock" else "Turn On Fingerprint Unlock")
                     }
                 }
                 Text(
@@ -117,6 +138,25 @@ fun AccountSafetyDialog(
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
     )
+}
+
+@Composable
+private fun StatusMiniCard(label: String, value: String, active: Boolean, modifier: Modifier = Modifier) {
+    val hc = LocalHorizonColors.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(hc.surface2)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = hc.muted)
+        Text(
+            value,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (active) hc.green else hc.muted,
+            fontWeight = FontWeight.Bold
+        )
+    }
 }
 
 /**

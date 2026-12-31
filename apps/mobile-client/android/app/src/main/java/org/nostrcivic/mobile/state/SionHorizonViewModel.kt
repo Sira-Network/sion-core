@@ -194,6 +194,8 @@ data class HorizonUiState(
     val displayName: String = "Citizen",
     val handle: String = "@neighbor",
     val hasPinsConfigured: Boolean = false,
+    val hasDuressPinConfigured: Boolean = false,
+    val guardianSynced: Boolean = false,
     val selectedStateCode: String = "KA",
     val selectedCityCode: String = "BLR",
     val selectedWardId: String = "IN-KA-BLR-W148",
@@ -258,6 +260,11 @@ data class HorizonUiState(
     val bunkerStatus: String = "",
     val showHelpDialog: Boolean = false,
     val showAdvancedDialog: Boolean = false,
+    val showQrScannerDialog: Boolean = false,
+    val pairQrUri: String? = null,
+    val pairStatusMessage: String = "",
+    val accountFeedback: String? = null,
+    val accountFeedbackIsError: Boolean = false,
     val busy: Boolean = false,
     val statusToast: String? = null,
     val errorBanner: String? = null
@@ -291,6 +298,8 @@ class SionHorizonController(
     private var lastFailWallMs: Long = Long.MIN_VALUE
     private var lockoutUntilMonoMs: Long = Long.MIN_VALUE
     private var vaultImportJob: Job? = null
+    // Volatile in-memory session PIN (never persisted; wiped on lock/duress)
+    @Volatile private var unlockedSessionPin: String = ""
 
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<HorizonUiState> = _state.asStateFlow()
@@ -306,6 +315,8 @@ class SionHorizonController(
         private const val PENDING_SECRET_HEX_KEY = "pending_secret_hex"
         private const val GUARDIAN_SHARE_KEY = "guardian_cloud_share"
         private const val GUARDIAN_NPUB_KEY = "guardian_npub_hex"
+        private const val HAS_DURESS_PIN_KEY = "has_duress_pin"
+        private const val GUARDIAN_BASE_URL = "https://sion.siranetwork.org/api/guardian"
     }
 
     init {
@@ -397,6 +408,8 @@ class SionHorizonController(
         val wasLocked = vault.getBoolean(VAULT_LOCKED_KEY, hasVaultSnapshot)
         val savedOnboardingComplete = vault.getBoolean(ONBOARDING_COMPLETE_KEY, hasVaultSnapshot)
         val savedBiometricEnabled = vault.getBoolean(BIOMETRIC_ENABLED_KEY, false)
+        val savedHasDuress = vault.getBoolean(HAS_DURESS_PIN_KEY, false)
+        val savedGuardianSynced = !vault.getUnsealedSecret(GUARDIAN_SHARE_KEY).isNullOrBlank()
         val startMode = if (hasVaultSnapshot || wasLocked) VaultMode.LOCKED else VaultMode.UNLOCKED
 
         val savedTier = if (vault.getString("age_tier") == "adult18_plus") AgeTier.ADULT_18_PLUS else AgeTier.MINOR_UNDER18
@@ -425,6 +438,8 @@ class SionHorizonController(
             displayName = savedName,
             handle = savedHandle,
             hasPinsConfigured = hasVaultSnapshot,
+            hasDuressPinConfigured = savedHasDuress,
+            guardianSynced = savedGuardianSynced,
             onboardingComplete = savedOnboardingComplete,
             biometricEnabled = savedBiometricEnabled,
             enabledModules = savedMods,
@@ -596,7 +611,117 @@ class SionHorizonController(
 
     fun setAccountDialogVisible(visible: Boolean) {
         if (!isUnlocked() && visible) return
-        _state.update { it.copy(showAccountDialog = visible) }
+        _state.update {
+            it.copy(
+                showAccountDialog = visible,
+                accountFeedback = if (visible) null else it.accountFeedback
+            )
+        }
+    }
+
+    fun getVolatileSessionPin(): String = unlockedSessionPin
+
+    fun setQrScannerVisible(visible: Boolean) {
+        _state.update { it.copy(showQrScannerDialog = visible) }
+    }
+
+    fun createDevicePairQr() {
+        val snap = vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY) ?: ""
+        ioScope.launch(ioDispatcher) {
+            val keyHex = org.nostrcivic.mobile.security.QrPairingCodec.generateRandomHex(32)
+            val claimToken = org.nostrcivic.mobile.security.QrPairingCodec.generateRandomHex(16)
+            val claimSha = org.nostrcivic.mobile.security.QrPairingCodec.sha256Hex(claimToken)
+            val payload = JSONObject()
+                .put("handle", _state.value.handle)
+                .put("name", _state.value.displayName)
+                .put("pubkeyHex", vault.getUnsealedSecret(GUARDIAN_NPUB_KEY) ?: "")
+                .put("snapshot", snap)
+                .toString()
+            val ct = org.nostrcivic.mobile.security.QrPairingCodec.encryptPairingPayload(
+                payload,
+                org.nostrcivic.mobile.security.QrPairingCodec.hexToBytes(keyHex)
+            )
+            val body = JSONObject()
+                .put("ciphertext_b64", ct)
+                .put("claim_token_sha256", claimSha)
+                .toString()
+            val client = networkClient ?: SionNetworkClient()
+            client.postBoundedJson("$GUARDIAN_BASE_URL/pair/create", body).onSuccess { respStr ->
+                runCatching {
+                    val pairId = JSONObject(respStr).getString("pair_id")
+                    val uri = org.nostrcivic.mobile.security.QrPairingCodec.buildPairingUri(pairId, claimToken, keyHex)
+                    _state.update {
+                        it.copy(
+                            pairQrUri = uri,
+                            pairStatusMessage = "Scan on your other device · Code $pairId · valid 5 min",
+                            errorBanner = null,
+                            statusToast = "QR link ready (valid 5 min)"
+                        )
+                    }
+                }.onFailure { err ->
+                    _state.update { it.copy(pairStatusMessage = "Invalid response: ${err.message}", errorBanner = "QR creation failed: ${err.message}") }
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(pairStatusMessage = "Could not create QR link: ${err.message}", errorBanner = "Could not create QR link: ${err.message}") }
+            }
+        }
+    }
+
+    fun handleQrScanResult(result: org.nostrcivic.mobile.security.QrScanResult) {
+        _state.update { it.copy(showQrScannerDialog = false) }
+        when (result) {
+            is org.nostrcivic.mobile.security.QrScanResult.BunkerUri -> connectBunker(result.uri)
+            is org.nostrcivic.mobile.security.QrScanResult.PairCode -> {
+                ioScope.launch(ioDispatcher) {
+                    val body = JSONObject()
+                        .put("pair_id", result.pairId)
+                        .put("claim_token", result.claimToken)
+                        .toString()
+                    val client = networkClient ?: SionNetworkClient()
+                    client.postBoundedJson("$GUARDIAN_BASE_URL/pair/claim", body).onSuccess { respStr ->
+                        runCatching {
+                            val ct = JSONObject(respStr).getString("ciphertext_b64")
+                            val decodedStr = org.nostrcivic.mobile.security.QrPairingCodec.decryptPairingPayload(
+                                ct,
+                                org.nostrcivic.mobile.security.QrPairingCodec.hexToBytes(result.keyHex)
+                            )
+                            val decoded = JSONObject(decodedStr)
+                            val snap = decoded.optString("snapshot", "")
+                            if (snap.isNotBlank()) {
+                                vault.putSealedSecret(VAULT_SNAPSHOT_KEY, snap)
+                                vault.putBooleanSync(VAULT_LOCKED_KEY, true)
+                            }
+                            val dName = decoded.optString("name", "").take(40)
+                            val dHandle = decoded.optString("handle", "").take(32)
+                            val dPub = decoded.optString("pubkeyHex", "")
+                            if (dName.isNotBlank()) vault.putString("display_name", dName)
+                            if (dHandle.isNotBlank()) vault.putString("handle", dHandle)
+                            if (dPub.length == 64) vault.putSealedSecret(GUARDIAN_NPUB_KEY, dPub)
+                            vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
+                            _state.update {
+                                it.copy(
+                                    displayName = dName.ifBlank { it.displayName },
+                                    handle = dHandle.ifBlank { it.handle },
+                                    hasPinsConfigured = snap.isNotBlank() || it.hasPinsConfigured,
+                                    onboardingComplete = true,
+                                    vaultMode = if (snap.isNotBlank()) VaultMode.LOCKED else it.vaultMode,
+                                    showAdvancedDialog = false,
+                                    errorBanner = null,
+                                    statusToast = if (snap.isNotBlank()) "Device linked! Enter your Account PIN to unlock." else "Device linked!"
+                                )
+                            }
+                        }.onFailure { err ->
+                            _state.update { it.copy(errorBanner = "Device linking failed: ${err.message}", pairStatusMessage = "Device linking failed: ${err.message}") }
+                        }
+                    }.onFailure { err ->
+                        _state.update { it.copy(errorBanner = "Device linking failed: ${err.message}", pairStatusMessage = "Device linking failed: ${err.message}") }
+                    }
+                }
+            }
+            is org.nostrcivic.mobile.security.QrScanResult.Invalid -> {
+                _state.update { it.copy(errorBanner = result.error) }
+            }
+        }
     }
 
     fun setHelpDialogVisible(visible: Boolean) {
@@ -685,6 +810,8 @@ class SionHorizonController(
         _state.update {
             it.copy(
                 biometricEnabled = true,
+                accountFeedback = "✓ Fingerprint Unlock is active!",
+                accountFeedbackIsError = false,
                 errorBanner = null,
                 statusToast = "Fingerprint Unlock turned on."
             )
@@ -1532,22 +1659,48 @@ class SionHorizonController(
         val cleanHandle = if (rawHandle.startsWith("@")) rawHandle else "@$rawHandle"
         vault.putString("display_name", cleanName)
         vault.putString("handle", cleanHandle)
-        _state.update { it.copy(displayName = cleanName, handle = cleanHandle, statusToast = "Profile saved") }
+        _state.update {
+            it.copy(
+                displayName = cleanName,
+                handle = cleanHandle,
+                accountFeedback = "✓ Profile saved!",
+                accountFeedbackIsError = false,
+                statusToast = "Profile saved"
+            )
+        }
     }
 
     fun savePins(primaryPin: String, duressPin: String, onDone: () -> Unit = {}) {
         if (!isUnlocked()) return
         if (primaryPin.length < 4) {
-            _state.update { it.copy(errorBanner = "Account PIN must be at least 4 characters.") }
+            _state.update {
+                it.copy(
+                    errorBanner = "Account PIN must be at least 4 characters.",
+                    accountFeedback = "Account PIN must be at least 4 characters.",
+                    accountFeedbackIsError = true
+                )
+            }
             return
         }
         val cleanDuress = duressPin.trim()
         if (cleanDuress.isNotEmpty() && cleanDuress.length < 4) {
-            _state.update { it.copy(errorBanner = "Extra Privacy PIN must be at least 4 characters (or leave blank).") }
+            _state.update {
+                it.copy(
+                    errorBanner = "Extra Privacy PIN must be at least 4 characters (or leave blank).",
+                    accountFeedback = "Extra Privacy PIN must be at least 4 characters (or leave blank).",
+                    accountFeedbackIsError = true
+                )
+            }
             return
         }
         if (cleanDuress.isNotEmpty() && primaryPin == cleanDuress) {
-            _state.update { it.copy(errorBanner = "Extra Privacy PIN must differ from Account PIN.") }
+            _state.update {
+                it.copy(
+                    errorBanner = "Extra Privacy PIN must differ from Account PIN.",
+                    accountFeedback = "Extra Privacy PIN must differ from Account PIN.",
+                    accountFeedbackIsError = true
+                )
+            }
             return
         }
         ioScope.launch(ioDispatcher) {
@@ -1557,7 +1710,13 @@ class SionHorizonController(
                 duressPin = cleanDuress.ifEmpty { null },
                 existingSecretHex = existingSecretHex
             ).getOrElse { err ->
-                _state.update { it.copy(errorBanner = "Vault setup failed: ${err.message}") }
+                _state.update {
+                    it.copy(
+                        errorBanner = "Vault setup failed: ${err.message}",
+                        accountFeedback = "Vault setup failed: ${err.message}",
+                        accountFeedbackIsError = true
+                    )
+                }
                 return@launch
             }
             val snap = engineRepo.exportVaultSnapshot().getOrElse { err ->
@@ -1572,19 +1731,26 @@ class SionHorizonController(
             val npubHex = provObj.optString("npub_xonly_hex", "")
             val words12 = provObj.optString("recovery_words_12", "")
             if (cloudShare.isNotBlank()) vault.putSealedSecret(GUARDIAN_SHARE_KEY, cloudShare)
-            if (npubHex.isNotBlank()) vault.putSealedSecret(GUARDIAN_NPUB_KEY, npubHex)
+            if (npubHex.length == 64) vault.putSealedSecret(GUARDIAN_NPUB_KEY, npubHex)
+            vault.putBoolean(HAS_DURESS_PIN_KEY, cleanDuress.isNotEmpty())
             vault.remove(PENDING_SECRET_HEX_KEY)
             vault.putBooleanSync(VAULT_LOCKED_KEY, false)
+            unlockedSessionPin = primaryPin
+            val msg = if (cleanDuress.isNotEmpty()) {
+                "✓ Account Lock + Extra Privacy PIN saved!"
+            } else {
+                "✓ Account PIN saved safely on this device!"
+            }
             _state.update {
                 it.copy(
                     hasPinsConfigured = true,
+                    hasDuressPinConfigured = cleanDuress.isNotEmpty(),
+                    guardianSynced = cloudShare.isNotBlank() || it.guardianSynced,
                     backupWordsPreview = words12.ifBlank { it.backupWordsPreview },
+                    accountFeedback = msg,
+                    accountFeedbackIsError = false,
                     errorBanner = null,
-                    statusToast = if (cleanDuress.isNotEmpty()) {
-                        "Account Lock + Extra Privacy PIN saved"
-                    } else {
-                        "Account PIN saved safely on this device"
-                    }
+                    statusToast = msg
                 )
             }
             onDone()
@@ -1596,6 +1762,7 @@ class SionHorizonController(
     }
 
     fun lockScreen() {
+        unlockedSessionPin = ""
         if (!_state.value.hasPinsConfigured) {
             _state.update { it.copy(errorBanner = "Set your Account PIN before locking.") }
             return
@@ -1682,6 +1849,7 @@ class SionHorizonController(
                     when (mode) {
                         "DECOY_READ_ONLY" -> triggerAtomicDuressWipe()
                         "PRIMARY_CITIZEN" -> {
+                            unlockedSessionPin = pin
                             vault.putBooleanSync(VAULT_LOCKED_KEY, false)
                             _state.update { it.copy(vaultMode = VaultMode.UNLOCKED, errorBanner = null) }
                         }
@@ -1719,6 +1887,7 @@ class SionHorizonController(
 
     fun triggerAtomicDuressWipe() {
         networkClient?.disconnect()
+        unlockedSessionPin = ""
         onDuressWipe()
         synchronized(stateMutationLock) {
             val wipedOk = vault.wipeAllSync()

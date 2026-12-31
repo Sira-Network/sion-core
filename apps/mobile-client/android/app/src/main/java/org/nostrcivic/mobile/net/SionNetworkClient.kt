@@ -6,8 +6,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -181,6 +183,27 @@ class SionNetworkClient(
                     out.toByteArray()
                 }
                 String(bytes, Charsets.UTF_8)
+            }
+        }
+    }
+
+    suspend fun postBoundedJson(url: String, jsonBody: String): Result<String> = withContext(Dispatchers.IO) {
+        val validated = RelayUrlValidator.validateHttpsUrl(url, allowDebugLoopback = BuildConfig.DEBUG)
+            .getOrElse { return@withContext Result.failure(it) }
+        runCatching {
+            val req = Request.Builder()
+                .url(validated)
+                .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val bodyBytes = resp.body?.bytes() ?: ByteArray(0)
+                if (bodyBytes.size > MAX_FRAME_BYTES) error("Response exceeded 512 KiB cap")
+                val text = String(bodyBytes, Charsets.UTF_8)
+                if (!resp.isSuccessful) {
+                    val err = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                    error(if (!err.isNullOrBlank()) err else "HTTP ${resp.code}")
+                }
+                text
             }
         }
     }
