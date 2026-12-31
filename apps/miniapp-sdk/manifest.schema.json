@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://sion.sira.org/schemas/miniapp-manifest-33888.schema.json",
+  "$id": "https://sion.siranetwork.org/schemas/miniapp-manifest-33888.schema.json",
   "title": "SiON Mini-App Manifest (kind:33888)",
   "type": "object",
   "additionalProperties": false,

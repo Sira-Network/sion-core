@@ -204,7 +204,7 @@ pub enum IrohRelayPolicy {
 /// `iroh 1.7.0` `DnsResolver` is a concrete struct with no custom IP-pinning trait).
 pub const DEFAULT_ALLOWED_IROH_RELAY_HOSTS: &[&str] = &[
     "relay.sira.example",
-    "iroh-relay.sira.org",
+    "iroh-relay.siranetwork.org",
     "use1-1.relay.n0.iroh-canary.iroh.link",
 ];
 
