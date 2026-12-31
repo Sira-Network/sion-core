@@ -425,7 +425,24 @@ pub fn compute_hierarchical_weights(
 pub fn deal_hierarchical_frostr_keys<R: CryptoRng>(
     rng: &mut R,
 ) -> Result<HierarchicalKeyDeal, FrostrCryptoError> {
-    let mut master_secret = random_nonzero_scalar(rng);
+    let master_secret = random_nonzero_scalar(rng);
+    deal_hierarchical_frostr_keys_from_scalar(master_secret, rng)
+}
+
+/// Splits an **existing** 32-byte Nostr secret key into Hierarchical `2-of-3` + `3-of-5`
+/// FROSTR shares while **preserving the exact same BIP-340 x-only `npub`**.
+pub fn deal_hierarchical_frostr_keys_from_secret<R: CryptoRng>(
+    secret_32: &[u8; 32],
+    rng: &mut R,
+) -> Result<HierarchicalKeyDeal, FrostrCryptoError> {
+    let master_secret = scalar_from_bytes32(secret_32)?;
+    deal_hierarchical_frostr_keys_from_scalar(master_secret, rng)
+}
+
+fn deal_hierarchical_frostr_keys_from_scalar<R: CryptoRng>(
+    mut master_secret: Scalar,
+    rng: &mut R,
+) -> Result<HierarchicalKeyDeal, FrostrCryptoError> {
     let mut group_point = ProjectivePoint::GENERATOR * master_secret;
     let (group_xonly_pubkey, even_y) = point_xonly_and_parity(&group_point)?;
     if !even_y {

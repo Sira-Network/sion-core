@@ -11,10 +11,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.StatFs
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,7 +38,7 @@ import org.nostrcivic.mobile.ui.HorizonApp
 import java.io.ByteArrayOutputStream
 import java.io.File
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -85,6 +87,137 @@ class MainActivity : ComponentActivity() {
                     sampleRateHz = VOICE_SAMPLE_RATE_HZ,
                     channels = 1
                 )
+            }
+        }
+    }
+
+    private fun ensureBiometricKey(): javax.crypto.SecretKey {
+        val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(HardwareKeystoreVault.BIOMETRIC_KEY_ALIAS, null) as? javax.crypto.SecretKey)?.let { return it }
+        val gen = javax.crypto.KeyGenerator.getInstance(
+            android.security.keystore.KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore"
+        )
+        val builder = android.security.keystore.KeyGenParameterSpec.Builder(
+            HardwareKeystoreVault.BIOMETRIC_KEY_ALIAS,
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT
+        )
+            .setKeySize(256)
+            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setUserAuthenticationRequired(true)
+            .setInvalidatedByBiometricEnrollment(true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setUserAuthenticationParameters(0, android.security.keystore.KeyProperties.AUTH_BIOMETRIC_STRONG)
+        }
+        gen.init(builder.build())
+        return gen.generateKey()
+    }
+
+    private fun isBiometricAvailable(): Boolean = try {
+        val mgr = BiometricManager.from(this)
+        mgr.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun promptBiometricEnroll(vault: HardwareKeystoreVault, pinToSeal: String, onResult: (Boolean) -> Unit) {
+        runOnUiThread {
+            if (!isBiometricAvailable() || pinToSeal.length < 4) {
+                onResult(false)
+                return@runOnUiThread
+            }
+            try {
+                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, ensureBiometricKey())
+                val executor = ContextCompat.getMainExecutor(this)
+                val prompt = BiometricPrompt(
+                    this,
+                    executor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            val c = result.cryptoObject?.cipher ?: run { onResult(false); return }
+                            try {
+                                val ct = c.doFinal(pinToSeal.toByteArray(Charsets.UTF_8))
+                                val ivB64 = android.util.Base64.encodeToString(c.iv, android.util.Base64.NO_WRAP)
+                                val ctB64 = android.util.Base64.encodeToString(ct, android.util.Base64.NO_WRAP)
+                                onResult(vault.putSealedSecret("biometric_sealed_pin", "$ivB64:$ctB64"))
+                            } catch (_: Exception) {
+                                onResult(false)
+                            }
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            onResult(false)
+                        }
+                    }
+                )
+                val info = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Turn On Fingerprint Unlock")
+                    .setSubtitle("Confirm once to protect your Account PIN")
+                    .setNegativeButtonText("Skip for now")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .build()
+                prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+            } catch (_: Exception) {
+                onResult(false)
+            }
+        }
+    }
+
+    private fun promptBiometricUnlock(vault: HardwareKeystoreVault, onPinDecrypted: (String?) -> Unit) {
+        runOnUiThread {
+            if (!isBiometricAvailable()) {
+                onPinDecrypted(null)
+                return@runOnUiThread
+            }
+            val blob = vault.getUnsealedSecret("biometric_sealed_pin") ?: run {
+                onPinDecrypted(null)
+                return@runOnUiThread
+            }
+            val parts = blob.split(':', limit = 2)
+            if (parts.size != 2) {
+                onPinDecrypted(null)
+                return@runOnUiThread
+            }
+            try {
+                val iv = android.util.Base64.decode(parts[0], android.util.Base64.NO_WRAP)
+                val ct = android.util.Base64.decode(parts[1], android.util.Base64.NO_WRAP)
+                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(
+                    javax.crypto.Cipher.DECRYPT_MODE,
+                    ensureBiometricKey(),
+                    javax.crypto.spec.GCMParameterSpec(128, iv)
+                )
+                val executor = ContextCompat.getMainExecutor(this)
+                val prompt = BiometricPrompt(
+                    this,
+                    executor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            val c = result.cryptoObject?.cipher ?: run { onPinDecrypted(null); return }
+                            try {
+                                val pin = String(c.doFinal(ct), Charsets.UTF_8)
+                                onPinDecrypted(pin)
+                            } catch (_: Exception) {
+                                onPinDecrypted(null)
+                            }
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            onPinDecrypted(null)
+                        }
+                    }
+                )
+                val info = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Unlock SiON")
+                    .setSubtitle("Verify your fingerprint to continue")
+                    .setNegativeButtonText("Use PIN instead")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .build()
+                prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+            } catch (_: Exception) {
+                onPinDecrypted(null)
             }
         }
     }
@@ -221,12 +354,21 @@ class MainActivity : ComponentActivity() {
 
         val edgeGalleryInstalled = isEdgeGalleryInstalled()
         val diskTierLabel = readDiskTierLabel()
+        val biometricAvailable = isBiometricAvailable()
 
         setContent {
             HorizonApp(
                 controller = controller,
                 diskTierLabel = diskTierLabel,
                 edgeGalleryInstalled = edgeGalleryInstalled,
+                biometricAvailable = biometricAvailable,
+                onBiometricEnroll = { pinToSeal, cb ->
+                    promptBiometricEnroll(vault, pinToSeal, cb)
+                },
+                onBiometricUnlock = { cb ->
+                    promptBiometricUnlock(vault, cb)
+                },
+                onPrivateGoogleClick = { controller.notifyPrivateGooglePending() },
                 onOpenOrGetEdgeGallery = { openOrGetEdgeGallery() },
                 onTakeCameraPhoto = { cb ->
                     pendingPhotoCallback = cb

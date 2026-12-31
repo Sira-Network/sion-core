@@ -139,6 +139,33 @@ impl GuardianRole {
 }
 
 const MAX_CONSUMED_RECOVERY_PROOFS: usize = 16_384;
+const MAX_HANDLES: usize = 50_000;
+const MAX_PAIR_MAILBOXES: usize = 256;
+const PAIR_TTL_SECS: i64 = 120;
+const MAX_PAIR_CIPHERTEXT_BYTES: usize = 32_768;
+const HANDLE_CLAIM_SKEW_SECS: i64 = 300;
+const MAX_HANDLE_CLAIMS_PER_MIN: u32 = 30;
+const MAX_PAIR_CREATES_PER_MIN: u32 = 60;
+const RESERVED_HANDLES: &[&str] = &[
+    "admin", "administrator", "root", "system", "support", "security", "billing",
+    "official", "mod", "moderator", "owner", "operator", "sira", "sion", "siranetwork",
+    "sionhub", "staff", "help", "mayor", "police", "collector", "commissioner", "govt",
+    "government", "nic", "india", "guardian", "relay", "noreply", "postmaster", "webmaster",
+    "contact", "info", "api", "www",
+];
+
+#[derive(Clone, Serialize, Deserialize)]
+struct HandleRecord {
+    handle: String,
+    npub_hex: String,
+    claimed_at_utc: i64,
+}
+
+struct PairMailbox {
+    ciphertext_b64: String,
+    claim_token_sha256: [u8; 32],
+    expires_at_utc: i64,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct PersistedStateV2 {
@@ -149,6 +176,12 @@ struct PersistedStateV2 {
     revoked_npubs: BTreeSet<String>,
     #[serde(default)]
     consumed_recovery_proofs: BTreeMap<String, i64>,
+    #[serde(default)]
+    handles: BTreeMap<String, HandleRecord>,
+    #[serde(default)]
+    npub_to_handle: BTreeMap<String, String>,
+    #[serde(default)]
+    zklogin_used_nonces: BTreeMap<String, i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -283,6 +316,12 @@ pub struct GuardianCosignerService {
     ice_replay_cache: BTreeMap<String, i64>,
     turn_config: TurnConfig,
     role: GuardianRole,
+    pair_mailboxes: BTreeMap<String, PairMailbox>,
+    handle_claim_window: (i64, u32),
+    pair_create_window: (i64, u32),
+    oidc_google_client_id: Option<String>,
+    oidc_google_issuer: String,
+    oidc_pinned_jwks: Vec<OidcPublicJwkRecord>,
 }
 
 impl fmt::Debug for GuardianCosignerService {
@@ -318,6 +357,19 @@ impl GuardianCosignerService {
             ice_replay_cache: BTreeMap::new(),
             turn_config: TurnConfig::default(),
             role: GuardianRole::CombinedDev,
+            pair_mailboxes: BTreeMap::new(),
+            handle_claim_window: (0, 0),
+            pair_create_window: (0, 0),
+            oidc_google_client_id: std::env::var("SION_OIDC_GOOGLE_CLIENT_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            oidc_google_issuer: std::env::var("SION_OIDC_GOOGLE_ISSUER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://accounts.google.com".to_string()),
+            oidc_pinned_jwks: Self::load_oidc_pinned_jwks_from_env(),
         })
     }
 
@@ -392,6 +444,9 @@ impl GuardianCosignerService {
                         recovery: BTreeMap::new(),
                         revoked_npubs: BTreeSet::new(),
                         consumed_recovery_proofs: BTreeMap::new(),
+                        handles: BTreeMap::new(),
+                        npub_to_handle: BTreeMap::new(),
+                        zklogin_used_nonces: BTreeMap::new(),
                     },
                     true,
                 )
@@ -412,6 +467,19 @@ impl GuardianCosignerService {
             ice_replay_cache: BTreeMap::new(),
             turn_config: TurnConfig::from_env(),
             role,
+            pair_mailboxes: BTreeMap::new(),
+            handle_claim_window: (0, 0),
+            pair_create_window: (0, 0),
+            oidc_google_client_id: std::env::var("SION_OIDC_GOOGLE_CLIENT_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            oidc_google_issuer: std::env::var("SION_OIDC_GOOGLE_ISSUER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://accounts.google.com".to_string()),
+            oidc_pinned_jwks: Self::load_oidc_pinned_jwks_from_env(),
         };
         if migrated_from_v1 {
             svc.persist_state(&svc.state)?;
@@ -459,6 +527,25 @@ impl GuardianCosignerService {
     fn prune_expired(&mut self, now_utc: i64) {
         self.pending.retain(|_, s| s.expires_at_utc > now_utc);
         self.state.consumed_recovery_proofs.retain(|_, exp| *exp >= now_utc);
+        self.state.zklogin_used_nonces.retain(|_, exp| *exp >= now_utc);
+        self.pair_mailboxes.retain(|_, m| m.expires_at_utc > now_utc);
+    }
+
+    fn load_oidc_pinned_jwks_from_env() -> Vec<OidcPublicJwkRecord> {
+        std::env::var("SION_OIDC_GOOGLE_JWKS_JSON")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<OidcPublicJwkRecord>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_oidc_google_client_id(&mut self, client_id: Option<String>) {
+        self.oidc_google_client_id = client_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub fn set_oidc_pinned_jwks(&mut self, jwks: Vec<OidcPublicJwkRecord>) {
+        self.oidc_pinned_jwks = jwks;
     }
 
     fn authenticate<'a>(
@@ -506,8 +593,11 @@ impl GuardianCosignerService {
         if body.len() > MAX_HTTP_BODY_BYTES {
             return HttpResponse::err(413, "Payload Too Large", "request body exceeds 64 KiB cap");
         }
-        let path = raw_path.split('?').next().unwrap_or(raw_path);
-        let path = path.strip_prefix("/api/guardian").unwrap_or(path);
+        let (path_only, query_str) = match raw_path.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (raw_path, ""),
+        };
+        let path = path_only.strip_prefix("/api/guardian").unwrap_or(path_only);
         self.prune_expired(now_utc);
 
         match (method, path) {
@@ -519,13 +609,21 @@ impl GuardianCosignerService {
                     "enrolled": self.state.enrolled.len(),
                     "recovery_enrolled": self.state.recovery.len(),
                     "revoked": self.state.revoked_npubs.len(),
+                    "handles": self.state.handles.len(),
                     "role": format!("{:?}", self.role),
                     "turn_enabled": self.turn_config.is_configured(),
+                    "zklogin_google_enabled": self.oidc_google_client_id.is_some(),
                 }),
             ),
             ("GET", "/ice-config") | ("POST", "/ice-config") => {
                 self.handle_ice_config(headers, now_utc)
             }
+            ("GET", "/handles/check") => self.handle_check_handle(query_str),
+            ("POST", "/handles/claim") => self.handle_claim_handle(body, now_utc),
+            ("GET", "/.well-known/nostr.json") => self.handle_nip05_well_known(query_str),
+            ("POST", "/pair/create") => self.handle_pair_create(body, now_utc),
+            ("POST", "/pair/claim") => self.handle_pair_claim(body, now_utc),
+            ("POST", "/zklogin/verify") => self.handle_zklogin_verify(body, now_utc),
             ("POST", "/enroll") => self.handle_enroll(body),
             ("POST", "/round1") => self.handle_round1(body, now_utc),
             ("POST", "/round2") => self.handle_round2(body),
@@ -1414,4 +1512,565 @@ fn atomic_write_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), Gua
         return Err(GuardianError::Io(e.to_string()));
     }
     Ok(())
+}
+
+// --- Wave 1: Handle/NIP-05 Registry, QR E2E Pairing Mailbox & Zero-Trust zkLogin ---
+
+#[derive(Deserialize)]
+struct HandleClaimReq {
+    handle: String,
+    npub_hex: String,
+    ts_utc: i64,
+    sig_hex: String,
+}
+
+#[derive(Deserialize)]
+struct PairCreateReq {
+    ciphertext_b64: String,
+    claim_token_sha256: String,
+}
+
+#[derive(Deserialize)]
+struct PairClaimReq {
+    pair_id: String,
+    claim_token: String,
+}
+
+#[derive(Deserialize)]
+struct ZkLoginVerifyReq {
+    zk_login_proof: ZkLoginStatementProof,
+}
+
+fn url_decode_ascii_basic(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode_ascii_basic(v));
+            }
+        }
+    }
+    None
+}
+
+fn allow_window_hit(win: &mut (i64, u32), now_utc: i64, max_per_min: u32) -> bool {
+    let bucket = now_utc.div_euclid(60);
+    if win.0 != bucket {
+        *win = (bucket, 1);
+        return true;
+    }
+    if win.1 >= max_per_min {
+        return false;
+    }
+    win.1 += 1;
+    true
+}
+
+fn validate_handle(raw: &str) -> Result<String, &'static str> {
+    let h = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    if h.len() < 3 || h.len() > 24 {
+        return Err("handle must be 3 to 24 characters");
+    }
+    if !h
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err("use only lowercase letters, numbers, and underscores");
+    }
+    if h.starts_with('_') || h.ends_with('_') || h.contains("__") {
+        return Err("cannot start, end, or repeat underscores");
+    }
+    if RESERVED_HANDLES.contains(&h.as_str()) {
+        return Err("this name is reserved");
+    }
+    Ok(h)
+}
+
+fn suggest_handles(base: &str, taken: &BTreeMap<String, HandleRecord>) -> Vec<String> {
+    let clean: String = base
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+        .take(18)
+        .collect();
+    let stem = if clean.len() < 3 {
+        "member".to_string()
+    } else {
+        clean.trim_matches('_').to_string()
+    };
+    let suffixes = ["_in", "26", "_1", "2026", "_del", "_blr", "_bom", "_hyd"];
+    let mut out = Vec::new();
+    for sfx in suffixes {
+        let cand = format!("{stem}{sfx}");
+        if cand.len() <= 24 && validate_handle(&cand).is_ok() && !taken.contains_key(&cand) {
+            out.push(cand);
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+impl GuardianCosignerService {
+    fn handle_check_handle(&self, query: &str) -> HttpResponse {
+        let raw = query_param(query, "name").unwrap_or_default();
+        match validate_handle(&raw) {
+            Ok(norm) => {
+                let available = !self.state.handles.contains_key(&norm);
+                let suggestions = if available {
+                    Vec::new()
+                } else {
+                    suggest_handles(&norm, &self.state.handles)
+                };
+                HttpResponse::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "ok": true,
+                        "handle": norm,
+                        "available": available,
+                        "suggestions": suggestions,
+                    }),
+                )
+            }
+            Err(reason) => HttpResponse::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "handle": raw.trim().trim_start_matches('@').to_ascii_lowercase(),
+                    "available": false,
+                    "reason": reason,
+                    "suggestions": suggest_handles(&raw, &self.state.handles),
+                }),
+            ),
+        }
+    }
+
+    fn handle_claim_handle(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        if !allow_window_hit(&mut self.handle_claim_window, now_utc, MAX_HANDLE_CLAIMS_PER_MIN) {
+            return HttpResponse::err(429, "Too Many Requests", "handle claim rate limit exceeded");
+        }
+        let req: HandleClaimReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let norm = match validate_handle(&req.handle) {
+            Ok(h) => h,
+            Err(msg) => return HttpResponse::err(400, "Bad Request", msg),
+        };
+        let npub_key = match normalize_hex_32(&req.npub_hex) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e),
+        };
+        if (now_utc - req.ts_utc).abs() > HANDLE_CLAIM_SKEW_SECS {
+            return HttpResponse::err(401, "Unauthorized", "handle claim timestamp expired");
+        }
+        let Ok(decoded_pk) = hex::decode(&npub_key) else {
+            return HttpResponse::err(400, "Bad Request", "invalid npub_hex");
+        };
+        let Ok(pk_bytes) = <[u8; 32]>::try_from(decoded_pk.as_slice()) else {
+            return HttpResponse::err(400, "Bad Request", "invalid npub_hex length");
+        };
+        let digest: [u8; 32] = {
+            let mut h = Sha256::new();
+            h.update(b"SION-HANDLE-CLAIM-V1|");
+            h.update(norm.as_bytes());
+            h.update(b"|");
+            h.update(npub_key.as_bytes());
+            h.update(b"|");
+            h.update(req.ts_utc.to_be_bytes());
+            h.finalize().into()
+        };
+        if !verify_sig_hex(&pk_bytes, &digest, &req.sig_hex) {
+            return HttpResponse::err(401, "Unauthorized", "invalid BIP-340 handle claim signature");
+        }
+        if let Some(existing) = self.state.handles.get(&norm) {
+            if existing.npub_hex != npub_key {
+                return HttpResponse::json(
+                    409,
+                    "Conflict",
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": "username already taken",
+                        "suggestions": suggest_handles(&norm, &self.state.handles),
+                    }),
+                );
+            }
+            if req.ts_utc <= existing.claimed_at_utc {
+                return HttpResponse::err(409, "Conflict", "replayed handle claim timestamp");
+            }
+            return HttpResponse::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "handle": norm,
+                    "nip05": format!("{norm}@siranetwork.org"),
+                    "npub_hex": npub_key,
+                }),
+            );
+        }
+        if self.state.handles.len() >= MAX_HANDLES && !self.state.npub_to_handle.contains_key(&npub_key) {
+            return HttpResponse::err(503, "Service Unavailable", "handle registry full");
+        }
+        let mut next = self.state.clone();
+        if let Some(prev) = next.npub_to_handle.insert(npub_key.clone(), norm.clone()) {
+            next.handles.remove(&prev);
+        }
+        next.handles.insert(
+            norm.clone(),
+            HandleRecord {
+                handle: norm.clone(),
+                npub_hex: npub_key.clone(),
+                claimed_at_utc: now_utc,
+            },
+        );
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "handle": norm,
+                "nip05": format!("{norm}@siranetwork.org"),
+                "npub_hex": npub_key,
+            }),
+        )
+    }
+
+    fn handle_nip05_well_known(&self, query: &str) -> HttpResponse {
+        let mut names = serde_json::Map::new();
+        if let Some(raw_name) = query_param(query, "name") {
+            let norm = raw_name.trim().trim_start_matches('@').to_ascii_lowercase();
+            if let Some(rec) = self.state.handles.get(&norm) {
+                names.insert(rec.handle.clone(), serde_json::Value::String(rec.npub_hex.clone()));
+            }
+        }
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "names": names,
+                "relays": {},
+            }),
+        )
+    }
+
+    fn handle_pair_create(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        if !allow_window_hit(&mut self.pair_create_window, now_utc, MAX_PAIR_CREATES_PER_MIN) {
+            return HttpResponse::err(429, "Too Many Requests", "pairing rate limit exceeded");
+        }
+        if self.pair_mailboxes.len() >= MAX_PAIR_MAILBOXES {
+            return HttpResponse::err(429, "Too Many Requests", "pairing queue busy — try again shortly");
+        }
+        let req: PairCreateReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        if req.ciphertext_b64.is_empty() || req.ciphertext_b64.len() > MAX_PAIR_CIPHERTEXT_BYTES {
+            return HttpResponse::err(413, "Payload Too Large", "pairing payload exceeds 32 KiB cap");
+        }
+        if BASE64.decode(req.ciphertext_b64.as_bytes()).is_err() {
+            return HttpResponse::err(400, "Bad Request", "invalid base64 ciphertext");
+        }
+        let tok_hex = match normalize_hex_32(&req.claim_token_sha256) {
+            Ok(h) => h,
+            Err(_) => return HttpResponse::err(400, "Bad Request", "invalid claim_token_sha256"),
+        };
+        let Ok(decoded_tok) = hex::decode(&tok_hex) else {
+            return HttpResponse::err(400, "Bad Request", "invalid claim_token_sha256");
+        };
+        let Ok(claim_hash) = <[u8; 32]>::try_from(decoded_tok.as_slice()) else {
+            return HttpResponse::err(400, "Bad Request", "invalid claim_token_sha256 length");
+        };
+        let mut id_bytes = [0_u8; 8];
+        if getrandom::fill(&mut id_bytes).is_err() {
+            return HttpResponse::err(500, "Internal Server Error", "rng error");
+        }
+        let pair_id = hex::encode(id_bytes);
+        let expires_at_utc = now_utc + PAIR_TTL_SECS;
+        self.pair_mailboxes.insert(
+            pair_id.clone(),
+            PairMailbox {
+                ciphertext_b64: req.ciphertext_b64,
+                claim_token_sha256: claim_hash,
+                expires_at_utc,
+            },
+        );
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "pair_id": pair_id,
+                "expires_at_utc": expires_at_utc,
+            }),
+        )
+    }
+
+    fn handle_pair_claim(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        let req: PairClaimReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        if req.pair_id.len() != 16 || req.claim_token.is_empty() || req.claim_token.len() > 256 {
+            return HttpResponse::err(400, "Bad Request", "invalid pairing request");
+        }
+        let Some(mb) = self.pair_mailboxes.get(&req.pair_id) else {
+            return HttpResponse::err(404, "Not Found", "pairing code expired or already used");
+        };
+        if mb.expires_at_utc <= now_utc {
+            self.pair_mailboxes.remove(&req.pair_id);
+            return HttpResponse::err(404, "Not Found", "pairing code expired");
+        }
+        let cand_hash = Sha256::digest(req.claim_token.as_bytes());
+        if !bool::from(cand_hash.as_slice().ct_eq(&mb.claim_token_sha256)) {
+            return HttpResponse::err(401, "Unauthorized", "invalid pairing claim token");
+        }
+        // Atomic single-use removal so a second claim ALWAYS fails closed.
+        let taken = self.pair_mailboxes.remove(&req.pair_id);
+        match taken {
+            Some(entry) => HttpResponse::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "ciphertext_b64": entry.ciphertext_b64,
+                }),
+            ),
+            None => HttpResponse::err(404, "Not Found", "pairing code already used"),
+        }
+    }
+
+    fn handle_zklogin_verify(&mut self, _body: &[u8], _now_utc: i64) -> HttpResponse {
+        // Hard fail-closed until full Google RS256/JWT signature + enrolled commitment binding is wired.
+        // Prevents accepting caller-asserted zk_identity_commitment / ephemeral_session_pubkey proofs.
+        let _ = (&self.oidc_google_client_id, &self.oidc_google_issuer, &self.oidc_pinned_jwks);
+        HttpResponse::err(
+            503,
+            "Service Unavailable",
+            "Private Google Sign-In RS256/ZK verifier is not active yet — failing closed for safety",
+        )
+    }
+}
+
+#[cfg(test)]
+mod wave1_onboarding_tests {
+    use super::*;
+    use civic_crypto_frostr::prelude::{produce_deterministic_zklogin_proof, ZkLoginWitness};
+    use k256::schnorr::SigningKey;
+
+    #[test]
+    fn handle_claim_nip05_and_self_attacks() {
+        let mut svc = GuardianCosignerService::new_in_memory().unwrap();
+        let now = 1_800_000_000_i64;
+        // Reserved handle rejected
+        let r_res = svc.handle_http_request("GET", "/handles/check?name=mayor", &[], now);
+        assert_eq!(r_res.status_code, 200);
+        let j_res: serde_json::Value = serde_json::from_slice(&r_res.body).unwrap();
+        assert_eq!(j_res["available"], false);
+
+        // Valid claim with BIP-340 PoP succeeds
+        let sk_bytes = [7_u8; 32];
+        let sk = SigningKey::from_bytes((&sk_bytes).into()).unwrap();
+        let npub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let digest: [u8; 32] = {
+            let mut h = Sha256::new();
+            h.update(b"SION-HANDLE-CLAIM-V1|asha|");
+            h.update(npub_hex.as_bytes());
+            h.update(b"|");
+            h.update(now.to_be_bytes());
+            h.finalize().into()
+        };
+        let sig_hex = hex::encode(sk.sign_raw(&digest, &[0_u8; 32]).unwrap().to_bytes());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "handle": "asha",
+            "npub_hex": npub_hex,
+            "ts_utc": now,
+            "sig_hex": sig_hex,
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body, now).status_code, 200);
+
+        // NIP-05 lookup returns exact npub
+        let wk = svc.handle_http_request("GET", "/.well-known/nostr.json?name=asha", &[], now);
+        assert_eq!(wk.status_code, 200);
+        let wk_j: serde_json::Value = serde_json::from_slice(&wk.body).unwrap();
+        assert_eq!(wk_j["names"]["asha"], npub_hex);
+
+        // Check taken returns suggestions
+        let chk = svc.handle_http_request("GET", "/handles/check?name=asha", &[], now);
+        let chk_j: serde_json::Value = serde_json::from_slice(&chk.body).unwrap();
+        assert_eq!(chk_j["available"], false);
+        assert!(!chk_j["suggestions"].as_array().unwrap().is_empty());
+
+        // Rival claiming same handle fails 409; expired timestamp fails 401; forged sig fails 401
+        let sk2 = SigningKey::from_bytes((&[9_u8; 32]).into()).unwrap();
+        let npub2 = hex::encode(sk2.verifying_key().to_bytes());
+        let digest2: [u8; 32] = {
+            let mut h = Sha256::new();
+            h.update(b"SION-HANDLE-CLAIM-V1|asha|");
+            h.update(npub2.as_bytes());
+            h.update(b"|");
+            h.update(now.to_be_bytes());
+            h.finalize().into()
+        };
+        let sig2 = hex::encode(sk2.sign_raw(&digest2, &[0_u8; 32]).unwrap().to_bytes());
+        let rival = serde_json::to_vec(&serde_json::json!({
+            "handle": "asha", "npub_hex": npub2, "ts_utc": now, "sig_hex": sig2,
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &rival, now).status_code, 409);
+
+        let expired = serde_json::to_vec(&serde_json::json!({
+            "handle": "asha2", "npub_hex": npub2, "ts_utc": now - 900, "sig_hex": sig2,
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &expired, now).status_code, 401);
+
+        let forged = serde_json::to_vec(&serde_json::json!({
+            "handle": "asha2", "npub_hex": npub2, "ts_utc": now, "sig_hex": "00".repeat(64),
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &forged, now).status_code, 401);
+    }
+
+    #[test]
+    fn qr_pair_single_use_ttl_and_bounds() {
+        let mut svc = GuardianCosignerService::new_in_memory().unwrap();
+        let now = 1_800_000_000_i64;
+        let secret_tok = "tok-random-12345";
+        let tok_sha = hex::encode(Sha256::digest(secret_tok.as_bytes()));
+        let bad_big = serde_json::to_vec(&serde_json::json!({
+            "ciphertext_b64": BASE64.encode(vec![1_u8; 30_000]),
+            "claim_token_sha256": tok_sha,
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/pair/create", &bad_big, now).status_code, 413);
+
+        let ct = BASE64.encode(b"e2e-encrypted-payload");
+        let create = serde_json::to_vec(&serde_json::json!({
+            "ciphertext_b64": ct,
+            "claim_token_sha256": tok_sha,
+        }))
+        .unwrap();
+        let cr = svc.handle_http_request("POST", "/pair/create", &create, now);
+        assert_eq!(cr.status_code, 200);
+        let pair_id = serde_json::from_slice::<serde_json::Value>(&cr.body).unwrap()["pair_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Wrong token rejected
+        let bad_tok = serde_json::to_vec(&serde_json::json!({
+            "pair_id": pair_id, "claim_token": "wrong",
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/pair/claim", &bad_tok, now).status_code, 401);
+
+        // First real claim succeeds
+        let ok_claim = serde_json::to_vec(&serde_json::json!({
+            "pair_id": pair_id, "claim_token": secret_tok,
+        }))
+        .unwrap();
+        let cl = svc.handle_http_request("POST", "/pair/claim", &ok_claim, now);
+        assert_eq!(cl.status_code, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&cl.body).unwrap()["ciphertext_b64"],
+            ct
+        );
+        // Second claim fails closed (single-use)
+        assert_eq!(svc.handle_http_request("POST", "/pair/claim", &ok_claim, now).status_code, 404);
+    }
+
+    #[test]
+    fn zklogin_always_fails_closed_until_rs256_wired() {
+        let mut svc = GuardianCosignerService::new_in_memory().unwrap();
+        let now = 1_800_000_000_i64;
+        assert_eq!(svc.handle_http_request("POST", "/zklogin/verify", b"{}", now).status_code, 503);
+
+        let aud = "12345.apps.googleusercontent.com";
+        svc.set_oidc_google_client_id(Some(aud.to_string()));
+        let jwk_digest = [3_u8; 32];
+        let witness = ZkLoginWitness {
+            issuer: "https://accounts.google.com".to_string(),
+            audience: aud.to_string(),
+            subject_sub: "google-sub-opaque-123".to_string(),
+            user_privacy_salt: [5_u8; 32],
+            jwt_nonce_randomness: [7_u8; 16],
+            jwk_modulus_sha256: jwk_digest,
+            kid: "kid-1".to_string(),
+        };
+        let proof = produce_deterministic_zklogin_proof(&witness, [9_u8; 32], now + 3600).unwrap();
+        let req_body = serde_json::to_vec(&serde_json::json!({ "zk_login_proof": proof })).unwrap();
+        let jwk = OidcPublicJwkRecord {
+            issuer: "https://accounts.google.com".to_string(),
+            kid: "kid-1".to_string(),
+            jwk_modulus_sha256: jwk_digest,
+            expires_at_utc: now + 7200,
+        };
+        svc.set_oidc_pinned_jwks(vec![jwk]);
+        // Even with client ID + pinned JWK set, fails closed 503 until real RS256/JWT verification is wired
+        assert_eq!(svc.handle_http_request("POST", "/zklogin/verify", &req_body, now).status_code, 503);
+    }
+
+    #[test]
+    fn nip05_blocks_bulk_enumeration_and_decodes_encoded_at() {
+        let mut svc = GuardianCosignerService::new_in_memory().unwrap();
+        let now = 1_800_000_000_i64;
+        let sk_bytes = [11_u8; 32];
+        let sk = SigningKey::from_bytes((&sk_bytes).into()).unwrap();
+        let npub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let digest: [u8; 32] = {
+            let mut h = Sha256::new();
+            h.update(b"SION-HANDLE-CLAIM-V1|meera|");
+            h.update(npub_hex.as_bytes());
+            h.update(b"|");
+            h.update(now.to_be_bytes());
+            h.finalize().into()
+        };
+        let sig_hex = hex::encode(sk.sign_raw(&digest, &[0_u8; 32]).unwrap().to_bytes());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "handle": "meera", "npub_hex": npub_hex, "ts_utc": now, "sig_hex": sig_hex,
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body, now).status_code, 200);
+        // Replayed same timestamp fails 409
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body, now).status_code, 409);
+
+        // No ?name= returns empty map (blocks bulk scraping)
+        let bulk = svc.handle_http_request("GET", "/.well-known/nostr.json", &[], now);
+        let bulk_j: serde_json::Value = serde_json::from_slice(&bulk.body).unwrap();
+        assert!(bulk_j["names"].as_object().unwrap().is_empty());
+
+        // URL-encoded %40meera resolves cleanly
+        let dec = svc.handle_http_request("GET", "/.well-known/nostr.json?name=%40meera", &[], now);
+        let dec_j: serde_json::Value = serde_json::from_slice(&dec.body).unwrap();
+        assert_eq!(dec_j["names"]["meera"], npub_hex);
+    }
 }

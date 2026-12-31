@@ -2,11 +2,13 @@ package org.nostrcivic.mobile.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -23,7 +25,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -36,8 +40,12 @@ import org.nostrcivic.mobile.ui.theme.LocalHorizonColors
 @Composable
 fun AccountSafetyDialog(
     state: HorizonUiState,
+    biometricAvailable: Boolean = false,
     onSaveProfile: (String, String) -> Unit,
     onSavePins: (String, String) -> Unit,
+    onEnableBiometric: (String) -> Unit = {},
+    onOpenHelp: () -> Unit = {},
+    onOpenAdvanced: () -> Unit = {},
     onLockNow: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -56,11 +64,20 @@ fun AccountSafetyDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Display Name") }, singleLine = true)
-                OutlinedTextField(value = handle, onValueChange = { handle = it }, label = { Text("Handle") }, singleLine = true)
+                OutlinedTextField(value = handle, onValueChange = { handle = it }, label = { Text("Username") }, singleLine = true)
                 OutlinedButton(onClick = { onSaveProfile(name, handle) }, modifier = Modifier.fillMaxWidth()) {
                     Text("Save Profile")
                 }
-                Text("Main PIN unlocks your account. Emergency Safety PIN wipes device data immediately and shows a harmless ledger.", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                if (biometricAvailable) {
+                    OutlinedButton(onClick = { onEnableBiometric(primaryPin) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Turn On Fingerprint Unlock")
+                    }
+                }
+                Text(
+                    "Set a simple Account PIN to lock SiON. The Extra Privacy PIN is optional — it hides your chats and opens a harmless screen if someone ever forces you to unlock.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = hc.muted
+                )
                 OutlinedTextField(
                     value = primaryPin,
                     onValueChange = { primaryPin = it },
@@ -71,7 +88,7 @@ fun AccountSafetyDialog(
                 OutlinedTextField(
                     value = duressPin,
                     onValueChange = { duressPin = it },
-                    label = { Text("Emergency Safety PIN") },
+                    label = { Text("Extra Privacy PIN (Optional)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true
                 )
@@ -83,14 +100,18 @@ fun AccountSafetyDialog(
                             duressPin = ""
                         },
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Save PINs")
-                    }
+                    ) { Text("Save Lock") }
                     Button(
                         onClick = onLockNow,
                         colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
                         modifier = Modifier.weight(1f)
                     ) { Text("Lock Now", color = Color.White) }
+                }
+                OutlinedButton(onClick = onOpenHelp, modifier = Modifier.fillMaxWidth()) {
+                    Text("How SiON Keeps You Safe")
+                }
+                OutlinedButton(onClick = onOpenAdvanced, modifier = Modifier.fillMaxWidth()) {
+                    Text("Sync, Backup & Advanced")
                 }
             }
         },
@@ -98,9 +119,16 @@ fun AccountSafetyDialog(
     )
 }
 
+/**
+ * Clean branded normal unlock screen (Fingerprint + PIN).
+ * `DecoyHouseholdLedgerScreen()` is strictly reserved for `VaultMode.DECOY_READ_ONLY`!
+ */
 @Composable
 fun PinLockScreen(
     errorBanner: String?,
+    biometricEnabled: Boolean = false,
+    onBiometricUnlock: () -> Unit = {},
+    onOpenHelp: () -> Unit = {},
     onUnlock: (String) -> Unit
 ) {
     val hc = LocalHorizonColors.current
@@ -110,14 +138,38 @@ fun PinLockScreen(
         verticalArrangement = Arrangement.Center
     ) {
         HorizonCard {
-            Text("Daily Household Ledger", style = MaterialTheme.typography.titleLarge, color = hc.text)
-            Text("Enter PIN to continue", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(hc.accent),
+                    contentAlignment = Alignment.Center
+                ) { Text("S", color = Color.White, fontWeight = FontWeight.ExtraBold) }
+                Column {
+                    Text("Unlock SiON", style = MaterialTheme.typography.titleLarge, color = hc.text, fontWeight = FontWeight.Bold)
+                    Text("Unlock SiON with a tap — no password to remember.", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                }
+            }
+            if (biometricEnabled) {
+                Button(
+                    onClick = onBiometricUnlock,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                    shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        HighContrastFingerprintBadge(modifier = Modifier.size(32.dp))
+                        Text("Unlock with Fingerprint", color = Color.White)
+                    }
+                }
+            }
             OutlinedTextField(
                 value = pin,
                 onValueChange = { pin = it },
                 modifier = Modifier.fillMaxWidth(),
                 visualTransformation = PasswordVisualTransformation(),
-                placeholder = { Text("PIN or passphrase") },
+                placeholder = { Text("Enter your PIN") },
                 singleLine = true,
                 shape = RoundedCornerShape(HorizonShapeTokens.inputDp.dp)
             )
@@ -130,12 +182,16 @@ fun PinLockScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
                 shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
             ) { Text("Unlock", color = Color.White) }
+            TextButton(onClick = onOpenHelp, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                Text("How does SiON keep my account safe?", color = hc.accent)
+            }
         }
     }
 }
 
 /**
- * Anti-coercion decoy screen: ZERO navigation tabs, ZERO hints of SiON.
+ * Extra Privacy Lock decoy screen (strictly shown ONLY after entering Extra Privacy PIN / `DECOY_READ_ONLY`).
+ * ZERO navigation tabs, ZERO hints of SiON.
  */
 @Composable
 fun DecoyHouseholdLedgerScreen() {

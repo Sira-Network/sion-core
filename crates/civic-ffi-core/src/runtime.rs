@@ -75,6 +75,7 @@ use civic_types::prelude::{
 use k256::schnorr::SigningKey;
 use rand_core::Rng;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -1457,6 +1458,7 @@ impl CivicClientRuntime {
         rng.fill_bytes(&mut zk_residency_trapdoor);
         rng.fill_bytes(&mut auth_tok_bytes);
         let auth_token = hex::encode(auth_tok_bytes);
+        auth_tok_bytes.zeroize();
         let auth_token_sha256 = hex::encode(Sha256::digest(auth_token.as_bytes()));
 
         let mut bundle = PrimarySecretsBundle {
@@ -1465,6 +1467,9 @@ impl CivicClientRuntime {
             cashu_wallet_seed,
             zk_residency_trapdoor,
         };
+        marmot_mls_seed.zeroize();
+        cashu_wallet_seed.zeroize();
+        zk_residency_trapdoor.zeroize();
         deal.device_share.write_into_duress_bundle(&mut bundle)?;
 
         let decoy_news = vec![
@@ -1527,6 +1532,220 @@ impl CivicClientRuntime {
         self.frostr_public_pkg = Some(deal.public_package);
         self.wallet = Some(wallet);
         Ok((npub_hex, deal.cloud_share, auth_token_sha256, enroll_sig_hex))
+    }
+
+    /// Splits an **existing** secret key (or freshly generated 12-word BIP-39 Backup Word Card)
+    /// into a remote-Guardian FROSTR vault while **preserving the exact same `npub`**.
+    /// `duress_pin` is optional: when omitted, a 32-byte CSPRNG sentinel protects the unused slot
+    /// so single-PIN / Fingerprint-first users aren't forced into a 2-PIN wall during onboarding.
+    pub fn provision_vault_from_secret(
+        &mut self,
+        existing_secret_hex: Option<&str>,
+        primary_pin: &str,
+        duress_pin: Option<&str>,
+        kdf_iterations: u32,
+    ) -> Result<(String, KeySharePackage, String, String, Option<String>), CivicFfiError> {
+        use civic_crypto_frostr::prelude::{
+            deal_hierarchical_frostr_keys_from_secret, derive_nostr_secret_from_words_12,
+            generate_recovery_words_12,
+        };
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let (mut secret_32, recovery_words_opt) = match existing_secret_hex {
+            Some(s) if !s.trim().is_empty() => {
+                let mut raw = hex::decode(s.trim())
+                    .map_err(|_| CivicFfiError::invalid_arg("invalid secret key hex"))?;
+                if raw.len() != 32 {
+                    raw.zeroize();
+                    return Err(CivicFfiError::invalid_arg("secret key must be 32 bytes"));
+                }
+                let mut arr = [0_u8; 32];
+                arr.copy_from_slice(&raw);
+                raw.zeroize();
+                (arr, None)
+            }
+            _ => {
+                let words = generate_recovery_words_12(&mut rng);
+                let arr = derive_nostr_secret_from_words_12(&words)?;
+                (arr, Some(words))
+            }
+        };
+        let deal = deal_hierarchical_frostr_keys_from_secret(&secret_32, &mut rng)?;
+        secret_32.zeroize();
+
+        let mut sentinel_bytes = [0_u8; 32];
+        let mut effective_duress: String = match duress_pin {
+            Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+            _ => {
+                rng.fill_bytes(&mut sentinel_bytes);
+                format!("__UNUSED_DURESS_{}", hex::encode(sentinel_bytes))
+            }
+        };
+        sentinel_bytes.zeroize();
+
+        let mut marmot_mls_seed = [0_u8; 32];
+        let mut cashu_wallet_seed = [0_u8; 32];
+        let mut zk_residency_trapdoor = [0_u8; 32];
+        let mut auth_tok_bytes = [0_u8; 32];
+        rng.fill_bytes(&mut marmot_mls_seed);
+        rng.fill_bytes(&mut cashu_wallet_seed);
+        rng.fill_bytes(&mut zk_residency_trapdoor);
+        rng.fill_bytes(&mut auth_tok_bytes);
+        let auth_token = hex::encode(auth_tok_bytes);
+        auth_tok_bytes.zeroize();
+        let auth_token_sha256 = hex::encode(Sha256::digest(auth_token.as_bytes()));
+
+        let mut bundle = PrimarySecretsBundle {
+            frostr_share_1: [0_u8; 32],
+            marmot_mls_seed,
+            cashu_wallet_seed,
+            zk_residency_trapdoor,
+        };
+        marmot_mls_seed.zeroize();
+        cashu_wallet_seed.zeroize();
+        zk_residency_trapdoor.zeroize();
+        deal.device_share.write_into_duress_bundle(&mut bundle)?;
+
+        let decoy_news = vec![
+            DecoyNewsItem {
+                item_id: "decoy-01".to_string(),
+                ward_id: self.ward_id.clone(),
+                headline: "Monthly Horticulture & Composting Drive".to_string(),
+                summary: "Free saplings distributed Saturday morning at Ward Park.".to_string(),
+                published_at_utc: 1_766_030_400,
+            },
+            DecoyNewsItem {
+                item_id: "decoy-02".to_string(),
+                ward_id: self.ward_id.clone(),
+                headline: "Library Reading Room Weekend Timings".to_string(),
+                summary: "Public reading hall open 8 AM to 8 PM.".to_string(),
+                published_at_utc: 1_766_034_000,
+            },
+        ];
+
+        let wallet = Nip60WalletState::from_duress_bundle(&bundle, vec![self.mint_url.clone()])?;
+        let mut updated_manifest = self.governor.manifest().clone();
+        updated_manifest.nutzap_p2pk_pubkey = wallet.nutzap_p2pk_pubkey_hex().to_string();
+        self.governor.update_citizen_manifest(updated_manifest)?;
+
+        let mut vault = DualVaultStore::create_with_iterations(
+            primary_pin,
+            &effective_duress,
+            kdf_iterations,
+            bundle,
+            decoy_news,
+        )?;
+        effective_duress.zeroize();
+        vault.set_guardian_auth_token(Some(auth_token))?;
+
+        let npub_hex = hex::encode(deal.public_package.group_xonly_pubkey);
+        let enroll_msg: [u8; 32] = {
+            let mut h = Sha256::new();
+            h.update(b"SION-GUARDIAN-ENROLL-V1|");
+            h.update(npub_hex.as_bytes());
+            h.update(b"|");
+            h.update(auth_token_sha256.as_bytes());
+            h.finalize().into()
+        };
+        let (n1, c1) = frost_round1_commit(&mut rng, &deal.device_share)?;
+        let (n2, c2) = frost_round1_commit(&mut rng, &deal.cloud_share)?;
+        let mut comms = BTreeMap::new();
+        comms.insert(c1.participant, c1);
+        comms.insert(c2.participant, c2);
+        let pkg = SigningPackage {
+            group_xonly_pubkey: deal.public_package.group_xonly_pubkey,
+            message: enroll_msg.to_vec(),
+            commitments: comms,
+        };
+        let p1 = frost_round2_sign(&deal.device_share, n1, &pkg)?;
+        let p2 = frost_round2_sign(&deal.cloud_share, n2, &pkg)?;
+        let enroll_sig = aggregate_bip340_signature(&pkg, &deal.public_package, &[p1, p2])?;
+        let enroll_sig_hex = hex::encode(enroll_sig);
+
+        self.vault = Some(vault);
+        self.frostr_cloud_share_cache = None;
+        self.frostr_public_pkg = Some(deal.public_package);
+        self.wallet = Some(wallet);
+        Ok((
+            npub_hex,
+            deal.cloud_share,
+            auth_token_sha256,
+            enroll_sig_hex,
+            recovery_words_opt,
+        ))
+    }
+
+    /// Generates a fresh 12-word BIP-39 Backup Word Card and derives its Nostr secret/npub.
+    pub fn generate_recovery_words_and_secret(&self) -> Result<(String, String, String), CivicFfiError> {
+        use civic_crypto_frostr::prelude::{
+            derive_nostr_secret_from_words_12, generate_recovery_words_12,
+        };
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let words = generate_recovery_words_12(&mut rng);
+        let mut sk = derive_nostr_secret_from_words_12(&words)?;
+        let npub_hex = crate::nostr_event::xonly_pubkey_hex_from_secret(&sk)?;
+        let sk_hex = hex::encode(sk);
+        sk.zeroize();
+        Ok((words, sk_hex, npub_hex))
+    }
+
+    /// Validates a 12-word BIP-39 Backup Word Card and derives its Nostr secret/npub.
+    pub fn restore_secret_from_words(&self, words: &str) -> Result<(String, String), CivicFfiError> {
+        use civic_crypto_frostr::prelude::derive_nostr_secret_from_words_12;
+        let mut sk = derive_nostr_secret_from_words_12(words)?;
+        let npub_hex = crate::nostr_event::xonly_pubkey_hex_from_secret(&sk)?;
+        let sk_hex = hex::encode(sk);
+        sk.zeroize();
+        Ok((sk_hex, npub_hex))
+    }
+
+    /// Produces a client-side `zkLogin` statement proof envelope matching `circuits/zk_login_oidc`.
+    /// Notice: raw OIDC `sub` and email NEVER leave the device!
+    pub fn build_zklogin_proof_json(
+        &self,
+        issuer: &str,
+        audience: &str,
+        subject_sub: &str,
+        user_privacy_salt_hex: &str,
+        kid: &str,
+        jwk_modulus_sha256_hex: &str,
+        ephemeral_session_pubkey_hex: &str,
+        max_epoch_utc: i64,
+    ) -> Result<String, CivicFfiError> {
+        use civic_crypto_frostr::prelude::{produce_deterministic_zklogin_proof, ZkLoginWitness};
+        let salt_vec = hex::decode(user_privacy_salt_hex.trim())
+            .map_err(|_| CivicFfiError::invalid_arg("invalid privacy salt hex"))?;
+        let jwk_vec = hex::decode(jwk_modulus_sha256_hex.trim())
+            .map_err(|_| CivicFfiError::invalid_arg("invalid jwk modulus digest hex"))?;
+        let eph_vec = hex::decode(ephemeral_session_pubkey_hex.trim())
+            .map_err(|_| CivicFfiError::invalid_arg("invalid ephemeral session pubkey hex"))?;
+        if salt_vec.len() != 32 || jwk_vec.len() != 32 || eph_vec.len() != 32 {
+            return Err(CivicFfiError::invalid_arg("salt, jwk digest, and ephemeral pubkey must be 32 bytes"));
+        }
+        let mut user_privacy_salt = [0_u8; 32];
+        let mut jwk_modulus_sha256 = [0_u8; 32];
+        let mut ephemeral_session_pubkey = [0_u8; 32];
+        user_privacy_salt.copy_from_slice(&salt_vec);
+        jwk_modulus_sha256.copy_from_slice(&jwk_vec);
+        ephemeral_session_pubkey.copy_from_slice(&eph_vec);
+
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut jwt_nonce_randomness = [0_u8; 16];
+        rng.fill_bytes(&mut jwt_nonce_randomness);
+        let witness = ZkLoginWitness {
+            issuer: issuer.trim().to_string(),
+            audience: audience.trim().to_string(),
+            subject_sub: subject_sub.trim().to_string(),
+            user_privacy_salt,
+            jwt_nonce_randomness,
+            jwk_modulus_sha256,
+            kid: kid.trim().to_string(),
+        };
+        let proof = produce_deterministic_zklogin_proof(
+            &witness,
+            ephemeral_session_pubkey,
+            max_epoch_utc,
+        )?;
+        serde_json::to_string(&proof).map_err(|e| CivicFfiError::invalid_arg(e.to_string()))
     }
 
     /// Reads `(npub_xonly_hex, guardian_auth_token)` strictly while unlocked in `PrimaryCitizen` mode.

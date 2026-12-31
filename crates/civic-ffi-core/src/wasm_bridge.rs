@@ -294,6 +294,32 @@ pub enum WebRpcCommand {
         tool_name: String,
         params: Value,
     },
+    ProvisionVaultFromSecret {
+        #[serde(default)]
+        existing_secret_hex: Option<String>,
+        primary_pin: String,
+        #[serde(default)]
+        duress_pin: Option<String>,
+    },
+    GenerateRecoveryWords,
+    RestoreFromRecoveryWords {
+        words: String,
+    },
+    SignHandleClaim {
+        secret_hex: String,
+        handle: String,
+        ts_utc: i64,
+    },
+    BuildZkLoginProof {
+        issuer: String,
+        audience: String,
+        subject_sub: String,
+        user_privacy_salt_hex: String,
+        kid: String,
+        jwk_modulus_sha256_hex: String,
+        ephemeral_session_pubkey_hex: String,
+        max_epoch_utc: i64,
+    },
     SiraVerifyDosGate {
         event_id_hex: String,
         min_pow_bits: u32,
@@ -739,6 +765,100 @@ pub fn dispatch_runtime_json_command(
                 "auth_token_sha256": auth_token_sha256,
                 "enroll_sig_hex": enroll_sig_hex,
             })
+        }
+        WebRpcCommand::ProvisionVaultFromSecret {
+            existing_secret_hex,
+            primary_pin,
+            duress_pin,
+        } => {
+            let (npub_hex, cloud_share, auth_token_sha256, enroll_sig_hex, recovery_words_12) =
+                runtime.provision_vault_from_secret(
+                    existing_secret_hex.as_deref(),
+                    &primary_pin,
+                    duress_pin.as_deref(),
+                    crate::runtime::PRODUCTION_VAULT_KDF_ITERATIONS,
+                )?;
+            json!({
+                "npub_xonly_hex": npub_hex,
+                "cloud_share": cloud_share,
+                "auth_token_sha256": auth_token_sha256,
+                "enroll_sig_hex": enroll_sig_hex,
+                "recovery_words_12": recovery_words_12,
+            })
+        }
+        WebRpcCommand::GenerateRecoveryWords => {
+            let (words, secret_hex, npub_hex) = runtime.generate_recovery_words_and_secret()?;
+            json!({
+                "words": words,
+                "secret_hex": secret_hex,
+                "npub_xonly_hex": npub_hex,
+            })
+        }
+        WebRpcCommand::RestoreFromRecoveryWords { words } => {
+            let (secret_hex, npub_hex) = runtime.restore_secret_from_words(&words)?;
+            json!({
+                "secret_hex": secret_hex,
+                "npub_xonly_hex": npub_hex,
+            })
+        }
+        WebRpcCommand::SignHandleClaim {
+            secret_hex,
+            handle,
+            ts_utc,
+        } => {
+            use sha2::{Digest, Sha256};
+            use zeroize::Zeroize;
+            let raw = hex::decode(secret_hex.trim())
+                .map_err(|_| CivicFfiError::invalid_arg("invalid secret_hex"))?;
+            if raw.len() != 32 {
+                return Err(CivicFfiError::invalid_arg("secret_hex must be 32 bytes"));
+            }
+            let mut sk = [0_u8; 32];
+            sk.copy_from_slice(&raw);
+            let norm_h = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+            let npub_hex = crate::nostr_event::xonly_pubkey_hex_from_secret(&sk)?;
+            let digest: [u8; 32] = {
+                let mut h = Sha256::new();
+                h.update(b"SION-HANDLE-CLAIM-V1|");
+                h.update(norm_h.as_bytes());
+                h.update(b"|");
+                h.update(npub_hex.as_bytes());
+                h.update(b"|");
+                h.update(ts_utc.to_be_bytes());
+                h.finalize().into()
+            };
+            let sig_hex = crate::nostr_event::sign_bip340_digest_hex(&sk, &digest)?;
+            sk.zeroize();
+            json!({
+                "handle": norm_h,
+                "npub_hex": npub_hex,
+                "ts_utc": ts_utc,
+                "sig_hex": sig_hex,
+            })
+        }
+        WebRpcCommand::BuildZkLoginProof {
+            issuer,
+            audience,
+            subject_sub,
+            user_privacy_salt_hex,
+            kid,
+            jwk_modulus_sha256_hex,
+            ephemeral_session_pubkey_hex,
+            max_epoch_utc,
+        } => {
+            let proof_json = runtime.build_zklogin_proof_json(
+                &issuer,
+                &audience,
+                &subject_sub,
+                &user_privacy_salt_hex,
+                &kid,
+                &jwk_modulus_sha256_hex,
+                &ephemeral_session_pubkey_hex,
+                max_epoch_utc,
+            )?;
+            let proof_val: Value = serde_json::from_str(&proof_json)
+                .map_err(|e| CivicFfiError::invalid_arg(e.to_string()))?;
+            json!({ "proof": proof_val })
         }
         WebRpcCommand::GetGuardianAuthToken => {
             let (npub_hex, auth_token) = runtime.get_guardian_auth_token()?;

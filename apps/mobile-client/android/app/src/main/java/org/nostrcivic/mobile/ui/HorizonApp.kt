@@ -28,7 +28,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,12 +44,15 @@ import org.nostrcivic.mobile.state.PhotoAttachment
 import org.nostrcivic.mobile.state.SionHorizonController
 import org.nostrcivic.mobile.state.VaultMode
 import org.nostrcivic.mobile.ui.screens.AccountSafetyDialog
+import org.nostrcivic.mobile.ui.screens.AdvancedSyncDialog
 import org.nostrcivic.mobile.ui.screens.AppsHubScreen
 import org.nostrcivic.mobile.ui.screens.BazaarScreen
 import org.nostrcivic.mobile.ui.screens.CivicFixScreen
 import org.nostrcivic.mobile.ui.screens.DecoyHouseholdLedgerScreen
 import org.nostrcivic.mobile.ui.screens.ExploreScreen
 import org.nostrcivic.mobile.ui.screens.FeedScreen
+import org.nostrcivic.mobile.ui.screens.HelpCenterDialog
+import org.nostrcivic.mobile.ui.screens.OnboardingWizardScreen
 import org.nostrcivic.mobile.ui.screens.PhoneNodeScreen
 import org.nostrcivic.mobile.ui.screens.PinLockScreen
 import org.nostrcivic.mobile.ui.screens.PollsScreen
@@ -60,6 +65,10 @@ fun HorizonApp(
     controller: SionHorizonController,
     diskTierLabel: String = "",
     edgeGalleryInstalled: Boolean = false,
+    biometricAvailable: Boolean = false,
+    onBiometricEnroll: (String, (Boolean) -> Unit) -> Unit = { _, cb -> cb(false) },
+    onBiometricUnlock: ((String?) -> Unit) -> Unit = { it(null) },
+    onPrivateGoogleClick: () -> Unit = { controller.notifyPrivateGooglePending() },
     onOpenOrGetEdgeGallery: () -> Unit = {},
     onTakeCameraPhoto: ((PhotoAttachment) -> Unit) -> Unit,
     onPickGalleryPhoto: ((PhotoAttachment) -> Unit) -> Unit,
@@ -78,11 +87,72 @@ fun HorizonApp(
 
         when (state.vaultMode) {
             VaultMode.DECOY_READ_ONLY -> DecoyHouseholdLedgerScreen()
-            VaultMode.LOCKED -> PinLockScreen(
-                errorBanner = state.errorBanner,
-                onUnlock = controller::unlockWithPin
-            )
+            VaultMode.LOCKED -> {
+                PinLockScreen(
+                    errorBanner = state.errorBanner,
+                    biometricEnabled = state.biometricEnabled && biometricAvailable,
+                    onBiometricUnlock = {
+                        onBiometricUnlock { decryptedPin ->
+                            if (!decryptedPin.isNullOrEmpty()) {
+                                // Always unlock through Rust Argon2id + lockout + clock-rollback + duress wipe!
+                                controller.unlockWithPin(decryptedPin)
+                            }
+                        }
+                    },
+                    onOpenHelp = { controller.setHelpDialogVisible(true) },
+                    onUnlock = controller::unlockWithPin
+                )
+                if (state.showHelpDialog) {
+                    HelpCenterDialog(onDismiss = { controller.setHelpDialogVisible(false) })
+                }
+            }
             VaultMode.UNLOCKED -> {
+                if (!state.onboardingComplete) {
+                    val uiScope = rememberCoroutineScope()
+                    OnboardingWizardScreen(
+                        state = state,
+                        spec = spec,
+                        biometricAvailable = biometricAvailable,
+                        onSelectLanguage = controller::setLanguage,
+                        onToggleEasyView = controller::toggleEasyView,
+                        onCheckHandle = controller::checkHandleAvailability,
+                        onSaveNameAndHandle = controller::saveOnboardingNameAndHandle,
+                        onEnableBiometric = { pinForWrap, onDone ->
+                            onBiometricEnroll(pinForWrap) { ok ->
+                                if (ok) {
+                                    controller.enableBiometric { uiScope.launch { onDone() } }
+                                }
+                            }
+                        },
+                        onSaveSinglePin = { pin, onDone ->
+                            controller.saveSinglePin(pin) { uiScope.launch { onDone() } }
+                        },
+                        onRequestBackupWords = controller::requestBackupWords,
+                        onRestoreWords = { words, onDone ->
+                            controller.restoreFromWords(words) { uiScope.launch { onDone() } }
+                        },
+                        onOpenHelp = { controller.setHelpDialogVisible(true) },
+                        onOpenAdvanced = { controller.setAdvancedDialogVisible(true) },
+                        onOpenExtraLock = {
+                            controller.finishOnboarding()
+                            controller.setAccountDialogVisible(true)
+                        },
+                        onPrivateGoogleClick = onPrivateGoogleClick,
+                        onFinish = controller::finishOnboarding
+                    )
+                    if (state.showHelpDialog) {
+                        HelpCenterDialog(onDismiss = { controller.setHelpDialogVisible(false) })
+                    }
+                    if (state.showAdvancedDialog) {
+                        AdvancedSyncDialog(
+                            state = state,
+                            onConnectBunker = controller::connectBunker,
+                            onPrivateGoogleClick = onPrivateGoogleClick,
+                            onDismiss = { controller.setAdvancedDialogVisible(false) }
+                        )
+                    }
+                    return@HorizonTheme
+                }
                 var langMenuOpen by remember { mutableStateOf(false) }
 
                 Column(
@@ -372,10 +442,33 @@ fun HorizonApp(
                 if (state.showAccountDialog) {
                     AccountSafetyDialog(
                         state = state,
+                        biometricAvailable = biometricAvailable,
                         onSaveProfile = controller::saveProfile,
-                        onSavePins = controller::savePins,
+                        onSavePins = { primary, duress -> controller.savePins(primary, duress) },
+                        onEnableBiometric = { pin ->
+                            if (pin.length < 4) {
+                                controller.saveSinglePin("") // triggers plain-English PIN validation error
+                            } else {
+                                onBiometricEnroll(pin) { ok ->
+                                    if (ok) controller.enableBiometric()
+                                }
+                            }
+                        },
+                        onOpenHelp = { controller.setHelpDialogVisible(true) },
+                        onOpenAdvanced = { controller.setAdvancedDialogVisible(true) },
                         onLockNow = controller::lockScreen,
                         onDismiss = { controller.setAccountDialogVisible(false) }
+                    )
+                }
+                if (state.showHelpDialog) {
+                    HelpCenterDialog(onDismiss = { controller.setHelpDialogVisible(false) })
+                }
+                if (state.showAdvancedDialog) {
+                    AdvancedSyncDialog(
+                        state = state,
+                        onConnectBunker = controller::connectBunker,
+                        onPrivateGoogleClick = onPrivateGoogleClick,
+                        onDismiss = { controller.setAdvancedDialogVisible(false) }
                     )
                 }
             }

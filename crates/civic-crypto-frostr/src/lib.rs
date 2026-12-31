@@ -13,6 +13,7 @@
 
 pub mod errors;
 pub mod frost_bip340;
+pub mod mnemonic;
 pub mod nip44_v2;
 pub mod nip46_guardian_rpc;
 pub mod voter_qr_residency;
@@ -23,11 +24,15 @@ pub mod zk_unlinkable_v3;
 pub mod prelude {
     pub use crate::errors::FrostrCryptoError;
     pub use crate::frost_bip340::{
-        aggregate_bip340_signature, deal_hierarchical_frostr_keys, frost_round1_commit,
-        frost_round2_sign, proactive_refresh_guardian_shares, verify_bip340_raw,
-        verify_partial_share, HierarchicalKeyDeal, KeySharePackage, NonceCommitment,
-        PartialSignatureShare, ParticipantId, PublicVerificationPackage, SigningNoncePair,
-        SigningPackage,
+        aggregate_bip340_signature, deal_hierarchical_frostr_keys,
+        deal_hierarchical_frostr_keys_from_secret, frost_round1_commit, frost_round2_sign,
+        proactive_refresh_guardian_shares, verify_bip340_raw, verify_partial_share,
+        HierarchicalKeyDeal, KeySharePackage, NonceCommitment, PartialSignatureShare,
+        ParticipantId, PublicVerificationPackage, SigningNoncePair, SigningPackage,
+    };
+    pub use crate::mnemonic::{
+        derive_nostr_secret_from_words_12, entropy_16_to_words, generate_recovery_words_12,
+        words_12_to_entropy,
     };
     pub use crate::nip44_v2::{
         nip44_conversation_key, nip44_decrypt, nip44_decrypt_with_conv_key, nip44_encrypt,

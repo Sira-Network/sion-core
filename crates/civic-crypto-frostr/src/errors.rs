@@ -28,6 +28,9 @@ pub enum FrostrCryptoError {
     #[error("offline electoral residency credential invalid: {0}")]
     InvalidElectoralCredential(String),
 
+    #[error("backup word phrase invalid: {0}")]
+    InvalidMnemonic(String),
+
     #[error("ZK-Residency Merkle or nullifier proof verification failed: {0}")]
     ZkResidencyVerificationFailed(String),
 

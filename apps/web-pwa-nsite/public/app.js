@@ -30,6 +30,14 @@ import {
   validateRelayUrl,
 } from "./pwa_hardware.js";
 import { HORIZON_MODULES } from "./horizon_spec.js";
+import {
+  HELP_ARTICLES,
+  decryptQrPairingPayload,
+  encryptQrPairingPayload,
+  suggestHandlesLocal,
+  validateBunkerUri,
+  validateHandleLocal,
+} from "./onboarding_v2.js";
 
 const MAX_WEBP_BUDGET_BYTES = 22 * 1024;
 const MAX_VOICE_B64_CHARS = 32 * 1024;
@@ -3754,33 +3762,39 @@ function mountBrowserUi() {
         return;
       }
       $("decoy-shell").hidden = true;
+      if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
       $("app-shell").hidden = false;
       $("decoy-error").hidden = true;
+      if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
       if (!relay.ws && !relay.wiped) relay.connect();
     } catch {
       $("decoy-error").hidden = false;
+      if ($("normal-lock-error")) $("normal-lock-error").hidden = false;
     }
   });
 
-  $("btn-save-pins")?.addEventListener("click", async () => {
-    const p1 = $("pin-primary")?.value.trim() || "";
-    const p2 = $("pin-duress")?.value.trim() || "";
+  let pendingRestoreSecretHex = "";
+
+  async function saveVaultPinsFromValues(p1, p2) {
     if (p1.length < 4) {
       showToast("Main PIN or passphrase must be at least 4 characters");
-      return;
+      return false;
     }
     if (p2 && p2 === p1) {
-      showToast("Emergency PIN must differ from Main PIN");
-      return;
+      showToast("Extra Privacy PIN must differ from Account PIN");
+      return false;
     }
     if (engine) {
-      if (!p2) {
-        showToast("Please also set an emergency PIN");
-        return;
-      }
       try {
+        // Use restored secret if present; otherwise let Rust mint a matching 12-word phrase + split vault.
+        const existingSk = pendingRestoreSecretHex || profile.secretKeyHex || null;
         const remote = await Promise.resolve(
-          engineCall({ op: "provision_vault_remote", primary_pin: p1, duress_pin: p2 })
+          engineCall({
+            op: "provision_vault_from_secret",
+            existing_secret_hex: existingSk,
+            primary_pin: p1,
+            duress_pin: p2 || null,
+          })
         );
         await guardianPost("enroll", {
           npub_hex: remote.npub_xonly_hex,
@@ -3791,32 +3805,46 @@ function mountBrowserUi() {
         guardianEnrolled = true;
         saveJsonStorage("guardian_enrolled", true);
         saveJsonStorage("guardian_npub", remote.npub_xonly_hex);
-        // Scrub plaintext secretKeyHex from BOTH persisted profile AND live memory once split vault is active
+        if (remote.recovery_words_12) {
+          sessionStorage.setItem("sion_last_recovery_words", remote.recovery_words_12);
+        }
+        // Scrub plaintext secrets from BOTH persisted profile AND live memory once split vault is active
+        pendingRestoreSecretHex = "";
         profile.secretKeyHex = "";
         profile.pubkeyHex = remote.npub_xonly_hex;
         const safeProfile = { pubkeyHex: remote.npub_xonly_hex, name: profile.name, handle: profile.handle };
         saveJsonStorage("profile", safeProfile);
         persistVaultSnapshot();
         updateGuardianBadge();
+        return true;
       } catch (e) {
         guardianEnrolled = false;
         saveJsonStorage("guardian_enrolled", false);
-        showToast("Guardian enrollment failed — vault NOT downgraded silently: " + errText(e));
-        return;
+        showToast("Backup setup failed — lock NOT downgraded silently: " + errText(e));
+        return false;
       }
     } else {
       const enc = new TextEncoder();
       pinVault.primaryHash = sha256Hex(enc.encode(p1));
       pinVault.duressHash = p2 ? sha256Hex(enc.encode(p2)) : "";
       saveJsonStorage("pins", pinVault);
+      return true;
     }
+  }
+
+  $("btn-save-pins")?.addEventListener("click", async () => {
+    const p1 = $("pin-primary")?.value.trim() || "";
+    const p2 = $("pin-duress")?.value.trim() || "";
+    const ok = await saveVaultPinsFromValues(p1, p2);
+    if (!ok) return;
     $("pin-primary").value = "";
     $("pin-duress").value = "";
     if ($("pin-strength-label")) $("pin-strength-label").textContent = "";
-    showToast(guardianEnrolled ? "Saved — 2nd key share moved to Guardian server" : "Safety PINs saved");
+    showToast("Lock saved securely");
   });
 
   $("btn-lock-app")?.addEventListener("click", () => {
+    sessionStorage.removeItem("sion_last_recovery_words");
     leaveAudioRoom();
     wakeLock.disable().catch(() => null);
     radioBridge.disconnect().catch(() => null);
@@ -3827,14 +3855,21 @@ function mountBrowserUi() {
     }
     if ($("toggle-wake-lock")) $("toggle-wake-lock").checked = false;
     $("vault-dialog")?.close();
-    $("decoy-error").hidden = true;
-    $("unlock-pin-input").value = "";
+    if ($("decoy-shell")) $("decoy-shell").hidden = true;
+    if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
+    if ($("normal-unlock-pin")) $("normal-unlock-pin").value = "";
     $("app-shell").hidden = true;
-    $("decoy-shell").hidden = false;
+    if ($("sion-lock-shell")) {
+      $("sion-lock-shell").hidden = false;
+      if ($("btn-normal-unlock-bio")) {
+        $("btn-normal-unlock-bio").hidden = !loadJsonStorage("passkey_cred_id", "");
+      }
+    } else {
+      $("decoy-shell").hidden = false;
+    }
   });
 
-  $("btn-unlock-pin")?.addEventListener("click", async () => {
-    const entered = $("unlock-pin-input")?.value.trim() || "";
+  async function performPinUnlock(entered) {
     if (engine && loadJsonStorage("vault_snapshot", "")) {
       try {
         const st = engineCall({ op: "unlock_vault", pin: entered });
@@ -3850,40 +3885,61 @@ function mountBrowserUi() {
           saveJsonStorage("guardian_enrolled", false);
           triggerDuressCleanup();
           updateGuardianBadge();
-          $("unlock-pin-input").value = "";
-          $("decoy-error").hidden = true;
-          return;
+          if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+          if ($("app-shell")) $("app-shell").hidden = true;
+          if ($("decoy-shell")) $("decoy-shell").hidden = false;
+          if ($("unlock-pin-input")) $("unlock-pin-input").value = "";
+          if ($("normal-unlock-pin")) $("normal-unlock-pin").value = "";
+          if ($("decoy-error")) $("decoy-error").hidden = true;
+          if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
+          return "DECOY";
         }
         if (st.active_npub_xonly_hex) saveJsonStorage("guardian_npub", st.active_npub_xonly_hex);
-        $("decoy-shell").hidden = true;
+        if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+        if ($("decoy-shell")) $("decoy-shell").hidden = true;
         $("app-shell").hidden = false;
-        $("decoy-error").hidden = true;
+        if ($("decoy-error")) $("decoy-error").hidden = true;
+        if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
+        if ($("unlock-pin-input")) $("unlock-pin-input").value = "";
+        if ($("normal-unlock-pin")) $("normal-unlock-pin").value = "";
         if (!relay.ws && !relay.wiped) relay.connect();
+        return "PRIMARY";
       } catch {
-        $("decoy-error").hidden = false;
+        return "ERROR";
       }
-      return;
     }
     if (loadJsonStorage("vault_snapshot", "") && !engine) {
       showToast("Security engine still loading — please retry unlock shortly.");
-      $("decoy-error").hidden = false;
-      return;
+      return "ERROR";
     }
     const h = sha256Hex(new TextEncoder().encode(entered));
     if (pinVault.duressHash && h === pinVault.duressHash) {
       triggerDuressCleanup();
-      $("unlock-pin-input").value = "";
-      $("decoy-error").hidden = true;
-      return;
+      if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+      if ($("app-shell")) $("app-shell").hidden = true;
+      if ($("decoy-shell")) $("decoy-shell").hidden = false;
+      if ($("unlock-pin-input")) $("unlock-pin-input").value = "";
+      if ($("normal-unlock-pin")) $("normal-unlock-pin").value = "";
+      if ($("decoy-error")) $("decoy-error").hidden = true;
+      if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
+      return "DECOY";
     }
     if (pinVault.primaryHash && h === pinVault.primaryHash) {
-      $("decoy-shell").hidden = true;
+      if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+      if ($("decoy-shell")) $("decoy-shell").hidden = true;
       $("app-shell").hidden = false;
-      $("decoy-error").hidden = true;
+      if ($("decoy-error")) $("decoy-error").hidden = true;
+      if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
       if (!relay.ws && !relay.wiped) relay.connect();
-      return;
+      return "PRIMARY";
     }
-    $("decoy-error").hidden = false;
+    return "ERROR";
+  }
+
+  $("btn-unlock-pin")?.addEventListener("click", async () => {
+    const entered = $("unlock-pin-input")?.value.trim() || "";
+    const outcome = await performPinUnlock(entered);
+    if (outcome === "ERROR" && $("decoy-error")) $("decoy-error").hidden = false;
   });
 
   async function collectRealDeviceTelemetry() {
@@ -4626,10 +4682,13 @@ function mountBrowserUi() {
       "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
       "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault",
       "guardian_npub", "guardian_enrolled", "vault_snapshot",
+      "onboarding_v2_done", "nip46_bunker", "use_nip07",
       "liked", "reposted", "repostEventIds", "myReactionEventIds", "node_limits", "alert_prefs", "pollVotes", "credits", "contrib", "p2p_code", "prefs",
     ]) {
       localStorage.removeItem(STORAGE_PREFIX + k);
     }
+    sessionStorage.removeItem("sion_last_recovery_words");
+    pendingRestoreSecretHex = "";
     localStorage.removeItem(OUTBOX_STORAGE_KEY);
     localStorage.removeItem("sion_sira_node_roles_v1");
     localStorage.removeItem("sion_age_tier_v1");
@@ -4826,9 +4885,16 @@ function mountBrowserUi() {
 
   // Boot UI (fail-closed: boot locked whenever vault snapshot or primaryHash exists)
   const hasLockVault = Boolean(loadJsonStorage("vault_snapshot", "") || pinVault.primaryHash);
-  if (hasLockVault && $("app-shell") && $("decoy-shell")) {
+  if (hasLockVault && $("app-shell")) {
     $("app-shell").hidden = true;
-    $("decoy-shell").hidden = false;
+    if ($("sion-lock-shell")) {
+      $("sion-lock-shell").hidden = false;
+      if ($("btn-normal-unlock-bio")) {
+        $("btn-normal-unlock-bio").hidden = !loadJsonStorage("passkey_cred_id", "");
+      }
+    } else if ($("decoy-shell")) {
+      $("decoy-shell").hidden = false;
+    }
   }
   const PRESETS = {
     optimal: { gb: 5, hrs: 6, temp: 370, bat: 30 },
@@ -4887,6 +4953,409 @@ function mountBrowserUi() {
     updateEarningsAdvisorUi();
   }
 
+  // Wave 2: Onboarding v2, Help Center, Branded Lock & Advanced Signers
+  function renderHelpCenter() {
+    const box = $("help-articles-container");
+    if (!box) return;
+    box.textContent = "";
+    HELP_ARTICLES.forEach((a, idx) => {
+      const details = document.createElement("details");
+      details.className = "help-article";
+      if (idx === 0) details.open = true;
+      const summary = document.createElement("summary");
+      summary.textContent = a.title;
+      const p = document.createElement("p");
+      p.textContent = a.body;
+      details.appendChild(summary);
+      details.appendChild(p);
+      box.appendChild(details);
+    });
+  }
+
+  function openHelpCenter() {
+    renderHelpCenter();
+    $("help-dialog")?.showModal?.();
+  }
+
+  function showOnboardingStep(stepId) {
+    for (const id of ["onb-step-1", "onb-step-2", "onb-step-3", "onb-step-4", "onb-restore-words", "onb-restore-qr"]) {
+      const el = $(id);
+      if (el) el.hidden = id !== stepId;
+    }
+  }
+
+  function wireOnboardingV2() {
+    const dlg = $("onboarding-dialog");
+    if (!dlg) return;
+    const onbLang = $("onb-lang-select");
+    if (onbLang) {
+      onbLang.textContent = "";
+      for (const l of LANGUAGES) {
+        const opt = document.createElement("option");
+        opt.value = l.code;
+        opt.textContent = `${l.nativeName} (${l.name})`;
+        onbLang.appendChild(opt);
+      }
+      onbLang.value = prefs.lang || "en-IN";
+      onbLang.addEventListener("change", () => applyLanguage(onbLang.value));
+    }
+
+    $("onb-btn-bigtext")?.addEventListener("click", () => $("btn-easy-view")?.click());
+    $("onb-open-help")?.addEventListener("click", openHelpCenter);
+    $("btn-normal-lock-help")?.addEventListener("click", openHelpCenter);
+    $("btn-open-help-from-acct")?.addEventListener("click", () => { $("vault-dialog")?.close(); openHelpCenter(); });
+    $("btn-close-help")?.addEventListener("click", () => $("help-dialog")?.close());
+    $("btn-close-advanced")?.addEventListener("click", () => $("advanced-dialog")?.close());
+    $("btn-open-advanced")?.addEventListener("click", () => {
+      $("vault-dialog")?.close();
+      const share = $("adv-share-handle");
+      if (share) {
+        const h = (profile.handle || "member").replace(/^@+/, "");
+        share.textContent = `${h}@siranetwork.org`;
+      }
+      $("advanced-dialog")?.showModal?.();
+    });
+
+    // Branded normal unlock awaits real Argon2id vault unlock (only Extra Privacy PIN shows decoy!)
+    $("btn-normal-unlock-bio")?.addEventListener("click", () => $("btn-unlock-passkey")?.click());
+    $("btn-normal-unlock-pin")?.addEventListener("click", async () => {
+      const val = $("normal-unlock-pin")?.value.trim() || "";
+      const outcome = await performPinUnlock(val);
+      if (outcome === "ERROR" && $("normal-lock-error")) {
+        $("normal-lock-error").hidden = false;
+      }
+    });
+
+    // Existing account options
+    $("onb-start-fresh")?.addEventListener("click", () => showOnboardingStep("onb-step-2"));
+    $("onb-toggle-existing")?.addEventListener("click", () => {
+      const s = $("onb-existing-sheet");
+      if (s) s.hidden = !s.hidden;
+    });
+    $("onb-back-1")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
+    $("onb-opt-words")?.addEventListener("click", () => showOnboardingStep("onb-restore-words"));
+    $("onb-restore-back")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
+    $("onb-opt-qr")?.addEventListener("click", () => showOnboardingStep("onb-restore-qr"));
+    $("onb-pair-back")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
+    $("onb-opt-google")?.addEventListener("click", () => {
+      showToast("Private Google Sign-In activates once the server OAuth Client ID is set.");
+    });
+    $("btn-adv-google-zk")?.addEventListener("click", () => {
+      showToast("Private Google Sign-In activates once SION_OIDC_GOOGLE_CLIENT_ID is configured on the server.");
+    });
+
+    // Live handle check + 1-tap suggestions (zero @siranetwork.org clutter!)
+    let checkTimer = null;
+    const renderSuggestions = (list) => {
+      const box = $("onb-handle-suggestions");
+      if (!box) return;
+      box.textContent = "";
+      if (!list || list.length === 0) {
+        box.hidden = true;
+        return;
+      }
+      box.hidden = false;
+      for (const s of list) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-back-pill";
+        b.textContent = `@${s}`;
+        b.addEventListener("click", () => {
+          if ($("onb-handle-input")) $("onb-handle-input").value = s;
+          triggerHandleCheck(s);
+        });
+        box.appendChild(b);
+      }
+    };
+    const triggerHandleCheck = async (raw) => {
+      const st = $("onb-handle-status");
+      const local = validateHandleLocal(raw);
+      if (!local.ok) {
+        if (st) st.textContent = local.reason;
+        renderSuggestions(suggestHandlesLocal(raw));
+        return;
+      }
+      if (st) st.textContent = "Checking availability…";
+      try {
+        const resp = await fetch(`/api/guardian/handles/check?name=${encodeURIComponent(local.handle)}`);
+        if (!resp.ok) throw new Error("check unavailable");
+        const j = await resp.json();
+        if (j.available) {
+          if (st) st.textContent = `✓ @${local.handle} is available`;
+          renderSuggestions([]);
+        } else {
+          if (st) st.textContent = j.reason || `@${local.handle} is taken — tap one that's open:`;
+          renderSuggestions(j.suggestions || suggestHandlesLocal(local.handle));
+        }
+      } catch {
+        if (st) st.textContent = "Could not check availability right now — we'll verify when you save.";
+        renderSuggestions([]);
+      }
+    };
+    $("onb-handle-input")?.addEventListener("input", (e) => {
+      clearTimeout(checkTimer);
+      checkTimer = setTimeout(() => triggerHandleCheck(e.target.value), 250);
+    });
+
+    $("onb-next-3")?.addEventListener("click", () => {
+      const nm = $("onb-name-input")?.value.trim() || "";
+      const hd = validateHandleLocal($("onb-handle-input")?.value || "");
+      if (!nm) {
+        showToast("Please enter your name");
+        return;
+      }
+      if (!hd.ok) {
+        showToast(hd.reason);
+        return;
+      }
+      profile.name = nm;
+      profile.handle = `@${hd.handle}`;
+      saveJsonStorage("profile", profile);
+      updateHeaderAvatar();
+      showOnboardingStep("onb-step-3");
+    });
+
+    // Screen 3: Fingerprint/Face Unlock or 6-digit PIN fallback
+    $("onb-toggle-pin")?.addEventListener("click", () => {
+      if ($("onb-pin-input")) $("onb-pin-input").hidden = false;
+      if ($("onb-save-pin")) $("onb-save-pin").hidden = false;
+    });
+    const finishToStep4 = () => {
+      if ($("onb-done-handle")) $("onb-done-handle").textContent = `${profile.name} (${profile.handle})`;
+      saveJsonStorage("onboarding_v2_done", true);
+      showOnboardingStep("onb-step-4");
+    };
+    $("onb-enable-bio")?.addEventListener("click", async () => {
+      const hasVault = Boolean(loadJsonStorage("vault_snapshot", ""));
+      if (!hasVault) {
+        if ($("onb-pin-input")) $("onb-pin-input").hidden = false;
+        if ($("onb-save-pin")) $("onb-save-pin").hidden = false;
+        showToast("Choose a quick 6-digit PIN first — you can turn on Fingerprint Unlock right after.");
+        return;
+      }
+      if (typeof navigator !== "undefined" && navigator.credentials?.create) {
+        $("btn-enable-passkey")?.click();
+        finishToStep4();
+      } else {
+        if ($("onb-pin-input")) $("onb-pin-input").hidden = false;
+        if ($("onb-save-pin")) $("onb-save-pin").hidden = false;
+        showToast("Fingerprint unlock isn't available here — please choose a 6-digit PIN.");
+      }
+    });
+    $("onb-save-pin")?.addEventListener("click", async () => {
+      const pin = $("onb-pin-input")?.value.trim() || "";
+      if (pin.length < 4) {
+        showToast("PIN must be at least 4 characters");
+        return;
+      }
+      // Capture key only for optional handle claim before vault provisioning scrubs it.
+      const claimSk = pendingRestoreSecretHex || profile.secretKeyHex || "";
+      const savedOk = await saveVaultPinsFromValues(pin, "");
+      if (!savedOk) return;
+      if ($("onb-pin-input")) $("onb-pin-input").value = "";
+      if (engine && claimSk && profile.handle) {
+        try {
+          const ts = Math.floor(Date.now() / 1000);
+          const signed = engineCall({
+            op: "sign_handle_claim",
+            secret_hex: claimSk,
+            handle: profile.handle,
+            ts_utc: ts,
+          });
+          await fetch("/api/guardian/handles/claim", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(signed),
+          });
+        } catch {}
+      }
+      finishToStep4();
+    });
+
+    // Screen 4: Optional Backup Word Card, QR Link & Extra Privacy Lock (never mint mismatched random words!)
+    $("onb-show-words")?.addEventListener("click", () => {
+      const words = sessionStorage.getItem("sion_last_recovery_words") || "";
+      if (words && $("onb-words-text") && $("onb-words-box")) {
+        $("onb-words-text").textContent = words;
+        $("onb-words-box").hidden = false;
+        return;
+      }
+      if (loadJsonStorage("vault_snapshot", "")) {
+        showToast("Backup words were shown once at vault creation. Use Link Another Device or Safety Settings backup.");
+        return;
+      }
+      if (engine && !pendingRestoreSecretHex) {
+        try {
+          const res = engineCall({ op: "generate_recovery_words" });
+          if (res.words && res.secret_hex) {
+            pendingRestoreSecretHex = res.secret_hex;
+            sessionStorage.setItem("sion_last_recovery_words", res.words);
+            if ($("onb-words-text") && $("onb-words-box")) {
+              $("onb-words-text").textContent = res.words;
+              $("onb-words-box").hidden = false;
+            }
+            return;
+          }
+        } catch {}
+      }
+      showToast("Security engine still loading — try again in a second.");
+    });
+    $("onb-open-pair")?.addEventListener("click", () => {
+      dlg.close();
+      $("btn-open-advanced")?.click();
+    });
+    $("onb-open-extra-lock")?.addEventListener("click", () => {
+      dlg.close();
+      $("vault-dialog")?.showModal?.();
+    });
+    $("onb-finish")?.addEventListener("click", () => {
+      sessionStorage.removeItem("sion_last_recovery_words");
+      if ($("onb-words-text")) $("onb-words-text").textContent = "";
+      if ($("onb-words-box")) $("onb-words-box").hidden = true;
+      dlg.close();
+    });
+
+    // Restore with 12-word Backup Card (keep secret ONLY in volatile memory until vault provisioning!)
+    $("onb-restore-submit")?.addEventListener("click", () => {
+      const words = $("onb-restore-words-input")?.value.trim() || "";
+      if (!engine) {
+        showToast("Security engine still loading");
+        return;
+      }
+      try {
+        const res = engineCall({ op: "restore_from_recovery_words", words });
+        pendingRestoreSecretHex = res.secret_hex;
+        profile.secretKeyHex = "";
+        profile.pubkeyHex = res.npub_xonly_hex;
+        saveJsonStorage("profile", { pubkeyHex: res.npub_xonly_hex, name: profile.name, handle: profile.handle });
+        if ($("onb-pin-input")) $("onb-pin-input").hidden = false;
+        if ($("onb-save-pin")) $("onb-save-pin").hidden = false;
+        if ($("onb-restore-words-input")) $("onb-restore-words-input").value = "";
+        showToast("Account restored — now set a 6-digit PIN to lock it safely");
+        showOnboardingStep("onb-step-3");
+      } catch (e) {
+        showToast(errText(e));
+      }
+    });
+
+    // Advanced: Create / Claim E2E QR Device Pairing code
+    $("btn-adv-create-pair")?.addEventListener("click", async () => {
+      const out = $("adv-pair-output");
+      try {
+        const keyBytes = crypto.getRandomValues(new Uint8Array(32));
+        const claimToken = Array.from(crypto.getRandomValues(new Uint8Array(16))).map((b) => b.toString(16).padStart(2, "0")).join("");
+        const keyHex = Array.from(keyBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+        const claimSha = sha256Hex(new TextEncoder().encode(claimToken));
+        const ct = await encryptQrPairingPayload({
+          handle: profile.handle,
+          name: profile.name,
+          pubkeyHex: profile.pubkeyHex,
+          snapshot: loadJsonStorage("vault_snapshot", ""),
+        }, keyBytes);
+        const resp = await fetch("/api/guardian/pair/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ciphertext_b64: ct, claim_token_sha256: claimSha }),
+        });
+        const j = await resp.json();
+        if (!resp.ok) throw new Error(j.error || "Pairing failed");
+        if (out) {
+          out.hidden = false;
+          out.textContent = `Code: ${j.pair_id} · Key: ${claimToken}:${keyHex} (expires in 2 min)`;
+        }
+      } catch (e) {
+        showToast(errText(e));
+      }
+    });
+
+    $("onb-pair-claim-btn")?.addEventListener("click", async () => {
+      const pairId = $("onb-pair-code-input")?.value.trim() || "";
+      const combo = $("onb-pair-token-input")?.value.trim() || "";
+      const [claimToken, keyHex] = combo.split(":");
+      if (!pairId || !claimToken || !keyHex || keyHex.length !== 64) {
+        showToast("Enter the valid pairing code and secret key");
+        return;
+      }
+      try {
+        const resp = await fetch("/api/guardian/pair/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pair_id: pairId, claim_token: claimToken }),
+        });
+        const j = await resp.json();
+        if (!resp.ok) throw new Error(j.error || "Code expired or invalid");
+        const keyBytes = Uint8Array.from(keyHex.match(/.{2}/g).map((h) => parseInt(h, 16)));
+        const decoded = await decryptQrPairingPayload(j.ciphertext_b64, keyBytes);
+        if (!decoded || typeof decoded !== "object") {
+          throw new Error("Invalid pairing payload");
+        }
+        if (typeof decoded.snapshot === "string" && decoded.snapshot.trim()) {
+          JSON.parse(decoded.snapshot); // fail closed on corrupt snapshot JSON
+          saveJsonStorage("vault_snapshot", decoded.snapshot);
+        }
+        if (typeof decoded.name === "string" && decoded.name.trim()) profile.name = decoded.name.trim().slice(0, 40);
+        if (typeof decoded.handle === "string" && decoded.handle.trim()) profile.handle = decoded.handle.trim().slice(0, 32);
+        if (typeof decoded.pubkeyHex === "string" && /^[0-9a-f]{64}$/i.test(decoded.pubkeyHex)) {
+          profile.pubkeyHex = decoded.pubkeyHex.toLowerCase();
+        }
+        profile.secretKeyHex = "";
+        pendingRestoreSecretHex = "";
+        saveJsonStorage("profile", { pubkeyHex: profile.pubkeyHex, name: profile.name, handle: profile.handle });
+        saveJsonStorage("onboarding_v2_done", true);
+        updateHeaderAvatar();
+        dlg.close();
+        if (typeof decoded.snapshot === "string" && decoded.snapshot.trim()) {
+          $("btn-lock-app")?.click();
+          showToast("Device linked! Enter your Account PIN to unlock.");
+        } else {
+          showToast("Device linked!");
+        }
+      } catch (e) {
+        showToast(errText(e));
+      }
+    });
+
+    // Advanced: NIP-46 bunker:// & NIP-07 window.nostr
+    $("btn-adv-connect-bunker")?.addEventListener("click", () => {
+      const res = validateBunkerUri($("adv-bunker-uri")?.value || "");
+      const st = $("adv-signer-status");
+      if (!res.ok) {
+        if (st) st.textContent = res.error;
+        showToast(res.error);
+        return;
+      }
+      saveJsonStorage("nip46_bunker", { pubkeyHex: res.pubkeyHex, relays: res.relays });
+      if (st) st.textContent = `✓ External signer configured (${res.relays[0]})`;
+      showToast("External signer saved");
+    });
+    $("btn-adv-use-nip07")?.addEventListener("click", async () => {
+      const st = $("adv-signer-status");
+      if (!window.nostr?.getPublicKey) {
+        if (st) st.textContent = "No browser signer extension detected (e.g. Alby or nos2x).";
+        return;
+      }
+      try {
+        const pk = await window.nostr.getPublicKey();
+        if (/^[0-9a-f]{64}$/i.test(pk || "")) {
+          profile.pubkeyHex = pk.toLowerCase();
+          profile.secretKeyHex = "";
+          saveJsonStorage("profile", profile);
+          saveJsonStorage("use_nip07", true);
+          if (st) st.textContent = "✓ Connected to browser signer";
+          showToast("Browser signer connected");
+        }
+      } catch (e) {
+        showToast(errText(e));
+      }
+    });
+
+    // Show onboarding once on fresh installs (never block returning locked vaults)
+    if (!hasLockVault && !loadJsonStorage("onboarding_v2_done", false)) {
+      showOnboardingStep("onb-step-1");
+      dlg.showModal?.();
+    }
+  }
+
   setupSiblingAndHttpsLinks();
   applyThemeAndSenior();
   populateLanguages();
@@ -4897,6 +5366,7 @@ function mountBrowserUi() {
   renderFeatureToggles();
   updateSliderOutputs();
   wireEarningsAdvisor();
+  wireOnboardingV2();
   renderOutboxBadge(relay.outbox.length);
   if (!hasLockVault) relay.connect();
   bootEngine();

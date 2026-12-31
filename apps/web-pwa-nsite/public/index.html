@@ -9,7 +9,30 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body class="theme-dark">
-  <!-- Safe Decoy Lock Screen -->
+  <!-- Clean Branded SiON Normal Unlock Screen -->
+  <section id="sion-lock-shell" class="decoy-shell" hidden>
+    <div class="decoy-card sion-lock-card">
+      <div class="sion-lock-head">
+        <span class="brand-tile sion-lock-tile" aria-hidden="true">S</span>
+        <div>
+          <h1>Unlock SiON</h1>
+          <p class="decoy-sub">Unlock SiON with a tap — no password to remember.</p>
+        </div>
+      </div>
+      <button id="btn-normal-unlock-bio" type="button" class="btn-horizon-primary sion-bio-btn" hidden>
+        <span class="sion-fp-badge" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg></span>
+        <span>Unlock with Fingerprint / Face</span>
+      </button>
+      <div class="decoy-unlock">
+        <input id="normal-unlock-pin" type="password" maxlength="128" placeholder="Enter your PIN" autocomplete="off" />
+        <button id="btn-normal-unlock-pin" type="button" class="btn-horizon-primary">Unlock</button>
+      </div>
+      <p id="normal-lock-error" class="decoy-error" hidden>Incorrect PIN</p>
+      <button id="btn-normal-lock-help" type="button" class="btn-link-subtle">How does SiON keep my account safe?</button>
+    </div>
+  </section>
+
+  <!-- Safe Decoy Lock Screen (Extra Privacy PIN / DECOY_READ_ONLY only) -->
   <section id="decoy-shell" class="decoy-shell" hidden>
     <div class="decoy-card">
       <div class="decoy-header">
@@ -915,20 +938,165 @@
       <button type="button" id="btn-save-profile" class="btn-horizon-primary">Save Profile</button>
 
       <hr class="dialog-divider" />
-      <p id="safety-pin-note" class="micro-muted">Main PIN opens your account. Emergency PIN opens a plain decoy screen and hides your messages.</p>
+      <p id="safety-pin-note" class="micro-muted">Set a simple PIN or Fingerprint to lock SiON. The Extra Privacy PIN is optional — it hides your chats and opens a harmless screen if someone ever forces you to unlock.</p>
       <label class="field-group">
-        <span id="lbl-primary-pin">Account PIN / Passphrase</span>
-        <input id="pin-primary" type="password" class="horizon-input" maxlength="128" placeholder="PIN or strong passphrase (8+ chars)" autocomplete="new-password" />
+        <span id="lbl-primary-pin">Account PIN</span>
+        <input id="pin-primary" type="password" class="horizon-input" maxlength="128" placeholder="6+ digits or passphrase" autocomplete="new-password" />
         <small id="pin-strength-label" class="micro-muted"></small>
       </label>
       <label class="field-group">
-        <span id="lbl-duress-pin">Emergency Safety PIN / Passphrase</span>
-        <input id="pin-duress" type="password" class="horizon-input" maxlength="128" placeholder="Different PIN or passphrase" autocomplete="new-password" />
+        <span id="lbl-duress-pin">Extra Privacy PIN (Optional)</span>
+        <input id="pin-duress" type="password" class="horizon-input" maxlength="128" placeholder="Optional second secret PIN" autocomplete="new-password" />
       </label>
       <div class="dialog-actions">
-        <button type="button" id="btn-enable-passkey" class="btn-back-pill" hidden>Use Fingerprint / Passkey</button>
-        <button type="button" id="btn-save-pins" class="btn-back-pill">Save PINs</button>
+        <button type="button" id="btn-enable-passkey" class="btn-back-pill" hidden>Use Fingerprint / Face</button>
+        <button type="button" id="btn-save-pins" class="btn-back-pill">Save Lock</button>
         <button type="button" id="btn-lock-app" class="btn-horizon-primary">Lock Screen Now</button>
+      </div>
+      <hr class="dialog-divider" />
+      <div class="dialog-actions">
+        <button type="button" id="btn-open-help-from-acct" class="btn-back-pill">How SiON Keeps You Safe</button>
+        <button type="button" id="btn-open-advanced" class="btn-back-pill">Sync, Backup &amp; Advanced</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 4-Screen Zero-Jargon Welcome Onboarding Overlay -->
+  <dialog id="onboarding-dialog" class="horizon-dialog onb-dialog" aria-label="Welcome to SiON">
+    <div id="onb-step-1" class="onb-step">
+      <div class="onb-top">
+        <div class="onb-brand">
+          <span class="brand-tile" aria-hidden="true">S</span>
+          <strong>Welcome to SiON</strong>
+        </div>
+        <button type="button" id="onb-btn-bigtext" class="icon-pill-btn" aria-pressed="false">Aa+</button>
+      </div>
+      <select id="onb-lang-select" class="horizon-input" aria-label="Choose your language"></select>
+      <p class="onb-lead">Your open space for real-time news, local updates, private chats, and community apps — no ad tracking, no phone number needed.</p>
+      <button type="button" id="onb-start-fresh" class="btn-horizon-primary onb-cta">Create Account (10 Seconds)</button>
+      <button type="button" id="onb-toggle-existing" class="btn-back-pill onb-cta">I Already Have an Account</button>
+      <div id="onb-existing-sheet" class="onb-sheet" hidden>
+        <button type="button" id="onb-opt-qr" class="btn-back-pill onb-sheet-btn">Link from Your Other Device (QR Code)</button>
+        <button type="button" id="onb-opt-google" class="btn-back-pill onb-sheet-btn">Continue Privately with Google</button>
+        <button type="button" id="onb-opt-words" class="btn-back-pill onb-sheet-btn">Restore with Backup Word Card</button>
+        <p class="micro-muted">Need an external signer? Open <em>Settings → Sync, Backup &amp; Advanced</em>.</p>
+      </div>
+    </div>
+
+    <div id="onb-step-2" class="onb-step" hidden>
+      <div class="eyebrow-label">Step 1 of 2</div>
+      <h2 class="onb-heading">What should we call you?</h2>
+      <label class="field-group">
+        <span>Your Name</span>
+        <input id="onb-name-input" type="text" class="horizon-input" maxlength="40" placeholder="Ramesh Sharma" />
+      </label>
+      <label class="field-group">
+        <span>Pick a Username</span>
+        <input id="onb-handle-input" type="text" class="horizon-input" maxlength="24" placeholder="ramesh" autocapitalize="none" />
+        <small id="onb-handle-status" class="micro-muted" aria-live="polite"></small>
+      </label>
+      <div id="onb-handle-suggestions" class="onb-suggestions" hidden></div>
+      <div class="onb-nav-row">
+        <button type="button" id="onb-back-1" class="btn-back-pill">← Back</button>
+        <button type="button" id="onb-next-3" class="btn-horizon-primary onb-cta">Looks Good →</button>
+      </div>
+    </div>
+
+    <div id="onb-step-3" class="onb-step" hidden>
+      <div class="eyebrow-label">Step 2 of 2 · Easy Unlock</div>
+      <h2 class="onb-heading">Unlock with Fingerprint or Face</h2>
+      <p class="onb-lead">Unlock SiON with a tap — no password to remember.</p>
+      <div class="onb-fp-card">
+        <span class="sion-fp-badge" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg></span>
+        <div>
+          <strong>Fingerprint / Face Unlock</strong>
+          <div class="micro-muted">Quick, private, stays on your device</div>
+        </div>
+      </div>
+      <input id="onb-pin-input" type="password" class="horizon-input" maxlength="64" placeholder="Simple 6-digit PIN (fallback)" autocomplete="new-password" hidden />
+      <button type="button" id="onb-enable-bio" class="btn-horizon-primary onb-cta">Turn On Fingerprint / Face Unlock</button>
+      <button type="button" id="onb-toggle-pin" class="btn-back-pill onb-cta">Use a simple 6-digit PIN instead</button>
+      <button type="button" id="onb-save-pin" class="btn-horizon-primary onb-cta" hidden>Save PIN &amp; Continue →</button>
+      <button type="button" id="onb-open-help" class="btn-link-subtle">How does SiON keep my account safe?</button>
+    </div>
+
+    <div id="onb-step-4" class="onb-step" hidden>
+      <div class="onb-done-banner">
+        <strong>✓ Welcome to SiON!</strong>
+        <div id="onb-done-handle" class="micro-muted"></div>
+      </div>
+      <p class="micro-muted">Optional — do whenever you like:</p>
+      <div id="onb-words-box" class="onb-words-box" hidden>
+        <strong>Your Backup Word Card (write on paper)</strong>
+        <div id="onb-words-text" class="onb-words-grid"></div>
+      </div>
+      <button type="button" id="onb-show-words" class="btn-back-pill onb-sheet-btn">Save Backup Word Card (12 Words)</button>
+      <button type="button" id="onb-open-pair" class="btn-back-pill onb-sheet-btn">Link Another Device (QR Code)</button>
+      <button type="button" id="onb-open-extra-lock" class="btn-back-pill onb-sheet-btn">Extra Privacy Lock (Optional)</button>
+      <button type="button" id="onb-finish" class="btn-horizon-primary onb-cta">Open SiON →</button>
+    </div>
+
+    <div id="onb-restore-words" class="onb-step" hidden>
+      <h2 class="onb-heading">Restore with Backup Word Card</h2>
+      <p class="micro-muted">Enter your 12 saved words separated by spaces.</p>
+      <textarea id="onb-restore-words-input" class="horizon-input" rows="3" placeholder="word1 word2 ... word12"></textarea>
+      <div class="onb-nav-row">
+        <button type="button" id="onb-restore-back" class="btn-back-pill">← Back</button>
+        <button type="button" id="onb-restore-submit" class="btn-horizon-primary onb-cta">Restore Account</button>
+      </div>
+    </div>
+
+    <div id="onb-restore-qr" class="onb-step" hidden>
+      <h2 class="onb-heading">Link from Your Other Device</h2>
+      <p class="micro-muted">Paste the one-time pairing code shown on your phone or browser.</p>
+      <input id="onb-pair-code-input" type="text" class="horizon-input" placeholder="Pair code (16 chars)" autocomplete="off" />
+      <input id="onb-pair-token-input" type="password" class="horizon-input" placeholder="One-time secret key" autocomplete="off" />
+      <div class="onb-nav-row">
+        <button type="button" id="onb-pair-back" class="btn-back-pill">← Back</button>
+        <button type="button" id="onb-pair-claim-btn" class="btn-horizon-primary onb-cta">Link Device</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- In-App Help Center ("How SiON Keeps You Safe") -->
+  <dialog id="help-dialog" class="horizon-dialog">
+    <div class="dialog-head">
+      <strong>How SiON Keeps You Safe</strong>
+      <button type="button" id="btn-close-help" class="btn-back-pill">Close</button>
+    </div>
+    <div id="help-articles-container" class="vault-stack"></div>
+  </dialog>
+
+  <!-- Sync, Backup & Advanced Signer Dialog -->
+  <dialog id="advanced-dialog" class="horizon-dialog">
+    <div class="dialog-head">
+      <strong>Sync, Backup &amp; Advanced</strong>
+      <button type="button" id="btn-close-advanced" class="btn-back-pill">Close</button>
+    </div>
+    <div class="vault-stack">
+      <div class="onb-adv-card">
+        <strong>Share Your Handle on Other Apps</strong>
+        <div id="adv-share-handle" class="micro-muted"></div>
+      </div>
+      <div class="onb-adv-card">
+        <strong>Link Another Device (One-Time Code)</strong>
+        <p class="micro-muted">Valid for 2 minutes. Encrypted end-to-end before leaving this device.</p>
+        <button type="button" id="btn-adv-create-pair" class="btn-back-pill">Create Link Code</button>
+        <div id="adv-pair-output" class="micro-muted" hidden></div>
+      </div>
+      <div class="onb-adv-card">
+        <strong>Continue Privately with Google</strong>
+        <p class="micro-muted">Zero-tracking sign-in. Google never sees your posts; SiON never stores your email.</p>
+        <button type="button" id="btn-adv-google-zk" class="btn-back-pill">Sign In Privately with Google</button>
+      </div>
+      <div class="onb-adv-card">
+        <strong>External Signer (Power Users)</strong>
+        <input id="adv-bunker-uri" type="text" class="horizon-input" placeholder="bunker://pubkey?relay=wss://..." autocomplete="off" />
+        <div class="dialog-actions">
+          <button type="button" id="btn-adv-connect-bunker" class="btn-back-pill">Connect bunker://</button>
+          <button type="button" id="btn-adv-use-nip07" class="btn-back-pill">Use Browser Signer</button>
+        </div>
+        <div id="adv-signer-status" class="micro-muted"></div>
       </div>
     </div>
   </dialog>

@@ -186,6 +186,70 @@ class CivicEngineRepository(
     fun provisionVault(primaryPin: String, duressPin: String): Result<String> =
         runCatching { backend.provisionCitizenVault(primaryPin, duressPin) }
 
+    fun provisionVaultFromSecret(
+        primaryPin: String,
+        duressPin: String? = null,
+        existingSecretHex: String? = null
+    ): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "provision_vault_from_secret")
+            .put("primary_pin", primaryPin)
+        if (!existingSecretHex.isNullOrBlank()) {
+            cmd.put("existing_secret_hex", existingSecretHex)
+        }
+        if (!duressPin.isNullOrBlank()) {
+            cmd.put("duress_pin", duressPin)
+        }
+        JSONObject(backend.dispatchJsonRpc(cmd.toString()))
+    }
+
+    fun generateRecoveryWords(): Result<JSONObject> = runCatching {
+        val cmd = JSONObject().put("op", "generate_recovery_words").toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun restoreFromRecoveryWords(words: String): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "restore_from_recovery_words")
+            .put("words", words.trim())
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun signHandleClaim(secretHex: String, handle: String, tsUtc: Long): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "sign_handle_claim")
+            .put("secret_hex", secretHex)
+            .put("handle", handle)
+            .put("ts_utc", tsUtc)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun buildZkLoginProof(
+        issuer: String,
+        audience: String,
+        subjectSub: String,
+        userPrivacySaltHex: String,
+        kid: String,
+        jwkModulusSha256Hex: String,
+        ephemeralSessionPubkeyHex: String,
+        maxEpochUtc: Long
+    ): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "build_zk_login_proof")
+            .put("issuer", issuer)
+            .put("audience", audience)
+            .put("subject_sub", subjectSub)
+            .put("user_privacy_salt_hex", userPrivacySaltHex)
+            .put("kid", kid)
+            .put("jwk_modulus_sha256_hex", jwkModulusSha256Hex)
+            .put("ephemeral_session_pubkey_hex", ephemeralSessionPubkeyHex)
+            .put("max_epoch_utc", maxEpochUtc)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
     fun unlockWithPin(pin: String, storageDirPath: String?): Result<String> =
         runCatching {
             val raw = JSONObject(backend.unlockWithPin(pin, storageDirPath))

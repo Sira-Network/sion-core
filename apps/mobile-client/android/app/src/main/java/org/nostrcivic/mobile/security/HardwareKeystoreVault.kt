@@ -85,6 +85,7 @@ class HardwareKeystoreVault(context: Context) : VaultPreferencesStore {
         private const val PREFS_NAME = "sion_horizon_vault_v2"
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEY_ALIAS = "org.sira.sion.vault_master_key_v2"
+        const val BIOMETRIC_KEY_ALIAS = "org.sira.sion.biometric_unlock_key_v1"
         private const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"
     }
 
@@ -167,6 +168,9 @@ class HardwareKeystoreVault(context: Context) : VaultPreferencesStore {
             val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
             if (ks.containsAlias(KEY_ALIAS)) {
                 ks.deleteEntry(KEY_ALIAS)
+            }
+            if (ks.containsAlias(BIOMETRIC_KEY_ALIAS)) {
+                ks.deleteEntry(BIOMETRIC_KEY_ALIAS)
             }
             true
         } catch (_: Exception) {

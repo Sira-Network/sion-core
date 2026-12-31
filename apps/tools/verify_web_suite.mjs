@@ -893,4 +893,41 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.ok(swSrc.includes('"/trust_config.js"'), "sw.js must precache /trust_config.js");
 }
 
+// Wave 2: Onboarding v2, Handle Validation, Bunker SSRF Guard, QR E2E Pairing & Branded Lock checks
+{
+  const onb = await import("../web-pwa-nsite/public/onboarding_v2.js");
+  assert.equal(onb.validateHandleLocal("asha").ok, true);
+  assert.equal(onb.validateHandleLocal("mayor").ok, false);
+  assert.equal(onb.validateHandleLocal("admin").ok, false);
+  assert.equal(onb.validateHandleLocal("_bad").ok, false);
+  assert.equal(onb.validateHandleLocal("a__b").ok, false);
+  assert.equal(onb.validateHandleLocal("ab").ok, false);
+  assert.ok(onb.suggestHandlesLocal("asha").length >= 3);
+
+  const goodPk = "a".repeat(64);
+  assert.equal(onb.validateBunkerUri(`bunker://${goodPk}?relay=wss://relay.damus.io`).ok, true);
+  assert.equal(onb.validateBunkerUri(`javascript:alert(1)`).ok, false);
+  assert.equal(onb.validateBunkerUri(`bunker://${goodPk}?relay=ws://relay.damus.io`).ok, false);
+  assert.equal(onb.validateBunkerUri(`bunker://${goodPk}?relay=wss://127.0.0.1:7777`).ok, false);
+  assert.equal(onb.validateBunkerUri(`bunker://${goodPk}?relay=wss://192.168.1.1:7777`).ok, false);
+  assert.equal(onb.validateBunkerUri(`bunker://short?relay=wss://relay.damus.io`).ok, false);
+
+  const keyBytes = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  const ct = await onb.encryptQrPairingPayload({ handle: "@asha", name: "Asha" }, keyBytes);
+  const pt = await onb.decryptQrPairingPayload(ct, keyBytes);
+  assert.equal(pt.handle, "@asha");
+  const wrongKey = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  let decryptFailed = false;
+  try { await onb.decryptQrPairingPayload(ct, wrongKey); } catch { decryptFailed = true; }
+  assert.equal(decryptFailed, true, "QR pairing decrypt MUST fail with wrong key");
+
+  assert.ok(pwaHtmlSrc.includes('id="sion-lock-shell"'), "index.html must include branded normal lock screen");
+  assert.ok(pwaHtmlSrc.includes('What should we call you?'), "index.html must use 'What should we call you?'");
+  assert.ok(!pwaHtmlSrc.includes("Free NIP-05"), "onboarding UI must not contain 'Free NIP-05' jargon");
+  assert.ok(!pwaHtmlSrc.includes("coercion"), "onboarding UI must not contain 'coercion' jargon");
+  assert.ok(!pwaHtmlSrc.includes("bank or UPI"), "onboarding UI must not contain bank/UPI analogy");
+  assert.ok(swSrc.includes('"/onboarding_v2.js"'), "sw.js must precache /onboarding_v2.js");
+  assert.equal(onb.HELP_ARTICLES.length, 6, "Help center must include all 6 plain-English articles");
+}
+
 console.log("All Module 10 & SION Horizon assertions passed!");

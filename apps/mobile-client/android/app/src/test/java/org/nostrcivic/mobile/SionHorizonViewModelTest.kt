@@ -51,6 +51,12 @@ private class StubVaultBackend(
         else -> error("Incorrect PIN")
     }
     override fun dispatchJsonRpc(commandJson: String): String = when {
+        commandJson.contains("provision_vault_from_secret") -> {
+            val obj = org.json.JSONObject(commandJson)
+            primary = obj.optString("primary_pin", "")
+            duress = obj.optString("duress_pin", "")
+            """{"npub_xonly_hex":"${"a".repeat(64)}","cloud_share":"share","auth_token_sha256":"${"b".repeat(64)}","enroll_sig_hex":"${"c".repeat(128)}","recovery_words_12":"abandon ability able about above absent absorb abstract absurd abuse access accident"}"""
+        }
         commandJson.contains("export_vault_snapshot") -> """{"snapshot_json":"{\"ok\":true}"}"""
         commandJson.contains("import_vault_snapshot") -> {
             importCount += 1

@@ -25,6 +25,23 @@ pub struct Nip01SignedEvent {
 
 /// Computes the exact `NIP-01` canonical 32-byte event ID:
 /// `SHA256(JSON([0, pubkey_lowercase_hex, created_at, kind, tags, content]))`.
+pub fn xonly_pubkey_hex_from_secret(sk_bytes: &[u8; 32]) -> Result<String, CivicFfiError> {
+    let sk = SigningKey::from_bytes(sk_bytes.into())
+        .map_err(|_| CivicFfiError::invalid_arg("invalid secp256k1 secret key"))?;
+    let pk_bytes: [u8; 32] = sk.verifying_key().to_bytes().into();
+    Ok(hex::encode(pk_bytes))
+}
+
+/// Signs a 32-byte SHA-256 digest with a raw BIP-340 `SigningKey` (used for handle-claim PoP).
+pub fn sign_bip340_digest_hex(sk_bytes: &[u8; 32], msg32: &[u8; 32]) -> Result<String, CivicFfiError> {
+    let sk = SigningKey::from_bytes(sk_bytes.into())
+        .map_err(|_| CivicFfiError::invalid_arg("invalid secp256k1 secret key"))?;
+    let sig: Signature = sk
+        .sign_raw(msg32, &[0_u8; 32])
+        .map_err(|_| CivicFfiError::invalid_arg("BIP-340 signing failed"))?;
+    Ok(hex::encode(sig.to_bytes()))
+}
+
 pub fn compute_nip01_event_id(
     pubkey_xonly_hex: &str,
     created_at: i64,

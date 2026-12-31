@@ -16,6 +16,7 @@ import org.nostrcivic.mobile.data.CivicEngineRepository
 import org.nostrcivic.mobile.net.RelayPostEvent
 import org.nostrcivic.mobile.net.SionNetworkClient
 import org.nostrcivic.mobile.security.MiniAppSandbox
+import org.nostrcivic.mobile.security.OnboardingV2Helpers
 import org.nostrcivic.mobile.security.RelayUrlValidator
 import org.nostrcivic.mobile.security.UnsealResult
 import org.nostrcivic.mobile.security.VaultPreferencesStore
@@ -248,6 +249,15 @@ data class HorizonUiState(
     val miniAppActive: Boolean = false,
     val miniAppStatus: String = "Mini-apps run isolated with zero key/PIN/chat access.",
     val showAccountDialog: Boolean = false,
+    val onboardingComplete: Boolean = false,
+    val biometricEnabled: Boolean = false,
+    val handleCheckMessage: String = "",
+    val handleAvailable: Boolean? = null,
+    val handleSuggestions: List<String> = emptyList(),
+    val backupWordsPreview: String? = null,
+    val bunkerStatus: String = "",
+    val showHelpDialog: Boolean = false,
+    val showAdvancedDialog: Boolean = false,
     val busy: Boolean = false,
     val statusToast: String? = null,
     val errorBanner: String? = null
@@ -291,6 +301,11 @@ class SionHorizonController(
         private const val VAULT_SNAPSHOT_KEY = "rust_vault_snapshot"
         private const val VAULT_LOCKED_KEY = "vault_locked"
         private const val PIN_LOCKOUT_STATE_KEY = "pin_lockout_state"
+        private const val ONBOARDING_COMPLETE_KEY = "onboarding_complete"
+        private const val BIOMETRIC_ENABLED_KEY = "biometric_enabled"
+        private const val PENDING_SECRET_HEX_KEY = "pending_secret_hex"
+        private const val GUARDIAN_SHARE_KEY = "guardian_cloud_share"
+        private const val GUARDIAN_NPUB_KEY = "guardian_npub_hex"
     }
 
     init {
@@ -380,6 +395,8 @@ class SionHorizonController(
         val savedRelays = vault.getStringSet("custom_relays")?.toList().orEmpty()
         val hasVaultSnapshot = !vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY).isNullOrBlank()
         val wasLocked = vault.getBoolean(VAULT_LOCKED_KEY, hasVaultSnapshot)
+        val savedOnboardingComplete = vault.getBoolean(ONBOARDING_COMPLETE_KEY, hasVaultSnapshot)
+        val savedBiometricEnabled = vault.getBoolean(BIOMETRIC_ENABLED_KEY, false)
         val startMode = if (hasVaultSnapshot || wasLocked) VaultMode.LOCKED else VaultMode.UNLOCKED
 
         val savedTier = if (vault.getString("age_tier") == "adult18_plus") AgeTier.ADULT_18_PLUS else AgeTier.MINOR_UNDER18
@@ -408,6 +425,8 @@ class SionHorizonController(
             displayName = savedName,
             handle = savedHandle,
             hasPinsConfigured = hasVaultSnapshot,
+            onboardingComplete = savedOnboardingComplete,
+            biometricEnabled = savedBiometricEnabled,
             enabledModules = savedMods,
             ageTier = savedTier,
             ageStatusMessage = if (savedTier == AgeTier.ADULT_18_PLUS) "Adult mode verified (18+)." else "Fail-closed minor-safe defaults active until birth year verified.",
@@ -578,6 +597,213 @@ class SionHorizonController(
     fun setAccountDialogVisible(visible: Boolean) {
         if (!isUnlocked() && visible) return
         _state.update { it.copy(showAccountDialog = visible) }
+    }
+
+    fun setHelpDialogVisible(visible: Boolean) {
+        if (_state.value.vaultMode == VaultMode.DECOY_READ_ONLY && visible) return
+        _state.update { it.copy(showHelpDialog = visible) }
+    }
+
+    fun setAdvancedDialogVisible(visible: Boolean) {
+        if (_state.value.vaultMode == VaultMode.DECOY_READ_ONLY && visible) return
+        _state.update { it.copy(showAdvancedDialog = visible) }
+    }
+
+    fun checkHandleAvailability(rawHandle: String) {
+        val trimmed = rawHandle.trim().trimStart('@').lowercase()
+        if (trimmed.isEmpty()) {
+            _state.update { it.copy(handleCheckMessage = "", handleAvailable = null, handleSuggestions = emptyList()) }
+            return
+        }
+        val check = OnboardingV2Helpers.validateHandle(trimmed)
+        if (!check.ok) {
+            _state.update {
+                it.copy(
+                    handleCheckMessage = check.reason,
+                    handleAvailable = false,
+                    handleSuggestions = OnboardingV2Helpers.suggestHandles(trimmed)
+                )
+            }
+            return
+        }
+        _state.update {
+            it.copy(
+                handleCheckMessage = "@${check.handle} looks great and is ready to use!",
+                handleAvailable = true,
+                handleSuggestions = emptyList()
+            )
+        }
+    }
+
+    fun saveOnboardingNameAndHandle(rawName: String, rawHandle: String): Boolean {
+        val cleanName = rawName.trim().take(40)
+        if (cleanName.isEmpty()) {
+            _state.update { it.copy(errorBanner = "Please tell us what to call you.") }
+            return false
+        }
+        val cleanHandleRaw = rawHandle.trim().trimStart('@').lowercase()
+        val finalHandle = if (cleanHandleRaw.isEmpty()) {
+            val derived = cleanName.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }.take(16).ifEmpty { "member" }
+            if (OnboardingV2Helpers.validateHandle(derived).ok) derived else OnboardingV2Helpers.suggestHandles(derived).firstOrNull() ?: "member_in"
+        } else {
+            val check = OnboardingV2Helpers.validateHandle(cleanHandleRaw)
+            if (!check.ok) {
+                _state.update {
+                    it.copy(
+                        errorBanner = check.reason,
+                        handleCheckMessage = check.reason,
+                        handleAvailable = false,
+                        handleSuggestions = OnboardingV2Helpers.suggestHandles(cleanHandleRaw)
+                    )
+                }
+                return false
+            }
+            check.handle
+        }
+        vault.putString("display_name", cleanName)
+        vault.putString("handle", "@$finalHandle")
+        _state.update {
+            it.copy(
+                displayName = cleanName,
+                handle = "@$finalHandle",
+                handleCheckMessage = "@$finalHandle is ready!",
+                handleAvailable = true,
+                handleSuggestions = emptyList(),
+                errorBanner = null
+            )
+        }
+        return true
+    }
+
+    fun enableBiometric(onDone: () -> Unit = {}) {
+        if (_state.value.vaultMode == VaultMode.DECOY_READ_ONLY) return
+        if (!_state.value.hasPinsConfigured) {
+            _state.update { it.copy(errorBanner = "Save your Account PIN first before turning on Fingerprint Unlock.") }
+            return
+        }
+        vault.putBoolean(BIOMETRIC_ENABLED_KEY, true)
+        _state.update {
+            it.copy(
+                biometricEnabled = true,
+                errorBanner = null,
+                statusToast = "Fingerprint Unlock turned on."
+            )
+        }
+        onDone()
+    }
+
+    fun requestBackupWords() {
+        if (!isUnlocked()) return
+        val existingPreview = _state.value.backupWordsPreview
+        if (!existingPreview.isNullOrBlank()) {
+            _state.update { it.copy(statusToast = "Write these 12 words on paper and store safely.") }
+            return
+        }
+        if (_state.value.hasPinsConfigured) {
+            _state.update {
+                it.copy(
+                    statusToast = "Backup words were shown once when creating your vault. Use Link Another Device or Safety Settings."
+                )
+            }
+            return
+        }
+        if (!vault.getUnsealedSecret(PENDING_SECRET_HEX_KEY).isNullOrBlank()) {
+            _state.update {
+                it.copy(statusToast = "Restored account key is already queued — set your Account PIN to finish.")
+            }
+            return
+        }
+        ioScope.launch(ioDispatcher) {
+            val res = engineRepo.generateRecoveryWords()
+            res.onSuccess { obj ->
+                val words = obj.optString("words", "")
+                val secretHex = obj.optString("secret_hex", "")
+                if (words.isBlank() || secretHex.isBlank()) {
+                    _state.update { it.copy(errorBanner = "Could not generate backup words.") }
+                    return@launch
+                }
+                vault.putSealedSecret(PENDING_SECRET_HEX_KEY, secretHex)
+                _state.update {
+                    it.copy(
+                        backupWordsPreview = words,
+                        errorBanner = null,
+                        statusToast = "Write these 12 words on paper and store safely."
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorBanner = "Backup word card error: ${err.message}") }
+            }
+        }
+    }
+
+    fun restoreFromWords(wordsInput: String, onDone: () -> Unit = {}) {
+        val norm = wordsInput.trim().lowercase().replace(Regex("\\s+"), " ")
+        if (norm.split(' ').size != 12) {
+            _state.update { it.copy(errorBanner = "Please enter exactly 12 backup words separated by spaces.") }
+            return
+        }
+        ioScope.launch(ioDispatcher) {
+            val res = engineRepo.restoreFromRecoveryWords(norm)
+            res.onSuccess { obj ->
+                val secretHex = obj.optString("secret_hex", "")
+                val npubHex = obj.optString("npub_xonly_hex", "")
+                if (secretHex.length != 64 || npubHex.length != 64) {
+                    _state.update { it.copy(errorBanner = "Restored account key was invalid.") }
+                    return@launch
+                }
+                if (!vault.putSealedSecret(PENDING_SECRET_HEX_KEY, secretHex)) {
+                    _state.update { it.copy(errorBanner = "Hardware Keystore could not seal restored key.") }
+                    return@launch
+                }
+                vault.putSealedSecret(GUARDIAN_NPUB_KEY, npubHex)
+                _state.update {
+                    it.copy(
+                        errorBanner = null,
+                        statusToast = "Account restored! Set Fingerprint or a PIN to continue."
+                    )
+                }
+                onDone()
+            }.onFailure { err ->
+                _state.update { it.copy(errorBanner = "Could not verify those 12 words: ${err.message}") }
+            }
+        }
+    }
+
+    fun connectBunker(rawUri: String) {
+        val parsed = OnboardingV2Helpers.validateBunkerUri(rawUri)
+        if (!parsed.ok) {
+            _state.update { it.copy(bunkerStatus = parsed.error, errorBanner = parsed.error) }
+            return
+        }
+        vault.putString("external_bunker_pubkey", parsed.pubkeyHex)
+        vault.putStringSet("external_bunker_relays", parsed.relays.toSet())
+        _state.update {
+            it.copy(
+                bunkerStatus = "Verified signer ${parsed.pubkeyHex.take(10)}… on ${parsed.relays.size} wss:// relay(s).",
+                errorBanner = null,
+                statusToast = "External signer saved."
+            )
+        }
+    }
+
+    fun finishOnboarding() {
+        vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
+        _state.update {
+            it.copy(
+                onboardingComplete = true,
+                backupWordsPreview = null,
+                errorBanner = null,
+                statusToast = "Welcome to SiON!"
+            )
+        }
+    }
+
+    fun notifyPrivateGooglePending() {
+        _state.update {
+            it.copy(
+                statusToast = "Privacy-first Google Sign-In opens once the server OAuth client ID is configured."
+            )
+        }
     }
 
     fun setRelayConnected(connected: Boolean, url: String?) {
@@ -1309,20 +1535,29 @@ class SionHorizonController(
         _state.update { it.copy(displayName = cleanName, handle = cleanHandle, statusToast = "Profile saved") }
     }
 
-    fun savePins(primaryPin: String, duressPin: String) {
+    fun savePins(primaryPin: String, duressPin: String, onDone: () -> Unit = {}) {
         if (!isUnlocked()) return
-        if (primaryPin.length < 4 || duressPin.length < 4) {
-            _state.update { it.copy(errorBanner = "PINs must be at least 4 characters.") }
+        if (primaryPin.length < 4) {
+            _state.update { it.copy(errorBanner = "Account PIN must be at least 4 characters.") }
             return
         }
-        if (primaryPin == duressPin) {
-            _state.update { it.copy(errorBanner = "Emergency Safety PIN must differ from Account PIN.") }
+        val cleanDuress = duressPin.trim()
+        if (cleanDuress.isNotEmpty() && cleanDuress.length < 4) {
+            _state.update { it.copy(errorBanner = "Extra Privacy PIN must be at least 4 characters (or leave blank).") }
+            return
+        }
+        if (cleanDuress.isNotEmpty() && primaryPin == cleanDuress) {
+            _state.update { it.copy(errorBanner = "Extra Privacy PIN must differ from Account PIN.") }
             return
         }
         ioScope.launch(ioDispatcher) {
-            val prov = engineRepo.provisionVault(primaryPin, duressPin)
-            if (prov.isFailure) {
-                _state.update { it.copy(errorBanner = "Vault setup failed: ${prov.exceptionOrNull()?.message}") }
+            val existingSecretHex = vault.getUnsealedSecret(PENDING_SECRET_HEX_KEY)
+            val provObj = engineRepo.provisionVaultFromSecret(
+                primaryPin = primaryPin,
+                duressPin = cleanDuress.ifEmpty { null },
+                existingSecretHex = existingSecretHex
+            ).getOrElse { err ->
+                _state.update { it.copy(errorBanner = "Vault setup failed: ${err.message}") }
                 return@launch
             }
             val snap = engineRepo.exportVaultSnapshot().getOrElse { err ->
@@ -1333,14 +1568,36 @@ class SionHorizonController(
                 _state.update { it.copy(errorBanner = "Hardware Keystore failed to seal vault snapshot.") }
                 return@launch
             }
+            val cloudShare = provObj.optString("cloud_share", "")
+            val npubHex = provObj.optString("npub_xonly_hex", "")
+            val words12 = provObj.optString("recovery_words_12", "")
+            if (cloudShare.isNotBlank()) vault.putSealedSecret(GUARDIAN_SHARE_KEY, cloudShare)
+            if (npubHex.isNotBlank()) vault.putSealedSecret(GUARDIAN_NPUB_KEY, npubHex)
+            vault.remove(PENDING_SECRET_HEX_KEY)
             vault.putBooleanSync(VAULT_LOCKED_KEY, false)
-            _state.update { it.copy(hasPinsConfigured = true, errorBanner = null, statusToast = "Safety PINs saved in Rust Argon2id vault") }
+            _state.update {
+                it.copy(
+                    hasPinsConfigured = true,
+                    backupWordsPreview = words12.ifBlank { it.backupWordsPreview },
+                    errorBanner = null,
+                    statusToast = if (cleanDuress.isNotEmpty()) {
+                        "Account Lock + Extra Privacy PIN saved"
+                    } else {
+                        "Account PIN saved safely on this device"
+                    }
+                )
+            }
+            onDone()
         }
+    }
+
+    fun saveSinglePin(primaryPin: String, onDone: () -> Unit = {}) {
+        savePins(primaryPin, "", onDone = onDone)
     }
 
     fun lockScreen() {
         if (!_state.value.hasPinsConfigured) {
-            _state.update { it.copy(errorBanner = "Set your Account PIN and Emergency PIN before locking.") }
+            _state.update { it.copy(errorBanner = "Set your Account PIN before locking.") }
             return
         }
         vault.putBooleanSync(VAULT_LOCKED_KEY, true)
