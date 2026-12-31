@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0f17" />
   <title>SION</title>
   <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="stylesheet" href="styles.css?v=32" />
+  <link rel="stylesheet" href="styles.css?v=33" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -111,6 +111,29 @@
     <main class="horizon-main">
       <!-- VIEW 1: SOCIAL FEED -->
       <section id="view-feed" class="view-section">
+        <!-- Non-blocking Guest Banner (shown on shared post links when signed out) -->
+        <aside id="guest-post-banner" class="horizon-card guest-post-banner" aria-label="Join SiON" hidden>
+          <p class="guest-post-banner-text">You're viewing a shared post on SiON. Sign in to like, comment, or post.</p>
+          <div class="guest-post-banner-actions">
+            <button type="button" id="btn-guest-banner-signin" class="btn-horizon-primary btn-compact">Sign In / Join</button>
+            <button type="button" id="btn-guest-banner-app" class="btn-back-pill btn-compact">Get App</button>
+            <button type="button" id="btn-guest-banner-dismiss" class="btn-back-pill btn-compact" aria-label="Dismiss banner">×</button>
+          </div>
+        </aside>
+
+        <!-- Shared Post Spotlight (populated for ?post=<64-hex> or #post-<64-hex>) -->
+        <section id="post-spotlight-section" class="horizon-card post-spotlight-section" aria-live="polite" hidden>
+          <div class="post-spotlight-head">
+            <span id="post-spotlight-heading" class="eyebrow-label">Shared Post</span>
+            <button type="button" id="btn-spotlight-back" class="btn-back-pill">← All Posts</button>
+          </div>
+          <p id="post-spotlight-status" class="micro-muted post-spotlight-status" hidden></p>
+          <div class="post-spotlight-retry-wrap">
+            <button type="button" id="btn-spotlight-retry" class="btn-secondary-sm" hidden>Retry</button>
+          </div>
+          <div id="post-spotlight-card" class="post-spotlight-card"></div>
+        </section>
+
         <!-- 15s Voice & Photo Story Rings -->
         <section id="story-strip" class="horizon-card story-card" aria-label="Voice and Photo Stories">
           <div class="card-head-row">
@@ -1068,6 +1091,7 @@
         <button type="button" id="onb-opt-google" class="btn-back-pill onb-sheet-btn">Continue Privately with Google</button>
         <button type="button" id="onb-opt-words" class="btn-back-pill onb-sheet-btn">Restore with Backup Word Card</button>
       </div>
+      <button type="button" id="onb-open-store-picker" class="btn-link-subtle">Or get the SiON Android App</button>
       <div class="picker-info-links">
         <a href="/about.html">About</a>
         <span aria-hidden="true">·</span>
@@ -1251,7 +1275,7 @@
 
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="app.js?v=32"></script>
+  <script type="module" src="app.js?v=33"></script>
   <script src="trust_config.js" defer></script>
   <script src="pwa_frontier.js" defer></script>
   <script src="unified_wave15.js" defer></script>

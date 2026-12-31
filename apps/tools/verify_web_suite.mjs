@@ -10,7 +10,13 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { generateNip5aEventForSite } from "./build_nip5a_manifests.mjs";
-import { IsomorphicWebRuntime } from "../web-pwa-nsite/public/app.js";
+import {
+  IsomorphicWebRuntime,
+  buildPostDeepLinkFilters,
+  extractSafeHttpsSegments,
+  isValidNostrEventId,
+  parsePostDeepLink,
+} from "../web-pwa-nsite/public/app.js";
 import { LANGUAGES, TRANSLATIONS } from "../web-pwa-nsite/public/i18n.js";
 import { INDIA_LOCATIONS, buildCustomWardRecord, isValidGeohash7 } from "../web-pwa-nsite/public/locations.js";
 import {
@@ -961,6 +967,121 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   let bigMaxRejected = false;
   try { await altchaMod.solveAltchaChallenge({ ...ch, maxnumber: 500001 }); } catch { bigMaxRejected = true; }
   assert.equal(bigMaxRejected, true, "ALTCHA solver must reject oversized maxnumber");
+}
+
+// #110: Deep-link ?post=<event_id> reader, safe HTTPS linkifier & non-blocking guest banner checks
+{
+  const validId = "44ddd6d597574aeace044780f2e2a62504f16fc7a57f29211a52077afbd883d4";
+  assert.equal(isValidNostrEventId(validId), true);
+  assert.equal(isValidNostrEventId(validId.toUpperCase()), false);
+  assert.equal(isValidNostrEventId(validId.slice(0, 63)), false);
+  assert.equal(isValidNostrEventId(validId + " "), false);
+  assert.equal(isValidNostrEventId("<script>alert(1)</script>"), false);
+
+  assert.deepEqual(parsePostDeepLink(`?post=${validId}&src=bsky`, ""), {
+    present: true,
+    valid: true,
+    postId: validId,
+    source: "bsky",
+  });
+  assert.deepEqual(parsePostDeepLink("", `#post-${validId}`), {
+    present: true,
+    valid: true,
+    postId: validId,
+    source: null,
+  });
+  assert.deepEqual(parsePostDeepLink("", ""), {
+    present: false,
+    valid: false,
+    postId: null,
+    source: null,
+  });
+  assert.deepEqual(parsePostDeepLink("?post=%3Cscript%3Ealert(1)%3C/script%3E&src=bad!src", ""), {
+    present: true,
+    valid: false,
+    postId: null,
+    source: null,
+  });
+  assert.deepEqual(parsePostDeepLink(`?post=${validId.toUpperCase()}`, ""), {
+    present: true,
+    valid: false,
+    postId: null,
+    source: null,
+  });
+  assert.deepEqual(parsePostDeepLink(`?post=${validId.slice(0, 16)}`, ""), {
+    present: true,
+    valid: false,
+    postId: null,
+    source: null,
+  });
+  assert.deepEqual(parsePostDeepLink(`?post=${validId}%20`, ""), {
+    present: true,
+    valid: false,
+    postId: null,
+    source: null,
+  });
+  assert.deepEqual(parsePostDeepLink(`?post=../${validId}`, ""), {
+    present: true,
+    valid: false,
+    postId: null,
+    source: null,
+  });
+
+  const filters = buildPostDeepLinkFilters(validId);
+  assert.deepEqual(filters, [
+    { ids: [validId] },
+    { kinds: [1, 5, 6, 7], "#e": [validId], limit: 200 },
+  ]);
+  assert.throws(() => buildPostDeepLinkFilters("not-a-valid-id"), RangeError);
+  assert.throws(() => buildPostDeepLinkFilters(validId.toUpperCase()), RangeError);
+
+  const sampleText = "See https://sionhub.com/gazette/279172?src=nostr. Ignore javascript:alert(1) and data:text/html,<svg> and http://insecure.example/x";
+  const segs = extractSafeHttpsSegments(sampleText);
+  assert.equal(segs.map((s) => s.value).join(""), sampleText, "linkifier must preserve exact text");
+  const links = segs.filter((s) => s.type === "link");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].value, "https://sionhub.com/gazette/279172?src=nostr");
+  assert.equal(links[0].href, "https://sionhub.com/gazette/279172?src=nostr");
+
+  const credUrl = "Bad https://user:pass@evil.example/x link";
+  assert.equal(extractSafeHttpsSegments(credUrl).filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("Bad https://@evil.example/x link").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("Bad https://evil.example\\@sionhub.com link").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("Bad https://sionhub.com/\u202eevil link").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("javascript:https://sionhub.com/").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("data:text/html,https://sionhub.com/").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("Bad https://127.0.0.1:8447/").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("Bad https://localhost:8447/").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("Bad https://192.168.1.1/admin").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("Bad https://10.0.0.1/").filter((s) => s.type === "link").length, 0);
+  assert.equal(extractSafeHttpsSegments("Bad https://[::1]:8447/").filter((s) => s.type === "link").length, 0);
+  const quotedLinks = extractSafeHttpsSegments("Check 'https://sionhub.com/a' and `https://sionhub.com/b`.").filter((s) => s.type === "link");
+  assert.equal(quotedLinks.length, 2);
+  assert.equal(quotedLinks[0].value, "https://sionhub.com/a");
+  assert.equal(quotedLinks[1].value, "https://sionhub.com/b");
+  assert.deepEqual(parsePostDeepLink("?src=bsky", `#post-${validId}`), {
+    present: true,
+    valid: true,
+    postId: validId,
+    source: "bsky",
+  });
+
+  const parenUrl = "Ref (https://sionhub.com/wiki/Rule_(2026)).";
+  const parenLinks = extractSafeHttpsSegments(parenUrl).filter((s) => s.type === "link");
+  assert.equal(parenLinks.length, 1);
+  assert.equal(parenLinks[0].value, "https://sionhub.com/wiki/Rule_(2026)");
+
+  const appSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../web-pwa-nsite/public/app.js"), "utf8");
+  assert.ok(appSrc.includes("resumeDeepLinkAfterUnlock"), "app.js must resume deep-link fetch after vault unlock");
+  assert.ok(appSrc.includes("${delId}:${ev.pubkey}"), "app.js must key pendingDeletions by eventId:pubkey");
+  assert.ok(appSrc.includes("replyStore[key].some((r) => r.id && r.id === ev.id)"), "app.js must dedupe replies by event id");
+
+  assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
+  assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
+  assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=33'), "index.html must bump app.js?v=33");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=33'), "index.html must bump styles.css?v=33");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v33";'), "sw.js must bump CACHE_NAME to sion-web-v33");
 }
 
 console.log("All Module 10 & SION Horizon assertions passed!");

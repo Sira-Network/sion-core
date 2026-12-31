@@ -1453,3 +1453,61 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 .info-card { background: var(--surface-solid, var(--surface)); border: 1px solid var(--border); border-radius: 18px; padding: 18px 20px; box-shadow: var(--shadow); }
 .info-card h1, .info-card h2 { margin: 0 0 8px; }
 .info-card p, .info-card li { color: var(--muted); line-height: 1.55; }
+
+/* Shared post deep-link spotlight & compact non-blocking guest banner */
+.guest-post-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-color: var(--accent);
+  background: var(--accent-soft, var(--surface-2));
+}
+.guest-post-banner[hidden] { display: none; }
+.guest-post-banner-text {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+  flex: 1 1 220px;
+}
+.guest-post-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.btn-compact {
+  padding: 6px 12px;
+  font-size: 0.82rem;
+  min-height: 32px;
+}
+.post-spotlight-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-color: var(--accent);
+  padding: 14px;
+}
+.post-spotlight-section[hidden] { display: none; }
+.post-spotlight-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.post-spotlight-status { margin: 0; }
+.post-spotlight-retry-wrap { display: flex; }
+.post-spotlight-card .post-card {
+  box-shadow: none;
+  border-color: var(--border);
+  margin: 0;
+}
+.post-link {
+  color: var(--accent);
+  text-decoration: underline;
+  word-break: break-all;
+}
+.post-link:hover, .post-link:focus-visible { opacity: 0.85; }
