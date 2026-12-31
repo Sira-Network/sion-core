@@ -1,0 +1,6 @@
+SiON Node v2.2.0:
+- New simplified 4-step Onboarding v2 with plain-English copy and Help Center.
+- Hardware-backed Fingerprint Unlock (BIOMETRIC_STRONG Keystore CryptoObject) protecting the Rust Argon2id vault.
+- Live username availability checks with NIP-05 verification support and 1-tap suggestions.
+- Optional Backup Word Card (12 words) with fail-closed account restoration.
+- Hardened bunker:// SSRF protection (canonical IPv4/IPv6 validation), branded unlock screen separation, and security fixes.
