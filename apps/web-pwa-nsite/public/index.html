@@ -1014,10 +1014,12 @@
           <div class="micro-muted">Quick, private, stays on your device</div>
         </div>
       </div>
-      <input id="onb-pin-input" type="password" class="horizon-input" maxlength="64" placeholder="Simple 6-digit PIN (fallback)" autocomplete="new-password" hidden />
-      <button type="button" id="onb-enable-bio" class="btn-horizon-primary onb-cta">Turn On Fingerprint / Face Unlock</button>
-      <button type="button" id="onb-toggle-pin" class="btn-back-pill onb-cta">Use a simple 6-digit PIN instead</button>
-      <button type="button" id="onb-save-pin" class="btn-horizon-primary onb-cta" hidden>Save PIN &amp; Continue →</button>
+      <label class="field-group" for="onb-pin-input">
+        <span>Quick 6-digit PIN (used as backup unlock)</span>
+        <input id="onb-pin-input" type="password" inputmode="numeric" class="horizon-input" maxlength="64" placeholder="Enter 4–6+ digit PIN" autocomplete="new-password" />
+      </label>
+      <button type="button" id="onb-enable-bio" class="btn-horizon-primary onb-cta">Save PIN &amp; Turn On Fingerprint</button>
+      <button type="button" id="onb-save-pin" class="btn-back-pill onb-cta">Save PIN Only →</button>
       <button type="button" id="onb-open-help" class="btn-link-subtle">How does SiON keep my account safe?</button>
     </div>
 

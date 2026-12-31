@@ -3748,7 +3748,78 @@ function mountBrowserUi() {
     );
   }
 
-  $("btn-enable-passkey")?.addEventListener("click", async () => {
+  const BIO_IDB_NAME = "sion_bio_keystore_v1";
+  const BIO_IDB_STORE = "keys";
+  const BIO_IDB_KEY = "wrap_aes_key";
+
+  function openBioKeyDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === "undefined") {
+        reject(new Error("IndexedDB unavailable"));
+        return;
+      }
+      const req = indexedDB.open(BIO_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(BIO_IDB_STORE)) {
+          req.result.createObjectStore(BIO_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+    });
+  }
+
+  async function saveNonExtractableBioKey(key) {
+    const db = await openBioKeyDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(BIO_IDB_STORE, "readwrite");
+      tx.objectStore(BIO_IDB_STORE).put(key, BIO_IDB_KEY);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error || new Error("Key save failed")); };
+    });
+  }
+
+  async function loadNonExtractableBioKey() {
+    const db = await openBioKeyDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(BIO_IDB_STORE, "readonly");
+      const req = tx.objectStore(BIO_IDB_STORE).get(BIO_IDB_KEY);
+      req.onsuccess = () => { db.close(); resolve(req.result || null); };
+      req.onerror = () => { db.close(); reject(req.error || new Error("Key load failed")); };
+    });
+  }
+
+  function wipeBioKeyDb() {
+    try {
+      if (typeof indexedDB !== "undefined") indexedDB.deleteDatabase(BIO_IDB_NAME);
+    } catch {}
+  }
+
+  function b64UrlToBytes(str) {
+    const norm = String(str || "").replace(/-/g, "+").replace(/_/g, "/");
+    const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+    return Uint8Array.from(atob(norm + pad), (c) => c.charCodeAt(0));
+  }
+
+  async function enrollWebBiometric(pinForWrap) {
+    if (!engine) {
+      showToast("Privacy engine still loading");
+      return { ok: false, reason: "engine_loading" };
+    }
+    if (!window.isSecureContext || !navigator.credentials?.create) {
+      showToast("Fingerprint unlock requires HTTPS and a supported browser.");
+      return { ok: false, reason: "unsupported" };
+    }
+    const cleanPin = String(pinForWrap || "").trim();
+    if (cleanPin.length < 4) {
+      showToast("Enter your Account PIN first before turning on Fingerprint Unlock.");
+      return { ok: false, reason: "pin_required" };
+    }
+    const snapJson = engineCall({ op: "export_vault_snapshot" }).snapshot_json || "";
+    if (!snapJson) {
+      showToast("Save your Account PIN first before turning on Fingerprint Unlock.");
+      return { ok: false, reason: "no_vault" };
+    }
     try {
       const challenge = new Uint8Array(32);
       crypto.getRandomValues(challenge);
@@ -3759,51 +3830,76 @@ function mountBrowserUi() {
       const cred = await navigator.credentials.create({
         publicKey: {
           challenge,
-          rp: { name: "SION" },
-          user: { id: userId, name: profile.handle, displayName: profile.name },
-          pubKeyCredParams: [{ alg: -7, type: "public-key" }],
-          authenticatorSelection: { userVerification: "required" },
+          rp: { name: "SiON" },
+          user: { id: userId, name: profile.handle || "member", displayName: profile.name || "Member" },
+          // EdDSA (-8), ES256 (-7), RS256 (-257) per modern-web-guidance passkeys guide
+          pubKeyCredParams: [
+            { alg: -8, type: "public-key" },
+            { alg: -7, type: "public-key" },
+            { alg: -257, type: "public-key" },
+          ],
+          authenticatorSelection: {
+            authenticatorAttachment: "platform",
+            userVerification: "required",
+            residentKey: "preferred",
+          },
           extensions: { prf: { eval: { first: prfSalt } } },
           timeout: 60000,
         },
       });
-      if (cred && cred.rawId) {
-        if (!engine) {
-          showToast("Privacy engine still loading");
-          return;
-        }
-        const prfRes = cred.getClientExtensionResults?.()?.prf?.results?.first;
-        const snapJson = engineCall({ op: "export_vault_snapshot" }).snapshot_json || "";
-        const pinForWrap = $("pin-primary")?.value.trim() || "";
-        if (!prfRes || !snapJson || !pinForWrap) {
-          showToast("Enter your Main PIN first and use a PRF-capable Passkey to wrap the vault.");
-          return;
-        }
-        const aesKey = await derivePrfKey(prfRes);
-        if (!aesKey) {
-          showToast("Passkey PRF key derivation failed");
-          return;
-        }
-        const iv = new Uint8Array(12);
-        crypto.getRandomValues(iv);
-        const secretPayload = JSON.stringify({ snapshot_json: snapJson, pin: pinForWrap });
-        const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, new TextEncoder().encode(secretPayload));
-        saveJsonStorage("passkey_cred_id", bytesToBase64(new Uint8Array(cred.rawId)));
-        saveJsonStorage("passkey_prf_salt", bytesToBase64(prfSalt));
-        saveJsonStorage("passkey_wrapped_vault", { iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(ct)) });
-        if ($("btn-unlock-passkey")) $("btn-unlock-passkey").hidden = false;
-        showToast("Hardware Passkey vault lock ready");
+      if (!cred || !cred.rawId) {
+        return { ok: false, reason: "cancelled" };
       }
+      const prfRes = cred.getClientExtensionResults?.()?.prf?.results?.first;
+      const iv = new Uint8Array(12);
+      crypto.getRandomValues(iv);
+      const secretPayload = new TextEncoder().encode(JSON.stringify({ snapshot_json: snapJson, pin: cleanPin }));
+      let mode = "prf";
+      let aesKey = null;
+      if (prfRes) {
+        aesKey = await derivePrfKey(prfRes);
+      }
+      if (!aesKey) {
+        // Fallback for Windows Hello / Firefox / browsers without WebAuthn PRF:
+        // non-extractable AES-256-GCM key stored in IndexedDB, gated by real WebAuthn UV assertion.
+        mode = "webauthn_idb";
+        aesKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+        await saveNonExtractableBioKey(aesKey);
+      }
+      const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, secretPayload);
+      saveJsonStorage("passkey_cred_id", bytesToBase64(new Uint8Array(cred.rawId)));
+      saveJsonStorage("passkey_prf_salt", bytesToBase64(prfSalt));
+      saveJsonStorage("passkey_mode", mode);
+      saveJsonStorage("passkey_wrapped_vault", { iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(ct)) });
+      if ($("btn-unlock-passkey")) $("btn-unlock-passkey").hidden = false;
+      if ($("btn-normal-unlock-bio")) $("btn-normal-unlock-bio").hidden = false;
+      showToast(mode === "prf" ? "Fingerprint Unlock ready (hardware-bound)!" : "Fingerprint Unlock ready on this device!");
+      return { ok: true, mode };
     } catch (e) {
-      showToast(errText(e));
+      const msg = e?.name === "NotAllowedError"
+        ? "Fingerprint prompt cancelled — you can retry or use your PIN."
+        : e?.name === "NotSupportedError"
+        ? "No Fingerprint/Face sensor available in this browser — use your PIN."
+        : "Fingerprint setup failed: " + errText(e);
+      showToast(msg);
+      return { ok: false, reason: e?.name || "error" };
     }
-  });
+  }
 
-  $("btn-unlock-passkey")?.addEventListener("click", async () => {
+  async function unlockWebBiometric() {
+    const showErr = (msg) => {
+      if ($("decoy-error")) $("decoy-error").hidden = false;
+      if ($("normal-lock-error")) {
+        $("normal-lock-error").textContent = msg || "Fingerprint unlock didn't work — enter your PIN instead.";
+        $("normal-lock-error").hidden = false;
+      }
+    };
     try {
       const idB64 = loadJsonStorage("passkey_cred_id", "");
-      if (!idB64) {
-        $("decoy-error").hidden = false;
+      const wrapped = loadJsonStorage("passkey_wrapped_vault", null);
+      const mode = loadJsonStorage("passkey_mode", "prf");
+      if (!idB64 || !wrapped || !engine) {
+        showErr("Fingerprint unlock isn't set up yet — enter your PIN.");
         return;
       }
       const raw = Uint8Array.from(atob(idB64), (c) => c.charCodeAt(0));
@@ -3811,34 +3907,56 @@ function mountBrowserUi() {
       const saltBytes = saltB64 ? Uint8Array.from(atob(saltB64), (c) => c.charCodeAt(0)) : new Uint8Array(32);
       const challenge = new Uint8Array(32);
       crypto.getRandomValues(challenge);
-      const assertion = await navigator.credentials.get({
-        publicKey: {
-          challenge,
-          allowCredentials: [{ id: raw, type: "public-key" }],
-          userVerification: "required",
-          extensions: { prf: { eval: { first: saltBytes } } },
-          timeout: 60000,
-        },
-      });
-      const wrapped = loadJsonStorage("passkey_wrapped_vault", null);
-      const prfRes = assertion?.getClientExtensionResults?.()?.prf?.results?.first;
-      if (!assertion || !wrapped || !prfRes || !engine) {
-        $("decoy-error").hidden = false;
+      const reqOpts = {
+        challenge,
+        allowCredentials: [{ id: raw, type: "public-key" }],
+        userVerification: "required",
+        timeout: 60000,
+      };
+      if (mode === "prf") {
+        reqOpts.extensions = { prf: { eval: { first: saltBytes } } };
+      }
+      const assertion = await navigator.credentials.get({ publicKey: reqOpts });
+      if (!assertion || !assertion.response?.clientDataJSON || !assertion.response?.authenticatorData || !assertion.response?.signature) {
+        showErr("Fingerprint verification failed — enter your PIN.");
         return;
       }
-      const aesKey = await derivePrfKey(prfRes);
+      const clientData = JSON.parse(new TextDecoder().decode(new Uint8Array(assertion.response.clientDataJSON)));
+      const gotChal = b64UrlToBytes(clientData.challenge);
+      const chalMatch = gotChal.length === challenge.length && gotChal.every((b, i) => b === challenge[i]);
+      if (!chalMatch || clientData.origin !== window.location.origin || clientData.type !== "webauthn.get") {
+        showErr("Security check failed — enter your PIN.");
+        return;
+      }
+      const authFlags = new Uint8Array(assertion.response.authenticatorData)[32] || 0;
+      // Require User Present (0x01) AND User Verified (0x04)
+      if ((authFlags & 0x05) !== 0x05) {
+        showErr("Device did not confirm fingerprint — enter your PIN.");
+        return;
+      }
+      let aesKey = null;
+      if (mode === "prf") {
+        const prfRes = assertion.getClientExtensionResults?.()?.prf?.results?.first;
+        aesKey = await derivePrfKey(prfRes);
+      } else {
+        aesKey = await loadNonExtractableBioKey();
+      }
+      if (!aesKey) {
+        showErr("Saved fingerprint key missing — unlock with your PIN and turn it on again.");
+        return;
+      }
       const iv = Uint8Array.from(atob(wrapped.iv), (c) => c.charCodeAt(0));
       const ct = Uint8Array.from(atob(wrapped.ct), (c) => c.charCodeAt(0));
       const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct);
       const payload = JSON.parse(new TextDecoder().decode(pt));
       if (!payload?.snapshot_json || !payload?.pin) {
-        $("decoy-error").hidden = false;
+        showErr("Saved fingerprint unlock data invalid — enter your PIN.");
         return;
       }
       engineCall({ op: "import_vault_snapshot", snapshot_json: payload.snapshot_json });
       const st = engineCall({ op: "unlock_vault", pin: payload.pin });
       if (st.mode !== "PRIMARY_CITIZEN") {
-        $("decoy-error").hidden = false;
+        showErr("PIN verification failed — enter your PIN.");
         return;
       }
       $("decoy-shell").hidden = true;
@@ -3848,9 +3966,17 @@ function mountBrowserUi() {
       if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
       if (!relay.ws && !relay.wiped) relay.connect();
     } catch {
-      $("decoy-error").hidden = false;
-      if ($("normal-lock-error")) $("normal-lock-error").hidden = false;
+      showErr("Fingerprint cancelled or unavailable — enter your PIN.");
     }
+  }
+
+  $("btn-enable-passkey")?.addEventListener("click", async () => {
+    const pinForWrap = $("pin-primary")?.value.trim() || "";
+    await enrollWebBiometric(pinForWrap);
+  });
+
+  $("btn-unlock-passkey")?.addEventListener("click", async () => {
+    await unlockWebBiometric();
   });
 
   let pendingRestoreSecretHex = "";
@@ -4762,7 +4888,7 @@ function mountBrowserUi() {
     }
     for (const k of [
       "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
-      "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault",
+      "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault", "passkey_mode",
       "guardian_npub", "guardian_enrolled", "vault_snapshot",
       "onboarding_v2_done", "nip46_bunker", "use_nip07", "handled_welcomes",
       "liked", "reposted", "repostEventIds", "myReactionEventIds", "node_limits", "alert_prefs", "pollVotes", "credits", "contrib", "p2p_code", "prefs",
@@ -4770,6 +4896,7 @@ function mountBrowserUi() {
       localStorage.removeItem(STORAGE_PREFIX + k);
     }
     sessionStorage.removeItem("sion_last_recovery_words");
+    wipeBioKeyDb();
     pendingRestoreSecretHex = "";
     localStorage.removeItem(OUTBOX_STORAGE_KEY);
     localStorage.removeItem("sion_sira_node_roles_v1");
@@ -5075,7 +5202,7 @@ function mountBrowserUi() {
       for (const l of LANGUAGES) {
         const opt = document.createElement("option");
         opt.value = l.code;
-        opt.textContent = `${l.nativeName} (${l.name})`;
+        opt.textContent = l.nativeName === l.englishName ? l.nativeName : `${l.nativeName} (${l.englishName})`;
         onbLang.appendChild(opt);
       }
       onbLang.value = prefs.lang || "en-IN";
@@ -5197,60 +5324,64 @@ function mountBrowserUi() {
       showOnboardingStep("onb-step-3");
     });
 
-    // Screen 3: Fingerprint/Face Unlock or 6-digit PIN fallback
-    $("onb-toggle-pin")?.addEventListener("click", () => {
-      if ($("onb-pin-input")) $("onb-pin-input").hidden = false;
-      if ($("onb-save-pin")) $("onb-save-pin").hidden = false;
-    });
+    // Screen 3: PIN-first + Fingerprint/Face Unlock
     const finishToStep4 = () => {
       if ($("onb-done-handle")) $("onb-done-handle").textContent = `${profile.name} (${profile.handle})`;
       saveJsonStorage("onboarding_v2_done", true);
       showOnboardingStep("onb-step-4");
     };
+    const claimHandleIfPossible = async (claimSk) => {
+      if (!engine || !claimSk || !profile.handle) return;
+      try {
+        const ts = Math.floor(Date.now() / 1000);
+        const signed = engineCall({
+          op: "sign_handle_claim",
+          secret_hex: claimSk,
+          handle: profile.handle,
+          ts_utc: ts,
+        });
+        await fetch("/api/guardian/handles/claim", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(signed),
+        });
+      } catch {}
+    };
     $("onb-enable-bio")?.addEventListener("click", async () => {
-      const hasVault = Boolean(loadJsonStorage("vault_snapshot", ""));
-      if (!hasVault) {
-        if ($("onb-pin-input")) $("onb-pin-input").hidden = false;
-        if ($("onb-save-pin")) $("onb-save-pin").hidden = false;
-        showToast("Choose a quick 6-digit PIN first — you can turn on Fingerprint Unlock right after.");
+      const pin = $("onb-pin-input")?.value.trim() || "";
+      if (pin.length < 4) {
+        showToast("Enter a quick 4–6 digit PIN first, then tap again.");
+        $("onb-pin-input")?.focus?.();
         return;
       }
-      if (typeof navigator !== "undefined" && navigator.credentials?.create) {
-        $("btn-enable-passkey")?.click();
+      const claimSk = pendingRestoreSecretHex || profile.secretKeyHex || "";
+      const savedOk = Boolean(loadJsonStorage("vault_snapshot", "")) || await saveVaultPinsFromValues(pin, "");
+      if (!savedOk) return;
+      await claimHandleIfPossible(claimSk);
+      const bioRes = await enrollWebBiometric(pin);
+      if ($("onb-pin-input")) $("onb-pin-input").value = "";
+      if (bioRes.ok) {
         finishToStep4();
       } else {
-        if ($("onb-pin-input")) $("onb-pin-input").hidden = false;
-        if ($("onb-save-pin")) $("onb-save-pin").hidden = false;
-        showToast("Fingerprint unlock isn't available here — please choose a 6-digit PIN.");
+        // Vault is already safely provisioned with PIN; let user retry Fingerprint or continue with PIN.
+        if ($("onb-save-pin")) $("onb-save-pin").textContent = "Continue with PIN →";
       }
     });
     $("onb-save-pin")?.addEventListener("click", async () => {
       const pin = $("onb-pin-input")?.value.trim() || "";
+      if (loadJsonStorage("vault_snapshot", "") && pin.length === 0) {
+        finishToStep4();
+        return;
+      }
       if (pin.length < 4) {
         showToast("PIN must be at least 4 characters");
         return;
       }
-      // Capture key only for optional handle claim before vault provisioning scrubs it.
       const claimSk = pendingRestoreSecretHex || profile.secretKeyHex || "";
       const savedOk = await saveVaultPinsFromValues(pin, "");
       if (!savedOk) return;
       if ($("onb-pin-input")) $("onb-pin-input").value = "";
-      if (engine && claimSk && profile.handle) {
-        try {
-          const ts = Math.floor(Date.now() / 1000);
-          const signed = engineCall({
-            op: "sign_handle_claim",
-            secret_hex: claimSk,
-            handle: profile.handle,
-            ts_utc: ts,
-          });
-          await fetch("/api/guardian/handles/claim", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(signed),
-          });
-        } catch {}
-      }
+      await claimHandleIfPossible(claimSk);
       finishToStep4();
     });
 

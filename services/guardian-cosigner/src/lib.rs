@@ -182,6 +182,12 @@ struct PersistedStateV2 {
     npub_to_handle: BTreeMap<String, String>,
     #[serde(default)]
     zklogin_used_nonces: BTreeMap<String, i64>,
+    #[serde(default)]
+    suspended_npubs: BTreeSet<String>,
+    #[serde(default)]
+    extra_reserved_handles: BTreeSet<String>,
+    #[serde(default)]
+    released_reserved_handles: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -322,6 +328,7 @@ pub struct GuardianCosignerService {
     oidc_google_client_id: Option<String>,
     oidc_google_issuer: String,
     oidc_pinned_jwks: Vec<OidcPublicJwkRecord>,
+    admin_token: Option<String>,
 }
 
 impl fmt::Debug for GuardianCosignerService {
@@ -370,7 +377,20 @@ impl GuardianCosignerService {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://accounts.google.com".to_string()),
             oidc_pinned_jwks: Self::load_oidc_pinned_jwks_from_env(),
+            admin_token: Self::load_admin_token_from_env(),
         })
+    }
+
+    fn load_admin_token_from_env() -> Option<String> {
+        std::env::var("GUARDIAN_ADMIN_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("SION_OWNER_TOKEN").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 16)
+    }
+
+    pub fn set_admin_token(&mut self, token: Option<String>) {
+        self.admin_token = token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     }
 
     pub fn set_role(&mut self, role: GuardianRole) {
@@ -447,6 +467,9 @@ impl GuardianCosignerService {
                         handles: BTreeMap::new(),
                         npub_to_handle: BTreeMap::new(),
                         zklogin_used_nonces: BTreeMap::new(),
+                        suspended_npubs: BTreeSet::new(),
+                        extra_reserved_handles: BTreeSet::new(),
+                        released_reserved_handles: BTreeSet::new(),
                     },
                     true,
                 )
@@ -480,6 +503,7 @@ impl GuardianCosignerService {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://accounts.google.com".to_string()),
             oidc_pinned_jwks: Self::load_oidc_pinned_jwks_from_env(),
+            admin_token: Self::load_admin_token_from_env(),
         };
         if migrated_from_v1 {
             svc.persist_state(&svc.state)?;
@@ -631,6 +655,12 @@ impl GuardianCosignerService {
             ("POST", "/recovery-enroll") => self.handle_recovery_enroll(body),
             ("POST", "/recovery-sign") => self.handle_recovery_sign(body, now_utc),
             ("POST", "/revoke") => self.handle_revoke(body),
+            ("GET", "/admin/users") => self.handle_admin_list_users(headers),
+            ("POST", "/admin/users/suspend") => self.handle_admin_suspend_user(headers, body),
+            ("POST", "/admin/users/delete") => self.handle_admin_delete_user(headers, body),
+            ("POST", "/admin/handles/reassign") => self.handle_admin_reassign_handle(headers, body, now_utc),
+            ("GET", "/admin/reserved-handles") => self.handle_admin_list_reserved(headers),
+            ("POST", "/admin/reserved-handles") => self.handle_admin_update_reserved(headers, body),
             _ => HttpResponse::err(404, "Not Found", "unknown guardian endpoint"),
         }
     }
@@ -715,6 +745,9 @@ impl GuardianCosignerService {
             Ok(r) => r,
             Err(resp) => return resp,
         };
+        if self.state.suspended_npubs.contains(&rec.npub_hex) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
         let npub_key = rec.npub_hex.clone();
         let share = rec.cloud_share.clone();
 
@@ -760,6 +793,9 @@ impl GuardianCosignerService {
             Ok(r) => r,
             Err(resp) => return resp,
         };
+        if self.state.suspended_npubs.contains(&rec.npub_hex) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
         let npub_key = rec.npub_hex.clone();
         let share = rec.cloud_share.clone();
 
@@ -1585,7 +1621,7 @@ fn allow_window_hit(win: &mut (i64, u32), now_utc: i64, max_per_min: u32) -> boo
     true
 }
 
-fn validate_handle(raw: &str) -> Result<String, &'static str> {
+fn validate_handle_format(raw: &str) -> Result<String, &'static str> {
     let h = raw.trim().trim_start_matches('@').to_ascii_lowercase();
     if h.len() < 3 || h.len() > 24 {
         return Err("handle must be 3 to 24 characters");
@@ -1599,13 +1635,23 @@ fn validate_handle(raw: &str) -> Result<String, &'static str> {
     if h.starts_with('_') || h.ends_with('_') || h.contains("__") {
         return Err("cannot start, end, or repeat underscores");
     }
+    Ok(h)
+}
+
+#[cfg(test)]
+fn validate_handle(raw: &str) -> Result<String, &'static str> {
+    let h = validate_handle_format(raw)?;
     if RESERVED_HANDLES.contains(&h.as_str()) {
         return Err("this name is reserved");
     }
     Ok(h)
 }
 
-fn suggest_handles(base: &str, taken: &BTreeMap<String, HandleRecord>) -> Vec<String> {
+fn suggest_handles_with_reserved(
+    base: &str,
+    taken: &BTreeMap<String, HandleRecord>,
+    reserved: &BTreeSet<String>,
+) -> Vec<String> {
     let clean: String = base
         .trim()
         .trim_start_matches('@')
@@ -1623,7 +1669,11 @@ fn suggest_handles(base: &str, taken: &BTreeMap<String, HandleRecord>) -> Vec<St
     let mut out = Vec::new();
     for sfx in suffixes {
         let cand = format!("{stem}{sfx}");
-        if cand.len() <= 24 && validate_handle(&cand).is_ok() && !taken.contains_key(&cand) {
+        if cand.len() <= 24
+            && validate_handle_format(&cand).is_ok()
+            && !reserved.contains(&cand)
+            && !taken.contains_key(&cand)
+        {
             out.push(cand);
             if out.len() >= 3 {
                 break;
@@ -1634,15 +1684,281 @@ fn suggest_handles(base: &str, taken: &BTreeMap<String, HandleRecord>) -> Vec<St
 }
 
 impl GuardianCosignerService {
+    fn effective_reserved_set(&self) -> BTreeSet<String> {
+        let mut set: BTreeSet<String> = RESERVED_HANDLES.iter().map(|s| s.to_string()).collect();
+        for rel in &self.state.released_reserved_handles {
+            set.remove(rel);
+        }
+        for add in &self.state.extra_reserved_handles {
+            set.insert(add.clone());
+        }
+        set
+    }
+
+    fn validate_handle_live(&self, raw: &str) -> Result<String, &'static str> {
+        let h = validate_handle_format(raw)?;
+        if self.effective_reserved_set().contains(&h) {
+            return Err("this name is reserved");
+        }
+        Ok(h)
+    }
+
+    fn require_admin(&self, headers: &BTreeMap<String, String>) -> Result<(), HttpResponse> {
+        let Some(expected) = self.admin_token.as_deref() else {
+            return Err(HttpResponse::err(
+                503,
+                "Service Unavailable",
+                "admin token not configured (GUARDIAN_ADMIN_TOKEN / SION_OWNER_TOKEN missing)",
+            ));
+        };
+        let got = headers
+            .get("x-sion-admin-token")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let exp_hash = Sha256::digest(expected.as_bytes());
+        let got_hash = Sha256::digest(got.as_bytes());
+        if got.is_empty() || !bool::from(got_hash.as_slice().ct_eq(exp_hash.as_slice())) {
+            return Err(HttpResponse::err(401, "Unauthorized", "valid Owner Pass required"));
+        }
+        Ok(())
+    }
+
+    fn handle_admin_list_users(&self, headers: &BTreeMap<String, String>) -> HttpResponse {
+        if let Err(resp) = self.require_admin(headers) {
+            return resp;
+        }
+        let mut all_npubs: BTreeSet<String> = BTreeSet::new();
+        for k in self.state.enrolled.keys() { all_npubs.insert(k.clone()); }
+        for k in self.state.npub_to_handle.keys() { all_npubs.insert(k.clone()); }
+        for k in &self.state.suspended_npubs { all_npubs.insert(k.clone()); }
+        for k in &self.state.revoked_npubs { all_npubs.insert(k.clone()); }
+        let users: Vec<serde_json::Value> = all_npubs
+            .into_iter()
+            .take(1_000)
+            .map(|npub| {
+                let handle = self.state.npub_to_handle.get(&npub).cloned();
+                let claimed_at = handle
+                    .as_ref()
+                    .and_then(|h| self.state.handles.get(h))
+                    .map(|r| r.claimed_at_utc);
+                serde_json::json!({
+                    "npub_hex": npub,
+                    "handle": handle.map(|h| format!("@{h}")),
+                    "claimed_at_utc": claimed_at,
+                    "enrolled": self.state.enrolled.contains_key(&npub),
+                    "suspended": self.state.suspended_npubs.contains(&npub),
+                    "revoked": self.state.revoked_npubs.contains(&npub),
+                })
+            })
+            .collect();
+        HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "users": users }))
+    }
+
+    fn handle_admin_suspend_user(
+        &mut self,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> HttpResponse {
+        if let Err(resp) = self.require_admin(headers) {
+            return resp;
+        }
+        #[derive(Deserialize)]
+        struct SuspendReq { npub_hex: String, suspended: bool }
+        let req: SuspendReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let npub_key = match normalize_hex_32(&req.npub_hex) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e),
+        };
+        let mut next = self.state.clone();
+        if req.suspended {
+            next.suspended_npubs.insert(npub_key.clone());
+        } else {
+            next.suspended_npubs.remove(&npub_key);
+        }
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({ "ok": true, "npub_hex": npub_key, "suspended": req.suspended }),
+        )
+    }
+
+    fn handle_admin_delete_user(
+        &mut self,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> HttpResponse {
+        if let Err(resp) = self.require_admin(headers) {
+            return resp;
+        }
+        #[derive(Deserialize)]
+        struct DeleteReq { npub_hex: String }
+        let req: DeleteReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let npub_key = match normalize_hex_32(&req.npub_hex) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e),
+        };
+        let mut next = self.state.clone();
+        next.enrolled.remove(&npub_key);
+        next.recovery.retain(|k, _| !k.starts_with(&format!("{npub_key}:")));
+        if let Some(prev_handle) = next.npub_to_handle.remove(&npub_key) {
+            next.handles.remove(&prev_handle);
+        }
+        next.suspended_npubs.remove(&npub_key);
+        next.revoked_npubs.insert(npub_key.clone());
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        self.pending.retain(|_, s| s.npub_hex != npub_key);
+        HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "deleted": true, "npub_hex": npub_key }))
+    }
+
+    fn handle_admin_reassign_handle(
+        &mut self,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+        now_utc: i64,
+    ) -> HttpResponse {
+        if let Err(resp) = self.require_admin(headers) {
+            return resp;
+        }
+        #[derive(Deserialize)]
+        struct ReassignReq {
+            npub_hex: String,
+            new_handle: String,
+            #[serde(default)]
+            allow_reserved: bool,
+            #[serde(default)]
+            force_transfer: bool,
+        }
+        let req: ReassignReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let npub_key = match normalize_hex_32(&req.npub_hex) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e),
+        };
+        let norm = match validate_handle_format(&req.new_handle) {
+            Ok(h) => h,
+            Err(msg) => return HttpResponse::err(400, "Bad Request", msg),
+        };
+        if !req.allow_reserved && self.effective_reserved_set().contains(&norm) {
+            return HttpResponse::err(409, "Conflict", "handle is reserved — enable Allow reserved to assign");
+        }
+        if let Some(existing) = self.state.handles.get(&norm) {
+            if existing.npub_hex != npub_key && !req.force_transfer {
+                return HttpResponse::err(409, "Conflict", "handle belongs to another user — enable force_transfer");
+            }
+        }
+        let mut next = self.state.clone();
+        if let Some(prev_owner_old) = next.handles.remove(&norm) {
+            if prev_owner_old.npub_hex != npub_key {
+                next.npub_to_handle.remove(&prev_owner_old.npub_hex);
+            }
+        }
+        if let Some(old_h) = next.npub_to_handle.insert(npub_key.clone(), norm.clone()) {
+            if old_h != norm {
+                next.handles.remove(&old_h);
+            }
+        }
+        next.handles.insert(
+            norm.clone(),
+            HandleRecord { handle: norm.clone(), npub_hex: npub_key.clone(), claimed_at_utc: now_utc },
+        );
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({ "ok": true, "npub_hex": npub_key, "handle": format!("@{norm}") }),
+        )
+    }
+
+    fn handle_admin_list_reserved(&self, headers: &BTreeMap<String, String>) -> HttpResponse {
+        if let Err(resp) = self.require_admin(headers) {
+            return resp;
+        }
+        let effective: Vec<String> = self.effective_reserved_set().into_iter().collect();
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "handles": effective,
+                "extra_count": self.state.extra_reserved_handles.len(),
+                "released_count": self.state.released_reserved_handles.len(),
+            }),
+        )
+    }
+
+    fn handle_admin_update_reserved(
+        &mut self,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> HttpResponse {
+        if let Err(resp) = self.require_admin(headers) {
+            return resp;
+        }
+        #[derive(Deserialize)]
+        struct ResUpdateReq { action: String, handle: String }
+        let req: ResUpdateReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let norm = match validate_handle_format(&req.handle) {
+            Ok(h) => h,
+            Err(msg) => return HttpResponse::err(400, "Bad Request", msg),
+        };
+        let mut next = self.state.clone();
+        match req.action.as_str() {
+            "add" => {
+                next.released_reserved_handles.remove(&norm);
+                if !RESERVED_HANDLES.contains(&norm.as_str()) {
+                    if next.extra_reserved_handles.len() >= 1_000 {
+                        return HttpResponse::err(429, "Too Many Requests", "custom reserved handle cap reached");
+                    }
+                    next.extra_reserved_handles.insert(norm.clone());
+                }
+            }
+            "release" => {
+                next.extra_reserved_handles.remove(&norm);
+                if RESERVED_HANDLES.contains(&norm.as_str()) {
+                    next.released_reserved_handles.insert(norm.clone());
+                }
+            }
+            _ => return HttpResponse::err(400, "Bad Request", "action must be 'add' or 'release'"),
+        }
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        let effective: Vec<String> = self.effective_reserved_set().into_iter().collect();
+        HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "handles": effective }))
+    }
+
     fn handle_check_handle(&self, query: &str) -> HttpResponse {
         let raw = query_param(query, "name").unwrap_or_default();
-        match validate_handle(&raw) {
+        let reserved = self.effective_reserved_set();
+        match self.validate_handle_live(&raw) {
             Ok(norm) => {
                 let available = !self.state.handles.contains_key(&norm);
                 let suggestions = if available {
                     Vec::new()
                 } else {
-                    suggest_handles(&norm, &self.state.handles)
+                    suggest_handles_with_reserved(&norm, &self.state.handles, &reserved)
                 };
                 HttpResponse::json(
                     200,
@@ -1663,7 +1979,7 @@ impl GuardianCosignerService {
                     "handle": raw.trim().trim_start_matches('@').to_ascii_lowercase(),
                     "available": false,
                     "reason": reason,
-                    "suggestions": suggest_handles(&raw, &self.state.handles),
+                    "suggestions": suggest_handles_with_reserved(&raw, &self.state.handles, &reserved),
                 }),
             ),
         }
@@ -1677,7 +1993,7 @@ impl GuardianCosignerService {
             Ok(r) => r,
             Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
         };
-        let norm = match validate_handle(&req.handle) {
+        let norm = match self.validate_handle_live(&req.handle) {
             Ok(h) => h,
             Err(msg) => return HttpResponse::err(400, "Bad Request", msg),
         };
@@ -1709,13 +2025,14 @@ impl GuardianCosignerService {
         }
         if let Some(existing) = self.state.handles.get(&norm) {
             if existing.npub_hex != npub_key {
+                let reserved = self.effective_reserved_set();
                 return HttpResponse::json(
                     409,
                     "Conflict",
                     &serde_json::json!({
                         "ok": false,
                         "error": "username already taken",
-                        "suggestions": suggest_handles(&norm, &self.state.handles),
+                        "suggestions": suggest_handles_with_reserved(&norm, &self.state.handles, &reserved),
                     }),
                 );
             }
@@ -2072,5 +2389,50 @@ mod wave1_onboarding_tests {
         let dec = svc.handle_http_request("GET", "/.well-known/nostr.json?name=%40meera", &[], now);
         let dec_j: serde_json::Value = serde_json::from_slice(&dec.body).unwrap();
         assert_eq!(dec_j["names"]["meera"], npub_hex);
+    }
+
+    #[test]
+    fn admin_user_lifecycle_and_reserved_handles() {
+        let mut svc = GuardianCosignerService::new_in_memory().unwrap();
+        let now = 1_800_000_000_i64;
+        assert_eq!(svc.handle_http_request("GET", "/admin/users", &[], now).status_code, 503);
+
+        svc.set_admin_token(Some("owner-test-token-123456".to_string()));
+        let mut bad_hdr = BTreeMap::new();
+        bad_hdr.insert("x-sion-admin-token".to_string(), "wrong".to_string());
+        assert_eq!(svc.handle_http_request_with_headers("GET", "/admin/users", &[], &bad_hdr, now).status_code, 401);
+
+        let mut hdr = BTreeMap::new();
+        hdr.insert("x-sion-admin-token".to_string(), "owner-test-token-123456".to_string());
+        let npub = "aa".repeat(32);
+
+        let deny_res = serde_json::to_vec(&serde_json::json!({
+            "npub_hex": npub, "new_handle": "sira", "allow_reserved": false,
+        })).unwrap();
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/admin/handles/reassign", &deny_res, &hdr, now).status_code, 409);
+
+        let ok_res = serde_json::to_vec(&serde_json::json!({
+            "npub_hex": npub, "new_handle": "sira", "allow_reserved": true,
+        })).unwrap();
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/admin/handles/reassign", &ok_res, &hdr, now).status_code, 200);
+
+        let susp = serde_json::to_vec(&serde_json::json!({ "npub_hex": npub, "suspended": true })).unwrap();
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/admin/users/suspend", &susp, &hdr, now).status_code, 200);
+        let list_j: serde_json::Value = serde_json::from_slice(&svc.handle_http_request_with_headers("GET", "/admin/users", &[], &hdr, now).body).unwrap();
+        assert_eq!(list_j["users"][0]["suspended"], true);
+        assert_eq!(list_j["users"][0]["handle"], "@sira");
+
+        let add_r = serde_json::to_vec(&serde_json::json!({ "action": "add", "handle": "delhi_civic" })).unwrap();
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/admin/reserved-handles", &add_r, &hdr, now).status_code, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&svc.handle_http_request("GET", "/handles/check?name=delhi_civic", &[], now).body).unwrap()["available"], false);
+        let rel_r = serde_json::to_vec(&serde_json::json!({ "action": "release", "handle": "delhi_civic" })).unwrap();
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/admin/reserved-handles", &rel_r, &hdr, now).status_code, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&svc.handle_http_request("GET", "/handles/check?name=delhi_civic", &[], now).body).unwrap()["available"], true);
+
+        let del = serde_json::to_vec(&serde_json::json!({ "npub_hex": npub })).unwrap();
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/admin/users/delete", &del, &hdr, now).status_code, 200);
+        let after_j: serde_json::Value = serde_json::from_slice(&svc.handle_http_request_with_headers("GET", "/admin/users", &[], &hdr, now).body).unwrap();
+        assert_eq!(after_j["users"][0]["revoked"], true);
+        assert!(after_j["users"][0]["handle"].is_null());
     }
 }
