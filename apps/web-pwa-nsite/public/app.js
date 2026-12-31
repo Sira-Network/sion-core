@@ -2575,9 +2575,7 @@ function mountBrowserUi() {
         } catch {}
       }
       ensureChatKeyPackage();
-      for (const w of pendingWelcomes.splice(0, pendingWelcomes.length)) {
-        handleIncomingWelcomeEvent(w);
-      }
+      renderPendingChatInvites();
       advertiseChatKeyPackage();
       window.__sionSetSiraConsent = (cfg) => engineCall({ op: "set_sira_consent", config: cfg });
       window.dispatchEvent(new CustomEvent("sion:wasm-ready"));
@@ -2746,25 +2744,107 @@ function mountBrowserUi() {
     if (roomId === activeChatRoom) renderChatMessages();
   }
 
+  const WELCOME_MAX_AGE_SECS = 7 * 24 * 3600;
+  const handledWelcomes = new Set(
+    Array.isArray(loadJsonStorage("handled_welcomes", [])) ? loadJsonStorage("handled_welcomes", []).slice(-200) : []
+  );
+
+  function markWelcomeHandled(evId) {
+    if (!evId) return;
+    handledWelcomes.add(String(evId));
+    const arr = Array.from(handledWelcomes).slice(-200);
+    handledWelcomes.clear();
+    for (const id of arr) handledWelcomes.add(id);
+    saveJsonStorage("handled_welcomes", arr);
+  }
+
+  function updateChatInviteBadge() {
+    const dockChat = $("dock-chat");
+    if (dockChat) {
+      const base = dockChat.getAttribute("data-base-label") || dockChat.textContent.replace(/\s*\(\d+\)$/, "");
+      dockChat.setAttribute("data-base-label", base);
+      dockChat.textContent = pendingWelcomes.length > 0 ? `${base} (${pendingWelcomes.length})` : base;
+    }
+  }
+
+  function renderPendingChatInvites() {
+    updateChatInviteBadge();
+    const box = $("chat-pending-invites");
+    if (!box) return;
+    box.textContent = "";
+    if (pendingWelcomes.length === 0) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    for (const ev of pendingWelcomes) {
+      const row = document.createElement("div");
+      row.className = "diag-row";
+      const label = document.createElement("span");
+      const senderShort = String(ev.pubkey || "unknown").slice(0, 8);
+      label.textContent = `Group invite from ${senderShort}…`;
+      const actions = document.createElement("span");
+      actions.style.display = "inline-flex";
+      actions.style.gap = "6px";
+
+      const acceptBtn = document.createElement("button");
+      acceptBtn.type = "button";
+      acceptBtn.className = "btn-secondary-sm";
+      acceptBtn.textContent = "Accept";
+      acceptBtn.addEventListener("click", () => {
+        if (!engine) {
+          showToast("Security engine still loading — try again shortly.");
+          return;
+        }
+        try {
+          const welcome = JSON.parse(ev.content || "{}");
+          const joined = engineCall({ op: "join_marmot_room_from_welcome", welcome_frame: welcome });
+          chatRooms.set(joined.room_id, joined);
+          if (!activeChatRoom) activeChatRoom = joined.room_id;
+          renderChatRooms();
+          renderChatMessages();
+          showToast("Joined encrypted group: " + joined.room_id);
+        } catch {
+          showToast("Invite could not be verified or has expired.");
+        }
+        markWelcomeHandled(ev.id);
+        const idx = pendingWelcomes.indexOf(ev);
+        if (idx >= 0) pendingWelcomes.splice(idx, 1);
+        renderPendingChatInvites();
+      });
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn-back-pill";
+      dismissBtn.textContent = "Dismiss";
+      dismissBtn.addEventListener("click", () => {
+        markWelcomeHandled(ev.id);
+        const idx = pendingWelcomes.indexOf(ev);
+        if (idx >= 0) pendingWelcomes.splice(idx, 1);
+        renderPendingChatInvites();
+      });
+
+      actions.appendChild(acceptBtn);
+      actions.appendChild(dismissBtn);
+      row.appendChild(label);
+      row.appendChild(actions);
+      box.appendChild(row);
+    }
+  }
+
   function handleIncomingWelcomeEvent(ev) {
-    if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
-    if (!engine) {
-      if (pendingWelcomes.length < 20) pendingWelcomes.push(ev);
+    if (duressWiped || !ev || ($("app-shell") && $("app-shell").hidden)) return;
+    const evId = String(ev.id || "");
+    if (evId && handledWelcomes.has(evId)) return;
+    if (evId && pendingWelcomes.some((p) => String(p.id || "") === evId)) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof ev.created_at === "number" && ev.created_at > 0 && nowSec - ev.created_at > WELCOME_MAX_AGE_SECS) {
+      if (evId) markWelcomeHandled(evId);
       return;
     }
-    const senderShort = String(ev.pubkey || "unknown").slice(0, 8);
-    if (typeof window.confirm === "function" && !window.confirm("Accept encrypted group invite from " + senderShort + "...?")) {
-      return;
-    }
-    try {
-      const welcome = JSON.parse(ev.content || "{}");
-      const joined = engineCall({ op: "join_marmot_room_from_welcome", welcome_frame: welcome });
-      chatRooms.set(joined.room_id, joined);
-      if (!activeChatRoom) activeChatRoom = joined.room_id;
-      renderChatRooms();
-      renderChatMessages();
-      showToast("Joined encrypted group: " + joined.room_id);
-    } catch {}
+    if (pendingWelcomes.length >= 20) return;
+    pendingWelcomes.push(ev);
+    renderPendingChatInvites();
   }
 
   function handleIncomingGroupFrameEvent(ev) {
@@ -4668,6 +4748,8 @@ function mountBrowserUi() {
       else if (dmMessages.clear) dmMessages.clear();
     }
     if (typeof pendingWelcomes !== "undefined" && Array.isArray(pendingWelcomes)) pendingWelcomes.length = 0;
+    if (typeof handledWelcomes !== "undefined" && handledWelcomes.clear) handledWelcomes.clear();
+    if (typeof renderPendingChatInvites === "function") renderPendingChatInvites();
     if (typeof recentSignedEvents !== "undefined" && Array.isArray(recentSignedEvents)) recentSignedEvents.length = 0;
     cachedIceServers = [];
     if (relay) {
@@ -4682,7 +4764,7 @@ function mountBrowserUi() {
       "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
       "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault",
       "guardian_npub", "guardian_enrolled", "vault_snapshot",
-      "onboarding_v2_done", "nip46_bunker", "use_nip07",
+      "onboarding_v2_done", "nip46_bunker", "use_nip07", "handled_welcomes",
       "liked", "reposted", "repostEventIds", "myReactionEventIds", "node_limits", "alert_prefs", "pollVotes", "credits", "contrib", "p2p_code", "prefs",
     ]) {
       localStorage.removeItem(STORAGE_PREFIX + k);
