@@ -11,6 +11,7 @@
 //! - Single-use Round-1 nonces held strictly in RAM with TTL and active-session cap.
 //! - Instant permanent revocation (`/revoke`) triggered automatically on Duress PIN.
 
+pub mod altcha;
 pub mod smtp_otp;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -340,6 +341,7 @@ pub struct GuardianCosignerService {
     admin_token: Option<String>,
     otp_store: smtp_otp::EmailOtpStore,
     smtp_config: smtp_otp::SmtpConfig,
+    altcha_store: altcha::AltchaStore,
 }
 
 impl fmt::Debug for GuardianCosignerService {
@@ -391,6 +393,7 @@ impl GuardianCosignerService {
             admin_token: Self::load_admin_token_from_env(),
             otp_store: smtp_otp::EmailOtpStore::new(master_key).map_err(|_| GuardianError::Crypto)?,
             smtp_config: smtp_otp::SmtpConfig::from_env(),
+            altcha_store: altcha::AltchaStore::new(master_key),
         })
     }
 
@@ -519,6 +522,7 @@ impl GuardianCosignerService {
             admin_token: Self::load_admin_token_from_env(),
             otp_store: smtp_otp::EmailOtpStore::new(master_key).map_err(|_| GuardianError::Crypto)?,
             smtp_config: smtp_otp::SmtpConfig::from_env(),
+            altcha_store: altcha::AltchaStore::new(master_key),
         };
         if migrated_from_v1 {
             svc.persist_state(&svc.state)?;
@@ -528,6 +532,27 @@ impl GuardianCosignerService {
 
     pub fn smtp_config(&self) -> &smtp_otp::SmtpConfig {
         &self.smtp_config
+    }
+
+    pub fn verify_altcha(&mut self, payload_b64: &str, now_utc: i64) -> Result<(), HttpResponse> {
+        self.altcha_store
+            .verify_and_consume(payload_b64, now_utc)
+            .map_err(|(code, msg)| {
+                let reason = match code {
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                HttpResponse::err(code, reason, msg)
+            })
+    }
+
+    fn issue_altcha_challenge(&self, now_utc: i64) -> HttpResponse {
+        match self.altcha_store.create_challenge(now_utc) {
+            Ok(ch) => HttpResponse::json(200, "OK", &ch),
+            Err(err) => HttpResponse::err(500, "Internal Server Error", err),
+        }
     }
 
     pub fn issue_email_otp(
@@ -685,8 +710,10 @@ impl GuardianCosignerService {
                     "turn_enabled": self.turn_config.is_configured(),
                     "zklogin_google_enabled": self.oidc_google_client_id.is_some(),
                     "email_otp_enabled": self.smtp_config.is_configured(),
+                    "altcha_enabled": true,
                 }),
             ),
+            ("GET", "/auth/altcha/challenge") => self.issue_altcha_challenge(now_utc),
             ("POST", "/auth/email-otp/request") => self.handle_email_otp_request(body, now_utc),
             ("POST", "/auth/email-otp/verify") => self.handle_email_otp_verify(body, now_utc),
             ("GET", "/auth/admin-session/check") => match self.require_admin(headers) {
@@ -1621,6 +1648,8 @@ struct HandleClaimReq {
     npub_hex: String,
     ts_utc: i64,
     sig_hex: String,
+    #[serde(default)]
+    altcha: String,
 }
 
 #[derive(Deserialize)]
@@ -1815,11 +1844,18 @@ impl GuardianCosignerService {
             email: String,
             #[serde(default = "default_signup")]
             purpose: String,
+            #[serde(default)]
+            altcha: String,
         }
         fn default_signup() -> String { "signup".to_string() }
         let Ok(req) = serde_json::from_slice::<Req>(body) else {
             return HttpResponse::err(400, "Bad Request", "invalid email-otp request JSON");
         };
+        if req.purpose.trim().eq_ignore_ascii_case("signup") {
+            if let Err(resp) = self.verify_altcha(&req.altcha, now_utc) {
+                return resp;
+            }
+        }
         match self.issue_email_otp(&req.email, &req.purpose, now_utc) {
             Ok((_email, _code, purpose)) => HttpResponse::json(
                 200,
@@ -2158,6 +2194,9 @@ impl GuardianCosignerService {
             Ok(r) => r,
             Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
         };
+        if let Err(resp) = self.verify_altcha(&req.altcha, now_utc) {
+            return resp;
+        }
         let norm = match self.validate_handle_live(&req.handle) {
             Ok(h) => h,
             Err(msg) => return HttpResponse::err(400, "Bad Request", msg),
@@ -2391,14 +2430,29 @@ mod wave1_onboarding_tests {
             h.finalize().into()
         };
         let sig_hex = hex::encode(sk.sign_raw(&digest, &[0_u8; 32]).unwrap().to_bytes());
+        let ch1 = svc.altcha_store.create_challenge(now).unwrap();
+        let altcha1 = altcha::solve_for_test(&ch1);
         let body = serde_json::to_vec(&serde_json::json!({
             "handle": "asha",
             "npub_hex": npub_hex,
             "ts_utc": now,
             "sig_hex": sig_hex,
+            "altcha": altcha1,
         }))
         .unwrap();
         assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body, now).status_code, 200);
+        // Replaying same ALTCHA payload fails 401
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body, now).status_code, 401);
+
+        // Missing ALTCHA fails closed (400)
+        let missing_altcha = serde_json::to_vec(&serde_json::json!({
+            "handle": "asha_no_pow",
+            "npub_hex": npub_hex,
+            "ts_utc": now,
+            "sig_hex": sig_hex,
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &missing_altcha, now).status_code, 400);
 
         // NIP-05 lookup returns exact npub
         let wk = svc.handle_http_request("GET", "/.well-known/nostr.json?name=asha", &[], now);
@@ -2424,20 +2478,23 @@ mod wave1_onboarding_tests {
             h.finalize().into()
         };
         let sig2 = hex::encode(sk2.sign_raw(&digest2, &[0_u8; 32]).unwrap().to_bytes());
+        let altcha2 = altcha::solve_for_test(&svc.altcha_store.create_challenge(now).unwrap());
         let rival = serde_json::to_vec(&serde_json::json!({
-            "handle": "asha", "npub_hex": npub2, "ts_utc": now, "sig_hex": sig2,
+            "handle": "asha", "npub_hex": npub2, "ts_utc": now, "sig_hex": sig2, "altcha": altcha2,
         }))
         .unwrap();
         assert_eq!(svc.handle_http_request("POST", "/handles/claim", &rival, now).status_code, 409);
 
+        let altcha3 = altcha::solve_for_test(&svc.altcha_store.create_challenge(now).unwrap());
         let expired = serde_json::to_vec(&serde_json::json!({
-            "handle": "asha2", "npub_hex": npub2, "ts_utc": now - 900, "sig_hex": sig2,
+            "handle": "asha2", "npub_hex": npub2, "ts_utc": now - 900, "sig_hex": sig2, "altcha": altcha3,
         }))
         .unwrap();
         assert_eq!(svc.handle_http_request("POST", "/handles/claim", &expired, now).status_code, 401);
 
+        let altcha4 = altcha::solve_for_test(&svc.altcha_store.create_challenge(now).unwrap());
         let forged = serde_json::to_vec(&serde_json::json!({
-            "handle": "asha2", "npub_hex": npub2, "ts_utc": now, "sig_hex": "00".repeat(64),
+            "handle": "asha2", "npub_hex": npub2, "ts_utc": now, "sig_hex": "00".repeat(64), "altcha": altcha4,
         }))
         .unwrap();
         assert_eq!(svc.handle_http_request("POST", "/handles/claim", &forged, now).status_code, 401);
@@ -2538,12 +2595,34 @@ mod wave1_onboarding_tests {
             h.finalize().into()
         };
         let sig_hex = hex::encode(sk.sign_raw(&digest, &[0_u8; 32]).unwrap().to_bytes());
+        let a1 = altcha::solve_for_test(&svc.altcha_store.create_challenge(now).unwrap());
         let body = serde_json::to_vec(&serde_json::json!({
-            "handle": "meera", "npub_hex": npub_hex, "ts_utc": now, "sig_hex": sig_hex,
+            "handle": "meera", "npub_hex": npub_hex, "ts_utc": now, "sig_hex": sig_hex, "altcha": a1,
         })).unwrap();
         assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body, now).status_code, 200);
-        // Replayed same timestamp fails 409
-        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body, now).status_code, 409);
+        // Replayed exact same ALTCHA fails 401
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body, now).status_code, 401);
+        // Fresh ALTCHA + replayed same timestamp fails 409
+        let a2 = altcha::solve_for_test(&svc.altcha_store.create_challenge(now).unwrap());
+        let body2 = serde_json::to_vec(&serde_json::json!({
+            "handle": "meera", "npub_hex": npub_hex, "ts_utc": now, "sig_hex": sig_hex, "altcha": a2,
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &body2, now).status_code, 409);
+
+        // Signup email-otp requires ALTCHA (400 missing, 401 replayed, 503 when SMTP unset after valid PoW)
+        let otp_missing = serde_json::to_vec(&serde_json::json!({
+            "email": "meera@gmail.com", "purpose": "signup",
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/auth/email-otp/request", &otp_missing, now).status_code, 400);
+        let ch_http = svc.handle_http_request("GET", "/auth/altcha/challenge", &[], now);
+        assert_eq!(ch_http.status_code, 200);
+        let ch_obj: altcha::AltchaChallenge = serde_json::from_slice(&ch_http.body).unwrap();
+        let otp_sol = altcha::solve_for_test(&ch_obj);
+        let otp_ok = serde_json::to_vec(&serde_json::json!({
+            "email": "meera@gmail.com", "purpose": "signup", "altcha": otp_sol,
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/auth/email-otp/request", &otp_ok, now).status_code, 503);
+        assert_eq!(svc.handle_http_request("POST", "/auth/email-otp/request", &otp_ok, now).status_code, 401);
 
         // No ?name= returns empty map (blocks bulk scraping)
         let bulk = svc.handle_http_request("GET", "/.well-known/nostr.json", &[], now);

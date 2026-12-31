@@ -16,6 +16,7 @@ import org.nostrcivic.mobile.data.CivicEngineRepository
 import org.nostrcivic.mobile.net.RelayPostEvent
 import org.nostrcivic.mobile.net.SionNetworkClient
 import org.nostrcivic.mobile.security.MiniAppSandbox
+import org.nostrcivic.mobile.security.AltchaSolver
 import org.nostrcivic.mobile.security.OnboardingV2Helpers
 import org.nostrcivic.mobile.security.RelayUrlValidator
 import org.nostrcivic.mobile.security.UnsealResult
@@ -928,10 +929,26 @@ class SionHorizonController(
             _state.update { it.copy(emailOtpStatus = "Enter a valid Gmail / email address.") }
             return
         }
-        _state.update { it.copy(emailOtpStatus = "Sending 6-digit code…") }
+        _state.update { it.copy(emailOtpStatus = "Checking device (anti-bot)…") }
         ioScope.launch(ioDispatcher) {
-            val body = JSONObject().put("email", email).put("purpose", "signup").toString()
             val client = networkClient ?: SionNetworkClient()
+            val challengeJson = client.fetchBoundedJson("$GUARDIAN_BASE_URL/auth/altcha/challenge")
+                .getOrElse { err ->
+                    _state.update { it.copy(emailOtpStatus = err.message ?: "Could not start anti-bot check.") }
+                    return@launch
+                }
+            val altcha = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                runCatching { AltchaSolver.solveFromJson(challengeJson) }
+            }.getOrElse { err ->
+                _state.update { it.copy(emailOtpStatus = err.message ?: "Anti-bot check failed.") }
+                return@launch
+            }
+            _state.update { it.copy(emailOtpStatus = "Sending 6-digit code…") }
+            val body = JSONObject()
+                .put("email", email)
+                .put("purpose", "signup")
+                .put("altcha", altcha)
+                .toString()
             client.postBoundedJson("$GUARDIAN_BASE_URL/auth/email-otp/request", body).onSuccess {
                 _state.update { it.copy(emailOtpStatus = "✓ 6-digit code sent! Check your inbox (valid 10 min).") }
             }.onFailure { err ->

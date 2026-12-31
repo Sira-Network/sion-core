@@ -10,6 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.nostrcivic.mobile.data.CivicEngineBackend
 import org.nostrcivic.mobile.data.CivicEngineRepository
+import org.nostrcivic.mobile.security.AltchaSolver
 import org.nostrcivic.mobile.security.InMemoryVaultPreferencesStore
 import org.nostrcivic.mobile.security.OnboardingV2Helpers
 import org.nostrcivic.mobile.spec.LanguageSpec
@@ -337,5 +338,43 @@ class OnboardingV2Test {
         val getJson = JSONObject(OnboardingV2Helpers.buildPasskeyGetJson("sion.siranetwork.org", "chal456"))
         assertEquals(0, getJson.getJSONArray("allowCredentials").length())
         assertEquals("sion.siranetwork.org", getJson.getString("rpId"))
+    }
+
+    @Test
+    fun altchaSolverFindsExactSolutionAndRejectsHostileChallenges() {
+        val salt = "0123456789abcdef01234567?expires=1899999999"
+        val secretNum = 1234
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val challenge = AltchaSolver.bytesToHex(md.digest("$salt$secretNum".toByteArray(Charsets.UTF_8)))
+        val sig = "aa".repeat(32)
+        val chJson = JSONObject()
+            .put("algorithm", "SHA-256")
+            .put("challenge", challenge)
+            .put("maxnumber", 5000)
+            .put("salt", salt)
+            .put("signature", sig)
+            .toString()
+        val solvedB64 = AltchaSolver.solveFromJson(chJson)
+        val decoded = String(java.util.Base64.getDecoder().decode(solvedB64), Charsets.UTF_8)
+        val solved = JSONObject(decoded)
+        assertEquals(secretNum, solved.getInt("number"))
+        assertEquals("SHA-256", solved.getString("algorithm"))
+        assertEquals(challenge, solved.getString("challenge"))
+
+        var badAlg = false
+        try {
+            AltchaSolver.solveFromJson(JSONObject(chJson).put("algorithm", "MD5").toString())
+        } catch (_: IllegalArgumentException) {
+            badAlg = true
+        }
+        assertTrue(badAlg)
+
+        var badMax = false
+        try {
+            AltchaSolver.solveFromJson(JSONObject(chJson).put("maxnumber", 500_001).toString())
+        } catch (_: IllegalArgumentException) {
+            badMax = true
+        }
+        assertTrue(badMax)
     }
 }

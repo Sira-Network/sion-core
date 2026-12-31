@@ -5,6 +5,7 @@
  */
 
 import { LANGUAGES, getLangMeta, t } from "./i18n.js";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=32";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   buildGroundIssueContent,
@@ -5706,12 +5707,14 @@ function mountBrowserUi() {
         if (st) st.textContent = "Enter a valid Gmail / email address.";
         return;
       }
-      if (st) st.textContent = "Sending 6-digit code…";
+      if (st) st.textContent = "Checking device (anti-bot)…";
       try {
+        const altcha = await fetchAndSolveAltcha();
+        if (st) st.textContent = "Sending 6-digit code…";
         const resp = await fetch("/api/guardian/auth/email-otp/request", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, purpose: "signup" }),
+          body: JSON.stringify({ email, purpose: "signup", altcha }),
         });
         const j = await resp.json().catch(() => ({}));
         if (!resp.ok) {
@@ -5842,10 +5845,11 @@ function mountBrowserUi() {
           handle: profile.handle,
           ts_utc: ts,
         });
+        const altcha = await fetchAndSolveAltcha();
         await fetch("/api/guardian/handles/claim", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(signed),
+          body: JSON.stringify({ ...signed, altcha }),
         });
       } catch {}
     };

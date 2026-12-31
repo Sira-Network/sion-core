@@ -318,15 +318,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let btree_headers: BTreeMap<String, String> = req.headers.into_iter().collect();
             if req.method == "POST" && req.path.split('?').next() == Some("/auth/email-otp/request") {
                 let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&req.body);
-                let (email_raw, purpose_raw) = match parsed {
+                let (email_raw, purpose_raw, altcha_raw) = match parsed {
                     Ok(v) => (
                         v.get("email").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         v.get("purpose").and_then(|x| x.as_str()).unwrap_or("signup").to_string(),
+                        v.get("altcha").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     ),
                     Err(_) => return to_async_resp(HttpResponse::err(400, "Bad Request", "invalid email-otp JSON")),
                 };
                 let issued = match svc_h.lock() {
                     Ok(mut guard) => {
+                        if purpose_raw.trim().eq_ignore_ascii_case("signup") {
+                            if let Err(resp) = guard.verify_altcha(&altcha_raw, req.now_utc) {
+                                return to_async_resp(resp);
+                            }
+                        }
                         let cfg = guard.smtp_config().clone();
                         guard.issue_email_otp(&email_raw, &purpose_raw, req.now_utc).map(|x| (x, cfg))
                     }

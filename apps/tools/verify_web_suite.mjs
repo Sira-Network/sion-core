@@ -927,7 +927,40 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.ok(!pwaHtmlSrc.includes("coercion"), "onboarding UI must not contain 'coercion' jargon");
   assert.ok(!pwaHtmlSrc.includes("bank or UPI"), "onboarding UI must not contain bank/UPI analogy");
   assert.ok(swSrc.includes('"/onboarding_v2.js"'), "sw.js must precache /onboarding_v2.js");
+  assert.ok(swSrc.includes('"/altcha_solver.js"'), "sw.js must precache /altcha_solver.js");
   assert.equal(onb.HELP_ARTICLES.length, 6, "Help center must include all 6 plain-English articles");
+}
+
+// ALTCHA v1 (MIT) silent SHA-256 Proof-of-Work solver assertions
+{
+  const altchaMod = await import("../web-pwa-nsite/public/altcha_solver.js");
+  const salt = "0123456789abcdef01234567?expires=1899999999";
+  const secretNum = 1337;
+  const hashBuf = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${salt}${secretNum}`)
+  );
+  const challenge = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const ch = {
+    algorithm: "SHA-256",
+    challenge,
+    maxnumber: 5000,
+    salt,
+    signature: "aa".repeat(32),
+  };
+  const solvedB64 = await altchaMod.solveAltchaChallenge(ch);
+  const solved = JSON.parse(atob(solvedB64));
+  assert.equal(solved.number, secretNum, "ALTCHA solver must find exact secret number");
+  assert.equal(solved.algorithm, "SHA-256");
+  assert.equal(solved.challenge, challenge);
+
+  let badAlgRejected = false;
+  try { await altchaMod.solveAltchaChallenge({ ...ch, algorithm: "MD5" }); } catch { badAlgRejected = true; }
+  assert.equal(badAlgRejected, true, "ALTCHA solver must reject unsupported algorithm");
+
+  let bigMaxRejected = false;
+  try { await altchaMod.solveAltchaChallenge({ ...ch, maxnumber: 500001 }); } catch { bigMaxRejected = true; }
+  assert.equal(bigMaxRejected, true, "ALTCHA solver must reject oversized maxnumber");
 }
 
 console.log("All Module 10 & SION Horizon assertions passed!");
