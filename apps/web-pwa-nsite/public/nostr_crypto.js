@@ -672,3 +672,179 @@ export function buildGroundIssueContent({
     zap_goal_event_id_hex: null,
   };
 }
+
+// --- NIP-44 v2 + NIP-46/NIP-07 External Signer Verification ---
+
+export function secp256k1EcdhX(secretKeyHex, peerXonlyPubkeyHex) {
+  const sk = String(secretKeyHex || "").trim().toLowerCase();
+  const pk = String(peerXonlyPubkeyHex || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(sk) || !/^[0-9a-f]{64}$/.test(pk)) {
+    throw new Error("Invalid secp256k1 key hex");
+  }
+  const d = bytesToBigInt(hexToBytes(sk));
+  if (d < 1n || d >= SECP_N) throw new Error("Secret key scalar out of range");
+  const P = liftX(bytesToBigInt(hexToBytes(pk)));
+  if (!P) throw new Error("Invalid secp256k1 public key");
+  const aff = toAffine(jMul(P, d));
+  if (!aff) throw new Error("ECDH point at infinity");
+  return bigIntToBytes32(aff[0]);
+}
+
+function rotl32(v, c) {
+  return ((v << c) | (v >>> (32 - c))) >>> 0;
+}
+
+function chacha20Block(keyBytes, nonceBytes, counter) {
+  const state = new Uint32Array(16);
+  state[0] = 0x61707865;
+  state[1] = 0x3320646e;
+  state[2] = 0x79622d32;
+  state[3] = 0x6b206574;
+  const kView = new DataView(keyBytes.buffer, keyBytes.byteOffset, 32);
+  for (let i = 0; i < 8; i++) state[4 + i] = kView.getUint32(i * 4, true);
+  state[12] = counter >>> 0;
+  const nView = new DataView(nonceBytes.buffer, nonceBytes.byteOffset, 12);
+  state[13] = nView.getUint32(0, true);
+  state[14] = nView.getUint32(4, true);
+  state[15] = nView.getUint32(8, true);
+
+  const w = new Uint32Array(state);
+  const qr = (a, b, c, d) => {
+    w[a] = (w[a] + w[b]) >>> 0; w[d] = rotl32(w[d] ^ w[a], 16);
+    w[c] = (w[c] + w[d]) >>> 0; w[b] = rotl32(w[b] ^ w[c], 12);
+    w[a] = (w[a] + w[b]) >>> 0; w[d] = rotl32(w[d] ^ w[a], 8);
+    w[c] = (w[c] + w[d]) >>> 0; w[b] = rotl32(w[b] ^ w[c], 7);
+  };
+  for (let r = 0; r < 10; r++) {
+    qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
+    qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
+  }
+  const out = new Uint8Array(64);
+  const oView = new DataView(out.buffer);
+  for (let i = 0; i < 16; i++) oView.setUint32(i * 4, (w[i] + state[i]) >>> 0, true);
+  return out;
+}
+
+function chacha20Xor(keyBytes, nonceBytes, inputBytes) {
+  const out = new Uint8Array(inputBytes.length);
+  let counter = 0;
+  for (let off = 0; off < inputBytes.length; off += 64) {
+    const ks = chacha20Block(keyBytes, nonceBytes, counter++);
+    const lim = Math.min(64, inputBytes.length - off);
+    for (let i = 0; i < lim; i++) out[off + i] = inputBytes[off + i] ^ ks[i];
+  }
+  return out;
+}
+
+async function hmacSha256(keyBytes, ...chunks) {
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    "raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const total = concatBytes(...chunks);
+  return new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", cryptoKey, total));
+}
+
+function nip44CalcPaddedLen(unpaddedLen) {
+  if (unpaddedLen < 1 || unpaddedLen > 65535) throw new Error("NIP-44 plaintext length out of bounds");
+  if (unpaddedLen <= 32) return 32;
+  const nextPow = 1 << (32 - Math.clz32(unpaddedLen - 1));
+  const chunk = nextPow <= 256 ? 32 : nextPow / 8;
+  return chunk * (Math.floor((unpaddedLen - 1) / chunk) + 1);
+}
+
+function bytesToB64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function b64ToBytesStrict(b64) {
+  if (typeof b64 !== "string" || !b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    throw new Error("Invalid NIP-44 base64 payload");
+  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function constantTimeEq(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+export async function nip44ConversationKey(secretKeyHex, peerXonlyPubkeyHex) {
+  const sharedX = secp256k1EcdhX(secretKeyHex, peerXonlyPubkeyHex);
+  const salt = new TextEncoder().encode("nip44-v2");
+  try {
+    return await hmacSha256(salt, sharedX);
+  } finally {
+    sharedX.fill(0);
+  }
+}
+
+async function nip44MessageKeys(convKey, nonce32) {
+  const t1 = await hmacSha256(convKey, nonce32, new Uint8Array([1]));
+  const t2 = await hmacSha256(convKey, t1, nonce32, new Uint8Array([2]));
+  const t3 = await hmacSha256(convKey, t2, nonce32, new Uint8Array([3]));
+  const okm = concatBytes(t1, t2, t3);
+  return {
+    chachaKey: okm.slice(0, 32),
+    chachaNonce: okm.slice(32, 44),
+    hmacKey: okm.slice(44, 76),
+  };
+}
+
+export async function nip44EncryptV2(plaintext, convKey, nonceOverride = null) {
+  const ptBytes = new TextEncoder().encode(String(plaintext || ""));
+  const paddedLen = nip44CalcPaddedLen(ptBytes.length);
+  const padded = new Uint8Array(2 + paddedLen);
+  padded[0] = (ptBytes.length >>> 8) & 0xff;
+  padded[1] = ptBytes.length & 0xff;
+  padded.set(ptBytes, 2);
+  const nonce = nonceOverride ? new Uint8Array(nonceOverride) : randomBytes(32);
+  if (nonce.length !== 32) throw new Error("NIP-44 nonce must be 32 bytes");
+  const { chachaKey, chachaNonce, hmacKey } = await nip44MessageKeys(convKey, nonce);
+  try {
+    const ct = chacha20Xor(chachaKey, chachaNonce, padded);
+    const mac = await hmacSha256(hmacKey, nonce, ct);
+    return bytesToB64(concatBytes(new Uint8Array([2]), nonce, ct, mac));
+  } finally {
+    chachaKey.fill(0);
+    hmacKey.fill(0);
+  }
+}
+
+export async function nip44DecryptV2(payloadB64, convKey) {
+  const raw = b64ToBytesStrict(payloadB64);
+  if (raw.length < 99 || raw.length > 65603) throw new Error("NIP-44 payload length out of bounds");
+  if (raw[0] !== 2) throw new Error("Unsupported NIP-44 version");
+  const nonce = raw.slice(1, 33);
+  const ct = raw.slice(33, raw.length - 32);
+  const mac = raw.slice(raw.length - 32);
+  const { chachaKey, chachaNonce, hmacKey } = await nip44MessageKeys(convKey, nonce);
+  try {
+    const expectedMac = await hmacSha256(hmacKey, nonce, ct);
+    if (!constantTimeEq(mac, expectedMac)) throw new Error("NIP-44 MAC verification failed");
+    const padded = chacha20Xor(chachaKey, chachaNonce, ct);
+    if (padded.length < 34) throw new Error("NIP-44 decrypted buffer too short");
+    const ptLen = (padded[0] << 8) | padded[1];
+    if (ptLen < 1 || ptLen > 65535 || 2 + nip44CalcPaddedLen(ptLen) !== padded.length) {
+      throw new Error("NIP-44 invalid padding length");
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(padded.slice(2, 2 + ptLen));
+  } finally {
+    chachaKey.fill(0);
+    hmacKey.fill(0);
+  }
+}
+
+export function verifyExternalSignedEvent(ev, expectedPubkeyHex) {
+  const exp = String(expectedPubkeyHex || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(exp)) return false;
+  if (!ev || typeof ev !== "object") return false;
+  if (String(ev.pubkey || "").toLowerCase() !== exp) return false;
+  return verifyNip01Event(ev);
+}

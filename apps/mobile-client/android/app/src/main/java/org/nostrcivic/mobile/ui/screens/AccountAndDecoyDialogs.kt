@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import org.nostrcivic.mobile.generated.HorizonShapeTokens
 import org.nostrcivic.mobile.state.HorizonUiState
@@ -49,6 +50,8 @@ fun AccountSafetyDialog(
     onOpenAdvanced: () -> Unit = {},
     onToggleBetaOptIn: () -> Unit = {},
     onLockNow: () -> Unit,
+    onSignOut: () -> Unit = {},
+    onSwitchAccount: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val hc = LocalHorizonColors.current
@@ -56,6 +59,9 @@ fun AccountSafetyDialog(
     var handle by remember(state.handle) { mutableStateOf(state.handle) }
     var primaryPin by remember { mutableStateOf("") }
     var duressPin by remember { mutableStateOf("") }
+    var showPrimaryPin by remember { mutableStateOf(false) }
+    var showDuressPin by remember { mutableStateOf(false) }
+    var confirmExitMode by remember { mutableStateOf<String?>(null) } // "signout" | "switch"
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -105,14 +111,24 @@ fun AccountSafetyDialog(
                     value = primaryPin,
                     onValueChange = { primaryPin = it },
                     label = { Text("Account PIN (4+ chars)") },
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = if (showPrimaryPin) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { showPrimaryPin = !showPrimaryPin }) {
+                            Text(if (showPrimaryPin) "Hide" else "Show")
+                        }
+                    },
                     singleLine = true
                 )
                 OutlinedTextField(
                     value = duressPin,
                     onValueChange = { duressPin = it },
                     label = { Text("Extra Privacy PIN (Optional)") },
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = if (showDuressPin) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { showDuressPin = !showDuressPin }) {
+                            Text(if (showDuressPin) "Hide" else "Show")
+                        }
+                    },
                     singleLine = true
                 )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -151,10 +167,43 @@ fun AccountSafetyDialog(
                 OutlinedButton(onClick = onOpenAdvanced, modifier = Modifier.fillMaxWidth()) {
                     Text("Sync, Backup & Advanced")
                 }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { confirmExitMode = "switch" }, modifier = Modifier.weight(1f)) {
+                        Text("Switch Account")
+                    }
+                    OutlinedButton(onClick = { confirmExitMode = "signout" }, modifier = Modifier.weight(1f)) {
+                        Text("Sign Out", color = hc.danger)
+                    }
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
     )
+    if (confirmExitMode != null) {
+        val isSwitch = confirmExitMode == "switch"
+        AlertDialog(
+            onDismissRequest = { confirmExitMode = null },
+            title = { Text(if (isSwitch) "Switch Account?" else "Sign Out of SiON?") },
+            text = {
+                Text(
+                    if (state.backupConfirmed) {
+                        "Clears local session data on this phone only. Your Cloud Backup (Share #2) stays safe so you can sign back in anytime."
+                    } else {
+                        "Save a backup first! You have not saved a Fingerprint, 12-Word Card, or linked a second device yet. Signing out now could lock you out permanently."
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmExitMode = null
+                    if (isSwitch) onSwitchAccount() else onSignOut()
+                }) { Text(if (isSwitch) "Sign Out & Switch" else "Sign Out Locally", color = hc.danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmExitMode = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -190,6 +239,7 @@ fun PinLockScreen(
 ) {
     val hc = LocalHorizonColors.current
     var pin by remember { mutableStateOf("") }
+    var showPin by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier.fillMaxSize().background(hc.bg).padding(24.dp),
         verticalArrangement = Arrangement.Center
@@ -225,7 +275,12 @@ fun PinLockScreen(
                 value = pin,
                 onValueChange = { pin = it },
                 modifier = Modifier.fillMaxWidth(),
-                visualTransformation = PasswordVisualTransformation(),
+                visualTransformation = if (showPin) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    TextButton(onClick = { showPin = !showPin }) {
+                        Text(if (showPin) "Hide" else "Show")
+                    }
+                },
                 placeholder = { Text("Enter your PIN") },
                 singleLine = true,
                 shape = RoundedCornerShape(HorizonShapeTokens.inputDp.dp)

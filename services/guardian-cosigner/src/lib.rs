@@ -1789,6 +1789,8 @@ struct HandleClaimReq {
     sig_hex: String,
     #[serde(default)]
     altcha: String,
+    #[serde(default)]
+    signup_proof_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2336,6 +2338,19 @@ impl GuardianCosignerService {
         if let Err(resp) = self.verify_altcha(&req.altcha, now_utc) {
             return resp;
         }
+        let mut signup_proof_verified = false;
+        if let Some(raw_tok) = req.signup_proof_token.as_deref() {
+            let tok = raw_tok.trim();
+            if !tok.is_empty() {
+                if tok.len() > 512 {
+                    return HttpResponse::err(400, "Bad Request", "signup_proof_token too large");
+                }
+                if !self.otp_store.verify_signed_token(tok, smtp_otp::OtpPurpose::Signup, now_utc) {
+                    return HttpResponse::err(401, "Unauthorized", "invalid or expired signup verification proof");
+                }
+                signup_proof_verified = true;
+            }
+        }
         let norm = match self.validate_handle_live(&req.handle) {
             Ok(h) => h,
             Err(msg) => return HttpResponse::err(400, "Bad Request", msg),
@@ -2390,6 +2405,7 @@ impl GuardianCosignerService {
                     "handle": norm,
                     "nip05": format!("{norm}@siranetwork.org"),
                     "npub_hex": npub_key,
+                    "signup_proof_verified": signup_proof_verified,
                 }),
             );
         }
@@ -2420,6 +2436,7 @@ impl GuardianCosignerService {
                 "handle": norm,
                 "nip05": format!("{norm}@siranetwork.org"),
                 "npub_hex": npub_key,
+                "signup_proof_verified": signup_proof_verified,
             }),
         )
     }
@@ -2705,6 +2722,70 @@ mod wave1_onboarding_tests {
         }))
         .unwrap();
         assert_eq!(svc.handle_http_request("POST", "/handles/claim", &missing_altcha, now).status_code, 400);
+
+        // signup_proof_token verification: valid Signup succeeds, tampered & Admin fail 401
+        let (signup_tok, _) = svc.otp_store.issue_altcha_fallback_token("asha@example.com", now);
+        let ch_sp = svc.altcha_store.create_challenge(now).unwrap();
+        let ok_proof_body = serde_json::to_vec(&serde_json::json!({
+            "handle": "asha",
+            "npub_hex": npub_hex,
+            "ts_utc": now + 1,
+            "sig_hex": hex::encode(sk.sign_raw(&{
+                let mut h = Sha256::new();
+                h.update(b"SION-HANDLE-CLAIM-V1|asha|");
+                h.update(npub_hex.as_bytes());
+                h.update(b"|");
+                h.update((now + 1).to_be_bytes());
+                let d: [u8; 32] = h.finalize().into();
+                d
+            }, &[0_u8; 32]).unwrap().to_bytes()),
+            "altcha": altcha::solve_for_test(&ch_sp),
+            "signup_proof_token": signup_tok,
+        }))
+        .unwrap();
+        let ok_sp_res = svc.handle_http_request("POST", "/handles/claim", &ok_proof_body, now + 1);
+        assert_eq!(ok_sp_res.status_code, 200);
+        let ok_sp_j: serde_json::Value = serde_json::from_slice(&ok_sp_res.body).unwrap();
+        assert_eq!(ok_sp_j["signup_proof_verified"], true);
+
+        let sig_hex_2 = hex::encode(sk.sign_raw(&{
+            let mut h = Sha256::new();
+            h.update(b"SION-HANDLE-CLAIM-V1|asha|");
+            h.update(npub_hex.as_bytes());
+            h.update(b"|");
+            h.update((now + 2).to_be_bytes());
+            let d: [u8; 32] = h.finalize().into();
+            d
+        }, &[0_u8; 32]).unwrap().to_bytes());
+        let ch_bad = svc.altcha_store.create_challenge(now + 2).unwrap();
+        let bad_proof_body = serde_json::to_vec(&serde_json::json!({
+            "handle": "asha",
+            "npub_hex": npub_hex,
+            "ts_utc": now + 2,
+            "sig_hex": sig_hex_2,
+            "altcha": altcha::solve_for_test(&ch_bad),
+            "signup_proof_token": format!("{signup_tok}x"),
+        }))
+        .unwrap();
+        let bad_sp_res = svc.handle_http_request("POST", "/handles/claim", &bad_proof_body, now + 2);
+        assert_eq!(bad_sp_res.status_code, 401);
+        assert!(String::from_utf8_lossy(&bad_sp_res.body).contains("signup verification proof"));
+
+        let admin_code = svc.otp_store.issue_code("admin@siranetwork.org", smtp_otp::OtpPurpose::Admin, now + 2).unwrap();
+        let admin_tok = svc.otp_store.verify_code("admin@siranetwork.org", &admin_code, smtp_otp::OtpPurpose::Admin, now + 2).unwrap();
+        let ch_adm = svc.altcha_store.create_challenge(now + 2).unwrap();
+        let wrong_purpose_body = serde_json::to_vec(&serde_json::json!({
+            "handle": "asha",
+            "npub_hex": npub_hex,
+            "ts_utc": now + 2,
+            "sig_hex": sig_hex_2,
+            "altcha": altcha::solve_for_test(&ch_adm),
+            "signup_proof_token": admin_tok,
+        }))
+        .unwrap();
+        let wp_res = svc.handle_http_request("POST", "/handles/claim", &wrong_purpose_body, now + 2);
+        assert_eq!(wp_res.status_code, 401);
+        assert!(String::from_utf8_lossy(&wp_res.body).contains("signup verification proof"));
 
         // NIP-05 lookup returns exact npub
         let wk = svc.handle_http_request("GET", "/.well-known/nostr.json?name=asha", &[], now);

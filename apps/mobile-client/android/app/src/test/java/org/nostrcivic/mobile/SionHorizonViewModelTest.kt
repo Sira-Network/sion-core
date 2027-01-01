@@ -993,4 +993,41 @@ class SionHorizonViewModelTest {
         assertTrue(ctrl.state.value.emailOtpStatus.contains("cancelled"))
         assertFalse(ctrl.state.value.emailVerified)
     }
+
+    @Test
+    fun safeLocalSignOutNeverEntersDecoyAndPreservesGuestBrowsing() {
+        val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
+        vault.putBoolean("beta_opt_in", true)
+        vault.putString("private_follows_updated_at", "1234")
+        vault.putString("external_bunker_pubkey", "c".repeat(64))
+        vault.putSealedSecret("guardian_npub_hex", "d".repeat(64))
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = false),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        assertTrue(ctrl.isSignedIn())
+        assertTrue(ctrl.hasConfirmedBackup())
+        assertTrue(ctrl.state.value.betaOptIn)
+
+        ctrl.signOutLocal(openSignIn = false)
+        assertFalse(ctrl.isSignedIn())
+        assertEquals(VaultMode.UNLOCKED, ctrl.state.value.vaultMode)
+        assertFalse(ctrl.state.value.showOnboardingSheet)
+        assertFalse(ctrl.state.value.externalBunkerConnected)
+        assertFalse(ctrl.state.value.betaOptIn)
+        assertFalse(vault.getBoolean("beta_opt_in", false))
+        assertEquals(null, vault.getString("private_follows_updated_at"))
+        assertEquals(null, vault.getString("external_bunker_pubkey"))
+        assertEquals(null, vault.getUnsealedSecret("guardian_npub_hex"))
+
+        // Switch account opens onboarding dialog immediately
+        vault.putBoolean("onboarding_complete", true)
+        ctrl.signOutLocal(openSignIn = true)
+        assertTrue(ctrl.state.value.showOnboardingSheet)
+        assertEquals(VaultMode.UNLOCKED, ctrl.state.value.vaultMode)
+    }
 }

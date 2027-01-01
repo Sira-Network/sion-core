@@ -175,6 +175,7 @@ fun HorizonApp(
                 }
                 var menuOpen by remember { mutableStateOf(false) }
                 var langMenuOpen by remember { mutableStateOf(false) }
+                var headerConfirmExitMode by remember { mutableStateOf<String?>(null) } // "signout" | "switch"
                 val viewTitle = when (state.activeView) {
                     HorizonView.FEED -> controller.t("navFeed", "Home")
                     HorizonView.EXPLORE -> controller.t("navExplore", "Explore")
@@ -294,6 +295,20 @@ fun HorizonApp(
                                         langMenuOpen = true
                                     }
                                 )
+                                if (controller.isSignedIn()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Lock Screen") },
+                                        onClick = { menuOpen = false; controller.lockScreen() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Switch Account") },
+                                        onClick = { menuOpen = false; headerConfirmExitMode = "switch" }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Sign Out", color = hc.danger) },
+                                        onClick = { menuOpen = false; headerConfirmExitMode = "signout" }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("About & Help") },
                                     onClick = {
@@ -569,7 +584,34 @@ fun HorizonApp(
                         onOpenAdvanced = { controller.setAdvancedDialogVisible(true) },
                         onToggleBetaOptIn = controller::toggleBetaOptIn,
                         onLockNow = controller::lockScreen,
+                        onSignOut = { controller.signOutLocal(openSignIn = false) },
+                        onSwitchAccount = { controller.signOutLocal(openSignIn = true) },
                         onDismiss = { controller.setAccountDialogVisible(false) }
+                    )
+                }
+                if (headerConfirmExitMode != null) {
+                    val isSwitch = headerConfirmExitMode == "switch"
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { headerConfirmExitMode = null },
+                        title = { Text(if (isSwitch) "Switch Account?" else "Sign Out of SiON?") },
+                        text = {
+                            Text(
+                                if (state.backupConfirmed) {
+                                    "Clears local session data on this phone only. Your Cloud Backup (Share #2) stays safe so you can sign back in anytime."
+                                } else {
+                                    "Save a backup first! You have not saved a Fingerprint, 12-Word Card, or linked a second device yet. Signing out now could lock you out permanently."
+                                }
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                headerConfirmExitMode = null
+                                controller.signOutLocal(openSignIn = isSwitch)
+                            }) { Text(if (isSwitch) "Sign Out & Switch" else "Sign Out Locally", color = hc.danger) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { headerConfirmExitMode = null }) { Text("Cancel") }
+                        }
                     )
                 }
                 if (state.showHelpDialog) {

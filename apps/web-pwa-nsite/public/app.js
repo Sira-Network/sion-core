@@ -4,15 +4,19 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=44";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=44";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=45";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=45";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   SAFE_BLOSSOM_MIMES,
   buildGroundIssueContent,
+  bytesToHex,
   generateSecretKeyHex,
   getPublicKeyHex,
   isSafeSameOriginBlossomUrl,
+  nip44ConversationKey,
+  nip44DecryptV2,
+  nip44EncryptV2,
   parseImetaTags,
   sanitizeAttachmentFilename,
   sanitizeMediaDataUrl,
@@ -20,6 +24,7 @@ import {
   sha256Hex,
   signBip340SchnorrHex,
   signNip01Event,
+  verifyExternalSignedEvent,
   verifyNip01Event,
 } from "./nostr_crypto.js";
 export {
@@ -138,13 +143,17 @@ export function buildPasskeyCreateOptions({ challenge, userId, handle, displayNa
   return opts;
 }
 
-export function buildPasskeyGetOptions({ challenge, hostname, mode = "webauthn_idb", storedCredIdBytes = null, prfSalt = null }) {
+export function buildPasskeyGetOptions({ challenge, hostname, mode = "webauthn_idb", storedCredIdBytes = null, prfSalt = null, immediate = false }) {
   const opts = {
     challenge,
     rpId: hostname,
     userVerification: "preferred",
     timeout: 60000,
   };
+  if (immediate) {
+    // Immediate UI mode forbids non-empty allowCredentials per WebAuthn privacy rules.
+    return opts;
+  }
   if (mode === "prf" && storedCredIdBytes && prfSalt) {
     opts.allowCredentials = [{ id: storedCredIdBytes, type: "public-key" }];
     opts.extensions = { prf: { eval: { first: prfSalt } } };
@@ -1591,6 +1600,9 @@ function mountBrowserUi() {
     if ($("social-avatar")) $("social-avatar").textContent = signedIn ? ini : "S";
     if ($("profile-name")) $("profile-name").value = profile.name || "";
     if ($("profile-handle")) $("profile-handle").value = profile.handle || "";
+    for (const id of ["btn-menu-lock", "btn-menu-switch-account", "btn-menu-signout", "btn-vault-switch-account", "btn-vault-signout"]) {
+      if ($(id)) $(id).hidden = !signedIn;
+    }
     if (signedIn && $("guest-post-banner")) $("guest-post-banner").hidden = true;
   }
 
@@ -3993,7 +4005,121 @@ function mountBrowserUi() {
     return data;
   }
 
+  function getOrCreateBunkerClientSk() {
+    let sk = loadJsonStorage("nip46_client_sk", "");
+    if (!/^[0-9a-f]{64}$/i.test(String(sk || ""))) {
+      sk = generateSecretKeyHex();
+      saveJsonStorage("nip46_client_sk", sk);
+    }
+    return String(sk).toLowerCase();
+  }
+
+  async function signEventWithNip46Bunker(bunkerCfg, unsignedEv) {
+    const remotePk = String(bunkerCfg?.pubkeyHex || "").trim().toLowerCase();
+    const relayUrl = Array.isArray(bunkerCfg?.relays) ? bunkerCfg.relays.find((r) => typeof r === "string" && r.startsWith("wss://")) : "";
+    if (!/^[0-9a-f]{64}$/.test(remotePk) || !relayUrl) {
+      throw new Error("External signer (bunker://) is missing a valid pubkey or wss:// relay.");
+    }
+    const clientSk = getOrCreateBunkerClientSk();
+    const clientPk = getPublicKeyHex(clientSk);
+    const convKey = await nip44ConversationKey(clientSk, remotePk);
+    const rndBytes = new Uint8Array(12);
+    crypto.getRandomValues(rndBytes);
+    const reqId = `sion-n46-${bytesToHex(rndBytes)}`;
+
+    return await new Promise((resolve, reject) => {
+      let ws = null;
+      let settled = false;
+      const done = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ws) { try { ws.close(); } catch {} ws = null; }
+        if (err) reject(err);
+        else resolve(val);
+      };
+      const timer = setTimeout(() => done(new Error("External signer timed out — check your bunker app.")), 15_000);
+      try {
+        ws = new WebSocket(relayUrl);
+      } catch (e) {
+        done(new Error("Could not connect to external signer relay."));
+        return;
+      }
+      ws.onerror = () => done(new Error("External signer relay connection failed."));
+      ws.onclose = () => done(new Error("External signer relay connection closed."));
+      ws.onopen = async () => {
+        try {
+          ws.send(JSON.stringify(["REQ", reqId, { kinds: [24133], authors: [remotePk], "#p": [clientPk], limit: 4 }]));
+          const rpcPayload = JSON.stringify({
+            id: reqId,
+            method: "sign_event",
+            params: [JSON.stringify(unsignedEv)],
+          });
+          const encrypted = await nip44EncryptV2(rpcPayload, convKey);
+          const reqEv = signNip01Event(clientSk, {
+            kind: 24133,
+            created_at: nowSec(),
+            tags: [["p", remotePk]],
+            content: encrypted,
+          });
+          ws.send(JSON.stringify(["EVENT", reqEv]));
+        } catch (e) {
+          done(new Error("Could not encrypt external signer request."));
+        }
+      };
+      ws.onmessage = async (msgEv) => {
+        try {
+          const frame = JSON.parse(String(msgEv.data || ""));
+          if (!Array.isArray(frame) || frame[0] !== "EVENT" || !frame[2]) return;
+          const ev = frame[2];
+          if (ev.kind !== 24133 || String(ev.pubkey || "").toLowerCase() !== remotePk || !verifyNip01Event(ev)) return;
+          if (!Array.isArray(ev.tags) || !ev.tags.some((t) => Array.isArray(t) && t[0] === "p" && String(t[1] || "").toLowerCase() === clientPk)) return;
+          const dec = await nip44DecryptV2(ev.content, convKey);
+          const resp = JSON.parse(dec);
+          if (resp.id !== reqId) return;
+          if (resp.error) {
+            done(new Error(`External signer rejected: ${String(resp.error).slice(0, 80)}`));
+            return;
+          }
+          const signedEv = typeof resp.result === "string" ? JSON.parse(resp.result) : resp.result;
+          if (!verifyExternalSignedEvent(signedEv, remotePk)) {
+            done(new Error("External signer returned an invalid signature."));
+            return;
+          }
+          done(null, signedEv);
+        } catch {}
+      };
+    });
+  }
+
   async function signWithGuardianOrLocal(kind, tags, content) {
+    // 1. Browser Extension Signer (NIP-07 window.nostr) — fail closed if missing or invalid
+    if (loadJsonStorage("use_nip07", false)) {
+      if (!window.nostr || typeof window.nostr.signEvent !== "function") {
+        const msg = "Browser signer extension (window.nostr) is unavailable — unlock it or reconnect.";
+        showToast(msg);
+        throw new Error(msg);
+      }
+      const signed = await window.nostr.signEvent({ kind, created_at: nowSec(), tags, content });
+      if (!verifyExternalSignedEvent(signed, profile.pubkeyHex)) {
+        const msg = "Browser signer returned an invalid signature.";
+        showToast(msg);
+        throw new Error(msg);
+      }
+      return signed;
+    }
+    // 2. External Signer (NIP-46 bunker:// over NIP-44 v2) — fail closed, never fall back to local key
+    const bunkerCfg = loadJsonStorage("nip46_bunker", null);
+    if (bunkerCfg && bunkerCfg.pubkeyHex) {
+      try {
+        return await signEventWithNip46Bunker(bunkerCfg, { kind, created_at: nowSec(), tags, content });
+      } catch (e) {
+        const msg = errText(e) || "External signer could not sign this action.";
+        showToast(msg);
+        throw new Error(msg);
+      }
+    }
+    // 3. Guardian 2-of-2 FROSTR co-signing
     if (engine && guardianEnrolled) {
       try {
         const tokInfo = engineCall({ op: "get_guardian_auth_token" });
@@ -4022,6 +4148,7 @@ function mountBrowserUi() {
         }).signed_event;
       } catch {}
     }
+    // 4. Local secret key
     return signNip01Event(profile.secretKeyHex, {
       kind,
       created_at: nowSec(),
@@ -5750,6 +5877,7 @@ function mountBrowserUi() {
       saveJsonStorage("passkey_prf_salt", bytesToBase64(prfSalt));
       saveJsonStorage("passkey_mode", mode);
       saveJsonStorage("passkey_wrapped_vault", { iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(ct)) });
+      saveJsonStorage("backup_words_confirmed", true);
       if ($("btn-unlock-passkey")) $("btn-unlock-passkey").hidden = false;
       if ($("btn-normal-unlock-bio")) $("btn-normal-unlock-bio").hidden = false;
       refreshVaultStatusPills();
@@ -5769,7 +5897,7 @@ function mountBrowserUi() {
     }
   }
 
-  async function unlockWebBiometric() {
+  async function unlockWebBiometric({ immediate = false } = {}) {
     const showErr = (msg) => {
       if ($("decoy-error")) $("decoy-error").hidden = false;
       if ($("normal-lock-error")) {
@@ -5782,10 +5910,11 @@ function mountBrowserUi() {
       const wrapped = loadJsonStorage("passkey_wrapped_vault", null);
       const mode = loadJsonStorage("passkey_mode", "prf");
       if (!idB64 || !wrapped || !engine) {
-        const msg = "No saved passkey linked to this browser yet — use QR Link or Backup Word Card first, then save your Passkey inside Account Settings.";
+        if (immediate) return { ok: false, reason: "missing_local_passkey" };
+        const msg = "Passkey sign-in on this device is not linked yet — use Scan QR or 12-Word Backup to bring your account here.";
         showErr(msg);
         showToast(msg);
-        return;
+        return { ok: false, reason: "missing_local_passkey" };
       }
       const raw = Uint8Array.from(atob(idB64), (c) => c.charCodeAt(0));
       const saltB64 = loadJsonStorage("passkey_prf_salt", "");
@@ -5798,8 +5927,11 @@ function mountBrowserUi() {
         mode,
         storedCredIdBytes: raw,
         prfSalt: saltBytes,
+        immediate,
       });
-      const assertion = await navigator.credentials.get({ publicKey: reqOpts });
+      // Immediate UI mode forbids signal; standard flow passes publicKey only.
+      const credParams = immediate ? { publicKey: reqOpts, uiMode: "immediate" } : { publicKey: reqOpts };
+      const assertion = await navigator.credentials.get(credParams);
       if (!assertion || !assertion.response?.clientDataJSON || !assertion.response?.authenticatorData || !assertion.response?.signature) {
         showErr("Fingerprint verification failed — enter your PIN.");
         return;
@@ -5856,8 +5988,10 @@ function mountBrowserUi() {
       if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
       if (!relay.ws && !relay.wiped) relay.connect();
       resumeDeepLinkAfterUnlock();
+      return { ok: true };
     } catch {
-      showErr("Fingerprint cancelled or unavailable — enter your PIN.");
+      if (!immediate) showErr("Fingerprint cancelled or unavailable — enter your PIN.");
+      return { ok: false, reason: "cancelled" };
     }
   }
 
@@ -6050,6 +6184,25 @@ function mountBrowserUi() {
     const entered = $("unlock-pin-input")?.value.trim() || "";
     const outcome = await performPinUnlock(entered);
     if (outcome === "ERROR" && $("decoy-error")) $("decoy-error").hidden = false;
+  });
+  $("form-decoy-unlock")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    $("btn-unlock-pin")?.click();
+  });
+  $("form-normal-unlock")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    $("btn-normal-unlock-pin")?.click();
+  });
+  document.querySelectorAll(".btn-pin-toggle").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.getAttribute("data-target");
+      const inp = targetId ? $(targetId) : null;
+      if (!inp) return;
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.setAttribute("aria-pressed", String(show));
+      btn.textContent = show ? "Hide" : "Show";
+    });
   });
 
   async function collectRealDeviceTelemetry() {
@@ -7104,9 +7257,119 @@ function mountBrowserUi() {
     if ($("onb-context-banner") && (stepId !== "onb-step-1" || isSignedIn())) {
       $("onb-context-banner").hidden = true;
     }
+    const isSignupStep = stepId === "onb-step-2" || stepId === "onb-step-3" || stepId === "onb-step-4";
+    const tabIn = $("onb-tab-signin");
+    const tabUp = $("onb-tab-signup");
+    if (tabIn && tabUp) {
+      tabIn.setAttribute("aria-selected", String(!isSignupStep));
+      tabIn.classList.toggle("is-active", !isSignupStep);
+      tabUp.setAttribute("aria-selected", String(isSignupStep));
+      tabUp.classList.toggle("is-active", isSignupStep);
+    }
     for (const id of ["onb-step-1", "onb-step-2", "onb-step-3", "onb-step-4", "onb-restore-words", "onb-restore-qr"]) {
       const el = $(id);
       if (el) el.hidden = id !== stepId;
+    }
+    // MWG focus management: move focus to first interactive control or step heading
+    setTimeout(() => {
+      const activePanel = $(stepId);
+      if (!activePanel) return;
+      const focusTarget = activePanel.querySelector("input:not([hidden]), textarea:not([hidden]), [tabindex='-1']");
+      try { focusTarget?.focus?.(); } catch {}
+    }, 0);
+  }
+
+  function hasConfirmedBackup() {
+    const bunkerCfg = loadJsonStorage("nip46_bunker", null);
+    return Boolean(
+      loadJsonStorage("passkey_cred_id", "") ||
+      loadJsonStorage("backup_words_confirmed", false) ||
+      (bunkerCfg && bunkerCfg.pubkeyHex) ||
+      loadJsonStorage("use_nip07", false)
+    );
+  }
+
+  let pendingSignOutOpenSignIn = false;
+  function openSignOutDialog({ switchMode = false } = {}) {
+    try { $("header-menu-popover")?.hidePopover?.(); } catch {}
+    $("vault-dialog")?.close?.();
+    pendingSignOutOpenSignIn = Boolean(switchMode);
+    const titleEl = $("signout-title");
+    if (titleEl) titleEl.textContent = switchMode ? "Switch Account" : "Sign Out of SiON";
+    const warnBox = $("signout-backup-warning");
+    if (warnBox) warnBox.hidden = hasConfirmedBackup();
+    const confirmBtn = $("btn-signout-confirm");
+    if (confirmBtn) confirmBtn.textContent = switchMode ? "Sign Out & Switch Account" : "Sign Out Locally (Keep Cloud Backup)";
+    $("signout-dialog")?.showModal?.();
+  }
+
+  function activateNip07Signer(pubkeyHex) {
+    localStorage.removeItem(STORAGE_PREFIX + "nip46_bunker");
+    localStorage.removeItem(STORAGE_PREFIX + "nip46_client_sk");
+    profile.pubkeyHex = String(pubkeyHex).toLowerCase();
+    profile.secretKeyHex = "";
+    saveJsonStorage("profile", { pubkeyHex: profile.pubkeyHex, name: profile.name, handle: profile.handle });
+    saveJsonStorage("use_nip07", true);
+    saveJsonStorage("onboarding_v2_done", true);
+    updateHeaderAvatar();
+    refreshVaultStatusPills();
+  }
+
+  function activateNip46BunkerSigner(pubkeyHex, relays) {
+    localStorage.removeItem(STORAGE_PREFIX + "use_nip07");
+    profile.pubkeyHex = String(pubkeyHex).toLowerCase();
+    profile.secretKeyHex = "";
+    saveJsonStorage("profile", { pubkeyHex: profile.pubkeyHex, name: profile.name, handle: profile.handle });
+    saveJsonStorage("nip46_bunker", { pubkeyHex: profile.pubkeyHex, relays });
+    saveJsonStorage("onboarding_v2_done", true);
+    updateHeaderAvatar();
+    refreshVaultStatusPills();
+  }
+
+  function performLocalSignOut({ openSignIn = false } = {}) {
+    // Safe local sign-out: clears browser session state ONLY; NEVER revokes Guardian Share #2!
+    for (const k of [
+      "profile", "following", "replies", "pins", "dedup_index",
+      "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault", "passkey_mode",
+      "guardian_npub", "guardian_enrolled", "vault_snapshot",
+      "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07",
+      "backup_words_confirmed", "has_duress_pin",
+      "handled_welcomes", "private_follows_updated_at", "beta_opt_in",
+    ]) {
+      localStorage.removeItem(STORAGE_PREFIX + k);
+    }
+    sessionStorage.removeItem("sion_last_recovery_words");
+    unlockedSessionPin = "";
+    pendingRestoreSecretHex = "";
+    pendingSignupEmailProof = "";
+    guardianEnrolled = false;
+    privateFollowsUpdatedAt = 0;
+    betaOptIn = false;
+    marmotDmRooms.clear();
+    recentSignedEvents.length = 0;
+    if ($("toggle-beta-optin")) $("toggle-beta-optin").checked = false;
+    wipeBioKeyDb();
+    const guestSk = generateSecretKeyHex();
+    profile = {
+      secretKeyHex: guestSk,
+      pubkeyHex: getPublicKeyHex(guestSk),
+      name: "Neighborhood Member",
+      handle: "@neighbor",
+    };
+    saveJsonStorage("profile", profile);
+    pinVault.primaryHash = "";
+    pinVault.duressHash = "";
+    if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+    if ($("decoy-shell")) $("decoy-shell").hidden = true;
+    $("app-shell").hidden = false;
+    updateHeaderAvatar();
+    refreshVaultStatusPills();
+    updateGuardianBadge();
+    $("signout-dialog")?.close?.();
+    if (openSignIn) {
+      requireSignedIn("Signed out safely. Sign in or create another account.");
+    } else {
+      showToast("✓ Signed out locally. Your Cloud Backup (Share #2) stays safe.");
     }
   }
 
@@ -7153,6 +7416,25 @@ function mountBrowserUi() {
       if ($("onb-context-banner")) $("onb-context-banner").hidden = true;
       dlg.close?.();
     });
+    // 2-Tab switcher + safe Logout / Switch Account wiring
+    $("onb-tab-signin")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
+    $("onb-tab-signup")?.addEventListener("click", () => showOnboardingStep("onb-step-2"));
+    $("btn-menu-lock")?.addEventListener("click", () => {
+      try { $("header-menu-popover")?.hidePopover?.(); } catch {}
+      $("btn-lock-app")?.click();
+    });
+    $("btn-menu-switch-account")?.addEventListener("click", () => openSignOutDialog({ switchMode: true }));
+    $("btn-menu-signout")?.addEventListener("click", () => openSignOutDialog({ switchMode: false }));
+    $("btn-vault-switch-account")?.addEventListener("click", () => openSignOutDialog({ switchMode: true }));
+    $("btn-vault-signout")?.addEventListener("click", () => openSignOutDialog({ switchMode: false }));
+    $("btn-signout-cancel")?.addEventListener("click", () => $("signout-dialog")?.close?.());
+    $("btn-signout-backup-first")?.addEventListener("click", () => {
+      $("signout-dialog")?.close?.();
+      clearDialogFeedback("vault-feedback");
+      refreshVaultStatusPills();
+      $("vault-dialog")?.showModal?.();
+    });
+    $("btn-signout-confirm")?.addEventListener("click", () => performLocalSignOut({ openSignIn: pendingSignOutOpenSignIn }));
     $("btn-close-store-picker")?.addEventListener("click", () => {
       saveJsonStorage("store_picker_dismissed", true);
       $("store-picker-dialog")?.close?.();
@@ -7394,17 +7676,54 @@ function mountBrowserUi() {
 
     // Existing account options
     $("onb-start-fresh")?.addEventListener("click", () => showOnboardingStep("onb-step-2"));
-    $("onb-toggle-existing")?.addEventListener("click", () => {
-      const s = $("onb-existing-sheet");
-      if (s) s.hidden = !s.hidden;
-    });
     $("onb-back-1")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
     $("onb-opt-words")?.addEventListener("click", () => showOnboardingStep("onb-restore-words"));
     $("onb-restore-back")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
     $("onb-opt-passkey")?.addEventListener("click", async () => {
+      if (!loadJsonStorage("passkey_wrapped_vault", null)) {
+        setDialogFeedback(
+          "onb-feedback",
+          "No passkey saved in this browser yet. Use Scan QR or 12-Word Backup to sign in on a new device, then save a Passkey in Account Settings.",
+          "warn"
+        );
+        return;
+      }
+      let immediateOk = false;
+      try {
+        const caps = typeof PublicKeyCredential?.getClientCapabilities === "function"
+          ? await PublicKeyCredential.getClientCapabilities()
+          : null;
+        if (caps?.immediateGet) {
+          const imm = await unlockWebBiometric({ immediate: true });
+          immediateOk = imm?.ok === true;
+        }
+      } catch {}
+      if (immediateOk) {
+        dlg.close?.();
+        updateHeaderAvatar();
+        return;
+      }
       dlg.close?.();
-      await unlockWebBiometric();
+      await unlockWebBiometric({ immediate: false });
       updateHeaderAvatar();
+    });
+    $("onb-opt-nip07")?.addEventListener("click", async () => {
+      if (!window.nostr?.getPublicKey) {
+        setDialogFeedback("onb-feedback", "No browser signer extension detected (e.g. Alby or nos2x).", "warn");
+        return;
+      }
+      try {
+        const pk = await window.nostr.getPublicKey();
+        if (!/^[0-9a-f]{64}$/i.test(pk || "")) {
+          setDialogFeedback("onb-feedback", "Browser signer returned an invalid public key.", "err");
+          return;
+        }
+        activateNip07Signer(pk);
+        dlg.close?.();
+        showToast("✓ Browser signer connected");
+      } catch (e) {
+        setDialogFeedback("onb-feedback", errText(e) || "Browser signer cancelled.", "warn");
+      }
     });
     $("onb-opt-qr")?.addEventListener("click", () => showOnboardingStep("onb-restore-qr"));
     $("onb-opt-bunker-qr")?.addEventListener("click", () => {
@@ -7414,12 +7733,7 @@ function mountBrowserUi() {
           dlg.showModal?.();
           return;
         }
-        saveJsonStorage("nip46_bunker", { pubkeyHex: parsed.pubkeyHex, relays: parsed.relays });
-        saveJsonStorage("onboarding_v2_done", true);
-        profile.pubkeyHex = parsed.pubkeyHex;
-        saveJsonStorage("profile", { pubkeyHex: profile.pubkeyHex, name: profile.name, handle: profile.handle });
-        updateHeaderAvatar();
-        refreshVaultStatusPills();
+        activateNip46BunkerSigner(parsed.pubkeyHex, parsed.relays);
         showToast(`✓ External signer connected (${parsed.relays[0]})`);
       }, "onboarding-dialog");
     });
@@ -7581,7 +7895,11 @@ function mountBrowserUi() {
           return;
         }
         pendingSignupEmailProof = vj.signup_proof_token;
-        setMsg(vj.message || "✓ Verified with Google! Your Gmail address is NOT stored.");
+        if (vj.returning_user) {
+          setMsg("✓ Welcome back! To restore your existing chats & username on this device, use Sign In → Scan QR or 12-Word Backup — or continue below to start a new handle.");
+        } else {
+          setMsg(vj.message || "✓ Verified with Google! Your Gmail address is NOT stored.");
+        }
         if (typeof showOnboardingStep === "function" && $("onb-step-1") && !$("onb-step-1").hidden) {
           showOnboardingStep("onb-step-2");
         }
@@ -7651,15 +7969,23 @@ function mountBrowserUi() {
       checkTimer = setTimeout(() => triggerHandleCheck(e.target.value), 250);
     });
 
-    $("onb-next-3")?.addEventListener("click", () => {
+    $("onb-next-3")?.addEventListener("click", (e) => {
+      e.preventDefault();
       const nm = $("onb-name-input")?.value.trim() || "";
       const hd = validateHandleLocal($("onb-handle-input")?.value || "");
       if (!nm) {
         showToast("Please enter your name");
+        $("onb-name-input")?.focus?.();
         return;
       }
       if (!hd.ok) {
         showToast(hd.reason);
+        $("onb-handle-input")?.focus?.();
+        return;
+      }
+      if (!pendingSignupEmailProof) {
+        setDialogFeedback("onb-feedback", "Verify with Google (1 tap) or a 6-digit Email Code first so bots cannot create fake accounts.", "warn");
+        $("onb-opt-google")?.focus?.();
         return;
       }
       profile.name = nm;
@@ -7668,6 +7994,26 @@ function mountBrowserUi() {
       updateHeaderAvatar();
       showOnboardingStep("onb-step-3");
     });
+    $("form-onb-step2")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      $("onb-next-3")?.click();
+    });
+    $("form-onb-step3")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      $("onb-save-pin")?.click();
+    });
+    $("form-onb-restore")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      $("onb-restore-submit")?.click();
+    });
+    $("onb-restore-words-input")?.addEventListener("input", (e) => {
+      const words = String(e.target.value || "").trim().split(/\s+/).filter(Boolean);
+      const pill = $("onb-restore-word-count");
+      if (pill) {
+        pill.textContent = `${words.length} / 12 words`;
+        pill.classList.toggle("is-ok", words.length === 12);
+      }
+    });
 
     // Screen 3 (two-stage so Fingerprint ALWAYS receives a fresh user click gesture!)
     const finishToStep4 = () => {
@@ -7675,6 +8021,7 @@ function mountBrowserUi() {
       if ($("onb-context-banner")) $("onb-context-banner").hidden = true;
       if ($("onb-done-handle")) $("onb-done-handle").textContent = `${profile.name} (${profile.handle})`;
       saveJsonStorage("onboarding_v2_done", true);
+      updateHeaderAvatar();
       showOnboardingStep("onb-step-4");
     };
     const claimHandleIfPossible = async (claimSk) => {
@@ -7688,11 +8035,14 @@ function mountBrowserUi() {
           ts_utc: ts,
         });
         const altcha = await fetchAndSolveAltcha();
-        await fetch("/api/guardian/handles/claim", {
+        const payload = { ...signed, altcha };
+        if (pendingSignupEmailProof) payload.signup_proof_token = pendingSignupEmailProof;
+        const resp = await fetch("/api/guardian/handles/claim", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...signed, altcha }),
+          body: JSON.stringify(payload),
         });
+        if (resp.ok) pendingSignupEmailProof = "";
       } catch {}
     };
     $("onb-save-pin")?.addEventListener("click", async () => {
@@ -7725,7 +8075,14 @@ function mountBrowserUi() {
       const res = await enrollWebBiometric(unlockedSessionPin);
       if (res.ok) finishToStep4();
     });
-    $("onb-skip-bio")?.addEventListener("click", finishToStep4);
+    $("onb-skip-bio")?.addEventListener("click", () => {
+      saveJsonStorage("onboarding_v2_done", true);
+      clearDialogFeedback("onb-feedback");
+      if ($("onb-context-banner")) $("onb-context-banner").hidden = true;
+      updateHeaderAvatar();
+      dlg.close?.();
+      showToast("✓ Welcome to SiON! Save your 12-word backup anytime in Account Settings.");
+    });
 
     // Screen 4: Optional Backup Word Card, QR Link & Extra Privacy Lock (never mint mismatched random words!)
     $("onb-show-words")?.addEventListener("click", () => {
@@ -7733,6 +8090,7 @@ function mountBrowserUi() {
       if (words && $("onb-words-text") && $("onb-words-box")) {
         $("onb-words-text").textContent = words;
         $("onb-words-box").hidden = false;
+        saveJsonStorage("backup_words_confirmed", true);
         return;
       }
       if (loadJsonStorage("vault_snapshot", "")) {
@@ -7830,6 +8188,7 @@ function mountBrowserUi() {
           out.textContent = `Scan with your other SiON phone or browser · Code ${j.pair_id} · expires in 5 min.`;
         }
         setDialogFeedback("adv-feedback", "✓ QR code ready — scan from your other device within 5 minutes.", "ok");
+        saveJsonStorage("backup_words_confirmed", true);
       } catch (e) {
         showToast(errText(e));
       }
@@ -7882,10 +8241,7 @@ function mountBrowserUi() {
           return;
         }
         if ($("adv-bunker-uri")) $("adv-bunker-uri").value = parsed.uri;
-        saveJsonStorage("nip46_bunker", { pubkeyHex: parsed.pubkeyHex, relays: parsed.relays });
-        saveJsonStorage("onboarding_v2_done", true);
-        updateHeaderAvatar();
-        refreshVaultStatusPills();
+        activateNip46BunkerSigner(parsed.pubkeyHex, parsed.relays);
         if ($("adv-signer-status")) $("adv-signer-status").textContent = `✓ External signer configured (${parsed.relays[0]})`;
         setDialogFeedback("adv-feedback", "✓ External signer scanned & saved!", "ok");
       }, "advanced-dialog");
@@ -7900,7 +8256,7 @@ function mountBrowserUi() {
         showToast(res.error);
         return;
       }
-      saveJsonStorage("nip46_bunker", { pubkeyHex: res.pubkeyHex, relays: res.relays });
+      activateNip46BunkerSigner(res.pubkeyHex, res.relays);
       if (st) st.textContent = `✓ External signer configured (${res.relays[0]})`;
       showToast("External signer saved");
     });
@@ -7913,10 +8269,7 @@ function mountBrowserUi() {
       try {
         const pk = await window.nostr.getPublicKey();
         if (/^[0-9a-f]{64}$/i.test(pk || "")) {
-          profile.pubkeyHex = pk.toLowerCase();
-          profile.secretKeyHex = "";
-          saveJsonStorage("profile", profile);
-          saveJsonStorage("use_nip07", true);
+          activateNip07Signer(pk);
           if (st) st.textContent = "✓ Connected to browser signer";
           showToast("Browser signer connected");
         }

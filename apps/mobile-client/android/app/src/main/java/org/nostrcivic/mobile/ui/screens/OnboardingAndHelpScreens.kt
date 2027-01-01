@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import org.nostrcivic.mobile.generated.HorizonShapeTokens
 import org.nostrcivic.mobile.security.OnboardingV2Helpers
@@ -113,6 +114,9 @@ fun OnboardingWizardScreen(
     var emailCodeInput by remember { mutableStateOf("") }
     var showPinFallback by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
+    var showPin by remember { mutableStateOf(false) }
+    var showEmailOtp by remember { mutableStateOf(false) }
+    var showPowerUser by remember { mutableStateOf(false) }
     var wordsInput by remember { mutableStateOf("") }
 
     Column(
@@ -143,6 +147,30 @@ fun OnboardingWizardScreen(
                     Text(state.onboardingPromptReason, style = MaterialTheme.typography.bodySmall, color = hc.text)
                 }
             }
+            if (step == 1 || step == 2) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(hc.surface2)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val isIn = step == 1
+                    Button(
+                        onClick = { step = 1 },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = if (isIn) hc.accent2 else Color.Transparent),
+                        elevation = null
+                    ) { Text("Sign In", color = if (isIn) Color.White else hc.muted) }
+                    Button(
+                        onClick = { step = 2 },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = if (!isIn) hc.accent2 else Color.Transparent),
+                        elevation = null
+                    ) { Text("Create Account", color = if (!isIn) Color.White else hc.muted) }
+                }
+            }
             when (step) {
                 1 -> {
                     Row(
@@ -158,7 +186,7 @@ fun OnboardingWizardScreen(
                                     .background(hc.accent2),
                                 contentAlignment = Alignment.Center
                             ) { Text("S", color = Color.White, fontWeight = FontWeight.ExtraBold) }
-                            Text("Welcome to SiON", style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
+                            Text("Welcome back to SiON", style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(onClick = onToggleEasyView) {
                             Text(if (state.easyView) "Aa+ ON" else "Aa+")
@@ -175,37 +203,27 @@ fun OnboardingWizardScreen(
                         }
                     }
 
-                    Text(
-                        "Your open space for real-time news, local updates, private chats, and community apps — no ad tracking, no phone number needed.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = hc.muted
-                    )
-
                     Button(
-                        onClick = { step = 2 },
+                        onClick = onOpenQrScanner,
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
-                    ) { Text("Create Account (10 Seconds)", color = Color.White) }
+                    ) { Text("Link from Other Phone (Scan QR)", color = Color.White) }
 
-                    OutlinedButton(
-                        onClick = { showExisting = !showExisting },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("I Already Have an Account") }
+                    OutlinedButton(onClick = { step = 5 }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Restore with Backup Word Card (12 Words)")
+                    }
 
-                    if (showExisting) {
+                    TextButton(onClick = { showPowerUser = !showPowerUser }) {
+                        Text(if (showPowerUser) "Hide Power-User Signers" else "Power Users: External Signer (bunker://)", color = hc.muted)
+                    }
+                    if (showPowerUser) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedButton(onClick = onOpenQrScanner, modifier = Modifier.fillMaxWidth()) {
-                                Text("Scan QR to Link or Connect Signer")
+                                Text("Scan bunker:// External Signer QR")
                             }
                             OutlinedButton(onClick = onOpenAdvanced, modifier = Modifier.fillMaxWidth()) {
                                 Text("Manual Pairing & Advanced Options")
-                            }
-                            OutlinedButton(onClick = onPrivateGoogleClick, modifier = Modifier.fillMaxWidth()) {
-                                Text("Continue Privately with Google")
-                            }
-                            OutlinedButton(onClick = { step = 5 }, modifier = Modifier.fillMaxWidth()) {
-                                Text("Restore with Backup Word Card")
                             }
                         }
                     }
@@ -250,44 +268,52 @@ fun OnboardingWizardScreen(
                             }
                         }
                     }
-                    // Built-in Gmail / Email OTP verification (zero Cloudflare Turnstile!)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(hc.surface2)
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text("Gmail / Email Verification (Zero Email Stored)", style = MaterialTheme.typography.labelMedium, color = hc.muted)
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedTextField(
-                                value = emailInput,
-                                onValueChange = { emailInput = it },
-                                label = { Text("you@gmail.com") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedButton(onClick = { onRequestEmailOtp(emailInput) }) { Text("Send") }
-                        }
-                        if (!state.emailVerified) {
+                    // Primary 1-tap Private Google verification directly on Step 1
+                    OutlinedButton(onClick = onPrivateGoogleClick, modifier = Modifier.fillMaxWidth()) {
+                        Text("Verify Privately with Google (1 Tap · Zero Email Stored)")
+                    }
+                    TextButton(onClick = { showEmailOtp = !showEmailOtp }) {
+                        Text(if (showEmailOtp) "Hide Email Code" else "Or verify with a 6-digit Email Code", color = hc.muted)
+                    }
+                    if (showEmailOtp) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(hc.surface2)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("Gmail / Email Verification (Zero Email Stored)", style = MaterialTheme.typography.labelMedium, color = hc.muted)
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedTextField(
-                                    value = emailCodeInput,
-                                    onValueChange = { emailCodeInput = it.filter(Char::isDigit).take(6) },
-                                    label = { Text("6-digit code") },
+                                    value = emailInput,
+                                    onValueChange = { emailInput = it },
+                                    label = { Text("you@gmail.com") },
                                     singleLine = true,
                                     modifier = Modifier.weight(1f)
                                 )
-                                Button(
-                                    onClick = { onVerifyEmailOtp(emailInput, emailCodeInput) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
-                                ) { Text("Verify", color = Color.White) }
+                                OutlinedButton(onClick = { onRequestEmailOtp(emailInput) }) { Text("Send") }
+                            }
+                            if (!state.emailVerified) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedTextField(
+                                        value = emailCodeInput,
+                                        onValueChange = { emailCodeInput = it.filter(Char::isDigit).take(6) },
+                                        label = { Text("6-digit code") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = { onVerifyEmailOtp(emailInput, emailCodeInput) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
+                                    ) { Text("Verify", color = Color.White) }
+                                }
                             }
                         }
-                        if (state.emailOtpStatus.isNotBlank()) {
-                            Text(state.emailOtpStatus, style = MaterialTheme.typography.bodySmall, color = if (state.emailVerified) hc.green else hc.muted)
-                        }
+                    }
+                    if (state.emailOtpStatus.isNotBlank()) {
+                        Text(state.emailOtpStatus, style = MaterialTheme.typography.bodySmall, color = if (state.emailVerified) hc.green else hc.muted)
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { step = 1 }) { Text("← Back") }
@@ -326,7 +352,12 @@ fun OnboardingWizardScreen(
                         value = pinInput,
                         onValueChange = { pinInput = it },
                         label = { Text("Simple 6-digit PIN") },
-                        visualTransformation = PasswordVisualTransformation(),
+                        visualTransformation = if (showPin) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = { showPin = !showPin }) {
+                                Text(if (showPin) "Hide" else "Show")
+                            }
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -390,7 +421,11 @@ fun OnboardingWizardScreen(
                 }
 
                 5 -> {
-                    Text("Restore with Backup Word Card", style = MaterialTheme.typography.titleLarge, color = hc.text, fontWeight = FontWeight.Bold)
+                    val wordCount = wordsInput.trim().split(Regex("\\s+")).filter { it.isNotBlank() }.size
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Restore with Backup Word Card", style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
+                        Text("$wordCount / 12", style = MaterialTheme.typography.labelMedium, color = if (wordCount == 12) hc.green else hc.muted, fontWeight = FontWeight.Bold)
+                    }
                     Text("Enter your 12 saved words separated by spaces.", style = MaterialTheme.typography.bodySmall, color = hc.muted)
                     OutlinedTextField(
                         value = wordsInput,

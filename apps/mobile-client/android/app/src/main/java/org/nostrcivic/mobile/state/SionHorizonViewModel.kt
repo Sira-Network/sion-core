@@ -262,6 +262,8 @@ data class HorizonUiState(
     val airMode: Boolean = false,
     val remoteFlags: Map<String, Boolean> = emptyMap(),
     val externalBunkerConnected: Boolean = false,
+    val backupConfirmed: Boolean = false,
+    val googleReturningUser: Boolean = false,
     val emailOtpStatus: String = "",
     val emailVerified: Boolean = false,
     val biometricEnabled: Boolean = false,
@@ -446,6 +448,7 @@ class SionHorizonController(
         val savedOnboardingComplete = vault.getBoolean(ONBOARDING_COMPLETE_KEY, hasVaultSnapshot)
         val savedBiometricEnabled = vault.getBoolean(BIOMETRIC_ENABLED_KEY, false)
         val savedBunkerConnected = !vault.getString("external_bunker_pubkey").isNullOrBlank()
+        val savedBackupConfirmed = vault.getBoolean("backup_words_confirmed", false) || savedBiometricEnabled || savedBunkerConnected
         val savedHasDuress = vault.getBoolean(HAS_DURESS_PIN_KEY, false)
         val savedGuardianSynced = !vault.getUnsealedSecret(GUARDIAN_SHARE_KEY).isNullOrBlank()
         val startMode = if (hasVaultSnapshot || wasLocked) VaultMode.LOCKED else VaultMode.UNLOCKED
@@ -482,6 +485,7 @@ class SionHorizonController(
             guardianSynced = savedGuardianSynced,
             onboardingComplete = savedOnboardingComplete,
             externalBunkerConnected = savedBunkerConnected,
+            backupConfirmed = savedBackupConfirmed,
             biometricEnabled = savedBiometricEnabled,
             enabledModules = savedMods,
             ageTier = savedTier,
@@ -758,9 +762,11 @@ class SionHorizonController(
                 runCatching {
                     val pairId = JSONObject(respStr).getString("pair_id")
                     val uri = org.nostrcivic.mobile.security.QrPairingCodec.buildPairingUri(pairId, claimToken, keyHex)
+                    vault.putBoolean("backup_words_confirmed", true)
                     _state.update {
                         it.copy(
                             pairQrUri = uri,
+                            backupConfirmed = true,
                             pairStatusMessage = "Scan on your other device · Code $pairId · valid 5 min",
                             errorBanner = null,
                             statusToast = "QR link ready (valid 5 min)"
@@ -918,9 +924,11 @@ class SionHorizonController(
             return
         }
         vault.putBoolean(BIOMETRIC_ENABLED_KEY, true)
+        vault.putBoolean("backup_words_confirmed", true)
         _state.update {
             it.copy(
                 biometricEnabled = true,
+                backupConfirmed = true,
                 accountFeedback = "✓ Fingerprint Unlock is active!",
                 accountFeedbackIsError = false,
                 errorBanner = null,
@@ -961,9 +969,11 @@ class SionHorizonController(
                     return@launch
                 }
                 vault.putSealedSecret(PENDING_SECRET_HEX_KEY, secretHex)
+                vault.putBoolean("backup_words_confirmed", true)
                 _state.update {
                     it.copy(
                         backupWordsPreview = words,
+                        backupConfirmed = true,
                         errorBanner = null,
                         statusToast = "Write these 12 words on paper and store safely."
                     )
@@ -1005,6 +1015,73 @@ class SionHorizonController(
             }.onFailure { err ->
                 _state.update { it.copy(errorBanner = "Could not verify those 12 words: ${err.message}") }
             }
+        }
+    }
+
+    fun hasConfirmedBackup(): Boolean =
+        _state.value.backupConfirmed ||
+            _state.value.biometricEnabled ||
+            _state.value.externalBunkerConnected ||
+            vault.getBoolean("backup_words_confirmed", false)
+
+    /**
+     * Safe local sign-out (NEVER calls Guardian /revoke and NEVER enters DECOY_READ_ONLY).
+     * Clears local session & credentials while leaving Guardian Cloud Backup (Share #2) active.
+     */
+    fun signOutLocal(openSignIn: Boolean = false) {
+        for (k in listOf(
+            VAULT_SNAPSHOT_KEY,
+            VAULT_LOCKED_KEY,
+            PENDING_SECRET_HEX_KEY,
+            GUARDIAN_SHARE_KEY,
+            GUARDIAN_NPUB_KEY,
+            "signup_email_proof_token",
+            "external_bunker_pubkey",
+            "private_follows_updated_at",
+        )) {
+            vault.remove(k)
+        }
+        vault.putBoolean(ONBOARDING_COMPLETE_KEY, false)
+        vault.putBoolean(BIOMETRIC_ENABLED_KEY, false)
+        vault.putBoolean(HAS_DURESS_PIN_KEY, false)
+        vault.putBoolean("backup_words_confirmed", false)
+        vault.putBoolean("beta_opt_in", false)
+        vault.putStringSet("external_bunker_relays", emptySet())
+        vault.putString("display_name", "Citizen")
+        vault.putString("handle", "@neighbor")
+        synchronized(unlockLock) {
+            unlockedSessionPin = ""
+            ownMarmotKpPublished = false
+        }
+        synchronized(marmotDmRooms) { marmotDmRooms.clear() }
+        synchronized(handledWelcomeIds) { handledWelcomeIds.clear() }
+        privateFollowsUpdatedAt = 0L
+        myPubkeyHex = ""
+        _state.update {
+            it.copy(
+                vaultMode = VaultMode.UNLOCKED,
+                displayName = "Citizen",
+                handle = "@neighbor",
+                hasPinsConfigured = false,
+                hasDuressPinConfigured = false,
+                guardianSynced = false,
+                biometricEnabled = false,
+                externalBunkerConnected = false,
+                backupConfirmed = false,
+                betaOptIn = false,
+                googleReturningUser = false,
+                emailVerified = false,
+                emailOtpStatus = "",
+                onboardingComplete = false,
+                showAccountDialog = false,
+                showAdvancedDialog = false,
+                showOnboardingSheet = openSignIn,
+                onboardingPromptReason = if (openSignIn) "Signed out safely. Sign in or create another account." else null,
+                accountFeedback = null,
+                backupWordsPreview = null,
+                pairQrUri = null,
+                statusToast = if (openSignIn) "Signed out — pick or create an account." else "✓ Signed out locally. Your Cloud Backup (Share #2) stays safe."
+            )
         }
     }
 
@@ -1229,10 +1306,16 @@ class SionHorizonController(
                 val tok = obj?.optString("signup_proof_token", "").orEmpty()
                 if (obj?.optBoolean("ok", false) == true && tok.isNotBlank()) {
                     vault.putSealedSecret("signup_email_proof_token", tok)
-                    val msg = obj.optString("message", "✓ Verified with Google! Your Gmail address is NOT stored.")
+                    val returning = obj.optBoolean("returning_user", false)
+                    val msg = if (returning) {
+                        "✓ Welcome back! Use Sign In → Scan QR or 12-Word Backup to restore your existing account, or continue below for a new handle."
+                    } else {
+                        obj.optString("message", "✓ Verified with Google! Your Gmail address is NOT stored.")
+                    }
                     _state.update {
                         it.copy(
                             emailVerified = true,
+                            googleReturningUser = returning,
                             emailOtpStatus = msg,
                             statusToast = msg
                         )

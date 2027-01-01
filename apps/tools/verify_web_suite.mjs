@@ -1085,11 +1085,11 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=44'), "index.html must bump app.js?v=44");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=44'), "index.html must bump styles.css?v=44");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v44";'), "sw.js must bump CACHE_NAME to sion-web-v44");
-  assert.ok(swSrc.includes('"/app.js?v=44"') && swSrc.includes('"/styles.css?v=44"') && !swSrc.includes("?v=43"), "sw.js PRECACHE_ROUTES must use ?v=44");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=44"') && pwaHtmlSrc.includes('href="/styles.css?v=44"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=45'), "index.html must bump app.js?v=45");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=45'), "index.html must bump styles.css?v=45");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v45";'), "sw.js must bump CACHE_NAME to sion-web-v45");
+  assert.ok(swSrc.includes('"/app.js?v=45"') && swSrc.includes('"/styles.css?v=45"') && !swSrc.includes("?v=44"), "sw.js PRECACHE_ROUTES must use ?v=45");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=45"') && pwaHtmlSrc.includes('href="/styles.css?v=45"'), "index.html must use root-relative app.js/styles.css paths");
   assert.ok(pwaHtmlSrc.includes('id="btn-social-file"'), "index.html must include Video / PDF composer button");
   {
     const { isSafeSameOriginBlossomUrl, parseImetaTags } = await import("../web-pwa-nsite/public/nostr_crypto.js");
@@ -1180,6 +1180,41 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.ok(/function showOnboardingStep\(stepId\)\s*\{\s*clearDialogFeedback\("onb-feedback"\)/.test(appSrc), "showOnboardingStep must clear #onb-feedback");
   assert.ok(/const finishToStep4 = \(\) => \{\s*clearDialogFeedback\("onb-feedback"\)/.test(appSrc), "finishToStep4 must clear #onb-feedback");
   assert.equal(/Fingerprint setup failed:\s*" \+ \(e\?\.name/.test(appSrc), false, "enrollWebBiometric must not surface raw SubtleCrypto/TypeError text");
+  // v45: NIP-44 v2, NIP-07/NIP-46 signing, Safe Logout, 2-Tab UX, MWG forms/PIN toggles
+  {
+    const {
+      generateSecretKeyHex,
+      getPublicKeyHex,
+      nip44ConversationKey,
+      nip44DecryptV2,
+      nip44EncryptV2,
+      signNip01Event,
+      verifyExternalSignedEvent,
+    } = await import("../web-pwa-nsite/public/nostr_crypto.js");
+    const skA = generateSecretKeyHex();
+    const pkA = getPublicKeyHex(skA);
+    const skB = generateSecretKeyHex();
+    const pkB = getPublicKeyHex(skB);
+    const convAB = await nip44ConversationKey(skA, pkB);
+    const convBA = await nip44ConversationKey(skB, pkA);
+    const ct = await nip44EncryptV2('{"method":"sign_event","id":"1"}', convAB);
+    assert.equal(await nip44DecryptV2(ct, convBA), '{"method":"sign_event","id":"1"}', "NIP-44 v2 roundtrip must match");
+    const rawCt = Buffer.from(ct, "base64");
+    rawCt[rawCt.length - 1] ^= 0x01;
+    await assert.rejects(() => nip44DecryptV2(rawCt.toString("base64"), convBA), /MAC verification failed/, "tampered NIP-44 MAC must fail closed");
+    await assert.rejects(() => nip44DecryptV2(` ${ct} `, convBA), /Invalid NIP-44 base64/, "padded whitespace NIP-44 must fail closed");
+    const signedEv = signNip01Event(skA, { kind: 1, created_at: 1800000000, tags: [], content: "hello" });
+    assert.equal(verifyExternalSignedEvent(signedEv, pkA), true);
+    assert.equal(verifyExternalSignedEvent(signedEv, pkB), false, "mismatched external signer pubkey must fail");
+    assert.equal(verifyExternalSignedEvent({ ...signedEv, content: "tampered" }, pkA), false, "tampered external signer event must fail");
+  }
+  assert.ok(appSrc.includes("window.nostr.signEvent") && appSrc.includes("signEventWithNip46Bunker"), "signWithGuardianOrLocal must wire real NIP-07 and NIP-46 signing");
+  assert.ok(appSrc.includes("payload.signup_proof_token = pendingSignupEmailProof"), "claimHandleIfPossible must forward signup_proof_token");
+  assert.ok(appSrc.includes("vj.returning_user") && appSrc.includes("performLocalSignOut"), "app.js must handle Google returning_user and safe local sign-out");
+  for (const id of ['id="signout-dialog"', 'id="btn-menu-signout"', 'id="onb-tab-signin"', 'id="onb-tab-signup"', 'id="form-normal-unlock"', 'id="onb-restore-word-count"', 'btn-pin-toggle']) {
+    assert.ok(pwaHtmlSrc.includes(id), `index.html missing v45 auth/UX control: ${id}`);
+  }
+  assert.ok(pwaHtmlSrc.includes('autocorrect="off" autocapitalize="none" spellcheck="false"'), "index.html must disable autocorrect on identifier/seed fields");
   const nginxSrc = fs.readFileSync(path.resolve(__dirname, "../../deploy/docker/nginx-web.conf"), "utf8");
   assert.equal(/location = \/relay[\s\S]{0,400}X-Forwarded-For \$remote_addr/.test(nginxSrc), false, "nginx-web.conf must strip client IPs on /relay");
   assert.ok(nginxSrc.includes("server_name siranetwork.org www.siranetwork.org;"), "nginx-web.conf must route siranetwork.org to Concept A static site");
