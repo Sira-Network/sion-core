@@ -80,6 +80,8 @@ export const EN_TRANSLATIONS = {
     reactUrgent: "Urgent",
     reactHelpful: "Helpful",
     reactCare: "Care",
+    reactDisagree: "Disagree",
+    reactDissent: "Dissent",
     followBtn: "Follow",
     followingBtn: "Following",
     meTooBtn: "Me Too (+1)",
@@ -228,7 +230,7 @@ export async function ensureLanguagePack(code) {
   const meta = getLangMeta(code);
   if (meta.code === "en-IN" || loadedPacks[meta.code]) return loadedPacks[meta.code] || EN_TRANSLATIONS;
   if (!fullPackPromise) {
-    fullPackPromise = import("./i18n.js?v=34")
+    fullPackPromise = import("./i18n.js?v=35")
       .then((mod) => {
         if (mod && mod.TRANSLATIONS && typeof mod.TRANSLATIONS === "object") {
           Object.assign(loadedPacks, mod.TRANSLATIONS);

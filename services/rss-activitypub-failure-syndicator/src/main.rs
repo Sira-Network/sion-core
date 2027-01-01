@@ -92,10 +92,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "https://syndicator.civic-ward.example".to_string());
     let nsite_base = env::var("SYNDICATOR_NSITE_URL")
         .unwrap_or_else(|_| "https://civic.nsite.example".to_string());
+    let seo_base = env::var("SYNDICATOR_SEO_BASE_URL")
+        .unwrap_or_else(|_| "https://sionhub.com".to_string());
 
     let mut sk = [0_u8; 32];
     getrandom::fill(&mut sk).map_err(|e| format!("CSPRNG failed: {e}"))?;
     let mut service = FailureSyndicatorService::new(public_base, nsite_base, &sk)?;
+    service.set_seo_base_url(seo_base);
 
     if let Ok(pem_path) = env::var("SYNDICATOR_RSA_PUB_PEM_PATH") {
         if let Ok(pem) = std::fs::read_to_string(pem_path) {
@@ -141,7 +144,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     serde_json::from_value::<Nip01SignedEvent>(arr[2].clone())
                                 {
                                     if let Ok(mut guard) = svc_ws.lock() {
-                                        let _ = guard.ingest_signed_nostr_issue_event(&ev, now_unix());
+                                        if ev.kind == 0 || ev.kind == 1 {
+                                            let _ = guard.ingest_seo_event(&ev);
+                                        } else {
+                                            let _ = guard.ingest_signed_nostr_issue_event(&ev, now_unix());
+                                        }
                                     }
                                     backoff_secs = 2;
                                 }

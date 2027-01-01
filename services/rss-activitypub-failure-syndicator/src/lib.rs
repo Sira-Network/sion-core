@@ -5,6 +5,7 @@
 //! and opposition cells via RSS 2.0 XML, W3C ActivityPub (`Actor`, `Outbox`, `WebFinger`,
 //! signed `Inbox` POST headers), and downloadable Section 6 / 4(1)(d) RTI `%PDF-1.4` files.
 
+pub mod seo;
 pub mod ws_client;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -101,6 +102,8 @@ pub struct FailureSyndicatorService {
     dept_registry_env_invalid: bool,
     /// Optional persistent SQLite store so ingested breaches survive restarts (`UC-14`)
     db: Option<Connection>,
+    /// Bounded SEO / OpenGraph / JSON-LD index of public kind:0 profiles & kind:1 root posts
+    seo_index: seo::SeoIndex,
 }
 
 impl std::fmt::Debug for FailureSyndicatorService {
@@ -143,6 +146,7 @@ impl FailureSyndicatorService {
             dept_registry_authorities: HashSet::new(),
             dept_registry_env_invalid: false,
             db: None,
+            seo_index: seo::SeoIndex::new("https://sionhub.com"),
         };
         svc.load_ward_merkle_roots_from_env();
         svc.load_dept_key_registry_from_env();
@@ -152,6 +156,14 @@ impl FailureSyndicatorService {
     pub fn set_ward_merkle_root(&mut self, ward_id: &str, root: [u8; 32]) {
         self.ward_merkle_roots_env_invalid = false;
         self.ward_merkle_roots.insert(ward_id.trim().to_string(), root);
+    }
+
+    pub fn set_seo_base_url(&mut self, url: String) {
+        self.seo_index.set_base_url(url);
+    }
+
+    pub fn ingest_seo_event(&mut self, ev: &Nip01SignedEvent) -> bool {
+        self.seo_index.ingest_event(ev)
     }
 
     pub fn set_signed_dept_key_registry(
@@ -784,6 +796,37 @@ impl FailureSyndicatorService {
                         status_code: 404,
                         content_type: "application/json",
                         body: b"{\"error\":\"RTI PDF not found\"}".to_vec(),
+                    },
+                }
+            }
+            ["seo", "robots.txt"] => SyndicatorHttpResponse {
+                status_code: 200,
+                content_type: "text/plain; charset=utf-8",
+                body: self.seo_index.render_robots_txt().into_bytes(),
+            },
+            ["seo", "sitemap.xml"] => SyndicatorHttpResponse {
+                status_code: 200,
+                content_type: "application/xml; charset=utf-8",
+                body: self.seo_index.render_sitemap_xml().into_bytes(),
+            },
+            ["seo", "p", id] => {
+                if !seo::is_hex64_lower(id) {
+                    return SyndicatorHttpResponse {
+                        status_code: 400,
+                        content_type: "application/json",
+                        body: b"{\"error\":\"invalid post id\"}".to_vec(),
+                    };
+                }
+                match self.seo_index.render_post_html(id) {
+                    Some(html) => SyndicatorHttpResponse {
+                        status_code: 200,
+                        content_type: "text/html; charset=utf-8",
+                        body: html.into_bytes(),
+                    },
+                    None => SyndicatorHttpResponse {
+                        status_code: 404,
+                        content_type: "text/html; charset=utf-8",
+                        body: b"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Post Not Found - SiON</title></head><body><h1>Post not found</h1><p><a href=\"/\">Back to SiON</a></p></body></html>".to_vec(),
                     },
                 }
             }

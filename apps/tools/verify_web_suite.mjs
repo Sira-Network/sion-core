@@ -256,10 +256,10 @@ for (const lang of LANGUAGES) {
     assert.ok(civicViewMatch[0].includes(`id="${reqId}"`), `Civic Fix view must contain #${reqId}`);
   }
 
-  // Floating App Dock navigation buttons
+  // Clean 5-icon Mobile Bottom Navigation Bar (feed, explore, civic-fix, chat, apps)
   const dockMatch = pwaHtml.match(/<nav\b[^>]*class="horizon-dock"[\s\S]*?<\/nav>/i);
   assert.ok(dockMatch, ".horizon-dock must exist");
-  for (const viewName of ["feed", "civic-fix", "polls", "bazaar"]) {
+  for (const viewName of ["feed", "explore", "civic-fix", "chat", "apps"]) {
     assert.ok(dockMatch[0].includes(`data-view="${viewName}"`), `.horizon-dock must include data-view="${viewName}"`);
   }
 
@@ -295,10 +295,10 @@ for (const lang of LANGUAGES) {
   assert.ok(swJs.includes('"/api/"'), "sw.js must skip caching /api/ endpoints");
 
 
-  // My Phone Node & Private Chat mini-apps: hidden by default, reachable from the dock, and every DOM id used by app.js exists.
+  // My Phone Node & Private Chat mini-apps: hidden by default, reachable from the Apps hub / dock, and every DOM id used by app.js exists.
   assert.match(pwaHtml, /<section\b[^>]*id="view-node"[^>]*\bhidden\b/i, "My Phone Node view must start hidden");
   assert.match(pwaHtml, /<section\b[^>]*id="view-chat"[^>]*\bhidden\b/i, "Private Chat view must start hidden");
-  assert.ok(dockMatch[0].includes('data-view="node"'), ".horizon-dock must include data-view=\"node\"");
+  assert.ok(pwaHtml.includes('id="card-app-node"') && pwaHtml.includes('data-view="node"'), "Apps hub must include card for My Phone Node");
   assert.ok(dockMatch[0].includes('data-view="chat"'), ".horizon-dock must include data-view=\"chat\"");
   const appJsSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/app.js"), "utf8");
   const referencedIds = new Set([...appJsSrc.matchAll(/\$\("([a-zA-Z0-9_-]+)"\)/g)].map((m) => m[1]));
@@ -685,8 +685,8 @@ assert.deepEqual(horizonSpec.HORIZON_SCREENS, specScreens, "horizon_spec.js scre
 assert.ok(horizonSpec.HORIZON_MODULES.some((m) => m.id === "social_feed" && m.required === true));
 assert.ok(horizonSpec.HORIZON_MODULES.some((m) => m.id === "background_relay" && m.requiresMicroRelay === true && m.defaultEnabled === false));
 
-// Wave 21 (#87 + #83): Undo Repost, 5 Constructive Civic Reactions across all 23 languages, and 16 kbps Opus
-const requiredReactionKeys = ["undoRepostBtn", "reactSupport", "reactImpact", "reactUrgent", "reactHelpful", "reactCare"];
+// Wave 21 (#87 + #83) + Wave A (v35): Undo Repost, 7 Civic Reactions (incl. Disagree & Dissent) across all 23 languages, and 16 kbps Opus
+const requiredReactionKeys = ["undoRepostBtn", "reactSupport", "reactImpact", "reactUrgent", "reactHelpful", "reactCare", "reactDisagree", "reactDissent"];
 for (const lang of LANGUAGES) {
   for (const key of requiredReactionKeys) {
     assert.ok(
@@ -695,10 +695,10 @@ for (const lang of LANGUAGES) {
     );
   }
 }
-assert.ok(appSrc.includes("CIVIC_REACTIONS") && appSrc.includes("parseCivicReactionFromEvent"), "app.js missing 5 civic reactions allowlist");
+assert.ok(appSrc.includes("CIVIC_REACTIONS") && appSrc.includes("parseCivicReactionFromEvent"), "app.js missing 7 civic reactions allowlist");
 assert.ok(appSrc.includes("undoRepostBtn") && appSrc.includes("repostEventIds"), "app.js missing Undo Repost");
 assert.ok(appSrc.includes("audioBitsPerSecond: 16000") && appSrc.includes("audio/ogg;codecs=opus"), "app.js missing 16 kbps Opus capture");
-assert.equal(appSrc.includes("😡"), false, "app.js must never ship rage-bait angry reaction");
+assert.ok(appSrc.includes('"disagree"') && appSrc.includes('"dissent"') && appSrc.includes("openReactionPopover"), "app.js must retain dissent reactions inside expandable popover");
 
 // Wave 22 (#77 + #78 + #80): Earnings Advisor, Pricing Epoch, Egress Offload & 8 Anti-Sybil Switches
 const pwaHtmlSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/index.html"), "utf8");
@@ -1085,9 +1085,15 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=34'), "index.html must bump app.js?v=34");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=34'), "index.html must bump styles.css?v=34");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v34";'), "sw.js must bump CACHE_NAME to sion-web-v34");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=35'), "index.html must bump app.js?v=35");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=35'), "index.html must bump styles.css?v=35");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v35";'), "sw.js must bump CACHE_NAME to sion-web-v35");
+  assert.ok(pwaHtmlSrc.includes('id="reaction-popover"'), "index.html must include shared #reaction-popover");
+  assert.ok(pwaHtmlSrc.includes('id="new-chat-dialog"'), "index.html must include #new-chat-dialog");
+  assert.ok(pwaHtmlSrc.includes('id="toggle-beta-optin"'), "index.html must include Wave B beta opt-in toggle");
+  assert.equal(/Get Verified Android App/i.test(pwaHtmlSrc), false, "index.html must drop 'Verified' from Get Android App");
+  assert.equal((pwaHtmlSrc.match(/class="dock-btn\b/g) || []).length, 5, "mobile bottom dock must have exactly 5 icons");
+  assert.ok(appSrc.includes('authRequired.has(nextView) && !isSignedIn()'), "switchView must gate Chat/Civic/Apps behind sign-in");
   assert.ok(appSrc.includes("scheduleRender("), "app.js must coalesce relay feed renders");
   assert.ok(!appSrc.includes('import jsQR from "./vendor/jsqr.js"'), "app.js must lazy-load jsQR");
 }

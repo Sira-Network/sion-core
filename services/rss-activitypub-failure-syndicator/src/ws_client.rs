@@ -97,6 +97,8 @@ pub fn subscribe_nostr_relay(
 
     let req_json = format!(r#"["REQ","{sub_id}",{{"kinds":[30880,30882],"limit":100}}]"#);
     write_masked_frame(&mut writer, 0x1, req_json.as_bytes())?;
+    let seo_req_json = format!(r#"["REQ","{sub_id}-seo",{{"kinds":[0,1],"limit":500}}]"#);
+    write_masked_frame(&mut writer, 0x1, seo_req_json.as_bytes())?;
 
     let mut last_ping_check = std::time::Instant::now();
     let mut frag_buf: Vec<u8> = Vec::new();

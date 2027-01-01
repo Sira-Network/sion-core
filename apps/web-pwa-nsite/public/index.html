@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0b0f17" />
   <title>SION</title>
   <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="stylesheet" href="styles.css?v=34" />
+  <link rel="stylesheet" href="styles.css?v=35" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -68,7 +68,7 @@
       <a id="https-open-btn" href="#" class="https-open-btn">Open HTTPS</a>
     </div>
 
-    <!-- Centered Frosted Glass Top Pill Header (Zero Sidebars) -->
+    <!-- Slim Sticky Top Header (Combined Account + Menu Icon) -->
     <header class="horizon-header">
       <div class="header-inner">
         <div class="brand-group">
@@ -88,27 +88,72 @@
         </nav>
 
         <div class="header-controls">
-          <button type="button" id="btn-air-mode" class="icon-pill-btn" aria-pressed="false" title="SiON Air Text-Only Low-Data Mode">Air</button>
-          <button type="button" id="btn-easy-view" class="icon-pill-btn" aria-pressed="false" title="Larger Text &amp; Buttons">Aa+</button>
-          <button type="button" id="btn-theme" class="icon-pill-btn" aria-pressed="true" title="Switch Light / Dark Theme">Theme</button>
-          <select id="sel-language" class="lang-select" aria-label="Language"></select>
-          <button type="button" id="btn-header-menu" class="icon-pill-btn" popovertarget="header-menu-popover" aria-label="More Links &amp; App Download">Menu</button>
-          <button type="button" id="btn-open-account" class="avatar-pill-btn" aria-label="Account &amp; Safety Lock">
-            <span id="header-avatar-initials">GD</span>
+          <button type="button" id="btn-header-menu" class="icon-pill-btn menu-avatar-btn" popovertarget="header-menu-popover" aria-label="Account, Theme &amp; Menu" title="Account, Theme &amp; Menu">
+            <span id="header-avatar-initials" class="menu-avatar-chip">S</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
           </button>
         </div>
       </div>
     </header>
 
-    <div id="header-menu-popover" popover="auto" class="horizon-popover-menu" role="menu" aria-label="SiON Links">
+    <div id="header-menu-popover" popover="auto" class="horizon-popover-menu" role="menu" aria-label="Account, Settings &amp; Links">
+      <button type="button" id="btn-open-account" class="popover-menu-item popover-account-item" role="menuitem" aria-label="Account &amp; Safety Lock">
+        <span class="menu-item-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
+        <span id="menu-account-label">Sign In / Account</span>
+      </button>
+      <div class="popover-divider" role="separator"></div>
+      <div class="popover-quick-row">
+        <button type="button" id="btn-theme" class="icon-pill-btn" aria-pressed="true" title="Switch Light / Dark Theme">Theme</button>
+        <button type="button" id="btn-easy-view" class="icon-pill-btn" aria-pressed="false" title="Larger Text &amp; Buttons">Aa+</button>
+        <button type="button" id="btn-air-mode" class="icon-pill-btn" aria-pressed="false" title="SiON Air Text-Only Low-Data Mode">Air</button>
+      </div>
+      <label class="popover-lang-row">
+        <span class="micro-muted">Language</span>
+        <select id="sel-language" class="lang-select" aria-label="Language"></select>
+      </label>
+      <label class="popover-toggle-row">
+        <span>Join Beta Features</span>
+        <input id="toggle-beta-optin" type="checkbox" />
+      </label>
+      <div class="popover-divider" role="separator"></div>
       <button type="button" id="btn-menu-store-picker" class="popover-menu-item" role="menuitem">Get Android App</button>
-      <a href="/about.html" class="popover-menu-item" role="menuitem">About SiON</a>
-      <a href="/blog.html" class="popover-menu-item" role="menuitem">Blog &amp; Updates</a>
-      <a href="/help.html" class="popover-menu-item" role="menuitem">Help Center</a>
+      <div class="popover-links-row">
+        <a href="/about.html" class="popover-inline-link" role="menuitem">About</a>
+        <span aria-hidden="true">·</span>
+        <a href="/blog.html" class="popover-inline-link" role="menuitem">Blog</a>
+        <span aria-hidden="true">·</span>
+        <a href="/help.html" class="popover-inline-link" role="menuitem">Help</a>
+      </div>
     </div>
 
-    <!-- Single-Column Centered Content Stream -->
-    <main class="horizon-main">
+    <!-- X.com-style 3-Column Desktop Layout (Collapses cleanly to 1-col + 5-icon dock on mobile) -->
+    <div class="x-layout">
+      <aside class="x-left-rail" aria-label="Sidebar Navigation">
+        <button type="button" class="x-rail-btn active" data-view="feed" id="rail-feed">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+          <span>Home</span>
+        </button>
+        <button type="button" class="x-rail-btn" data-view="explore" id="rail-explore">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>Explore</span>
+        </button>
+        <button type="button" class="x-rail-btn" data-view="civic-fix" id="rail-civic">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>Civic Fix</span>
+        </button>
+        <button type="button" class="x-rail-btn" data-view="chat" id="rail-chat">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Messages</span>
+        </button>
+        <button type="button" class="x-rail-btn" data-view="apps" id="rail-apps">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>Apps</span>
+        </button>
+        <button type="button" id="btn-rail-post" class="btn-horizon-primary x-rail-post-btn">Post</button>
+      </aside>
+
+      <!-- Center Content Stream -->
+      <main class="horizon-main">
       <!-- VIEW 1: SOCIAL FEED -->
       <section id="view-feed" class="view-section">
         <!-- Non-blocking Guest Banner (shown on shared post links when signed out) -->
@@ -297,7 +342,12 @@
           <strong id="civic-app-heading" class="miniapp-title">Civic Fix</strong>
         </div>
 
-        <form id="civic-report-form" class="horizon-card civic-form-card">
+        <div class="seg-tabs" role="tablist" aria-label="Civic Fix sections" data-seg-group="civic">
+          <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-seg-target="civic-pane-reports">Reports</button>
+          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-seg-target="civic-report-form">File Issue</button>
+        </div>
+
+        <form id="civic-report-form" class="horizon-card civic-form-card" data-seg-pane="civic" hidden>
           <div class="role-toggle-row">
             <button type="button" id="role-resident-btn" class="role-pill active" data-role="resident">I Live Here</button>
             <button type="button" id="role-visitor-btn" class="role-pill" data-role="visitor">Travelling / Reporting Another Area</button>
@@ -365,7 +415,9 @@
           </details>
         </form>
 
-        <div id="civic-issues-list" class="feed-stack" aria-live="polite"></div>
+        <div id="civic-pane-reports" data-seg-pane="civic">
+          <div id="civic-issues-list" class="feed-stack" aria-live="polite"></div>
+        </div>
       </section>
 
       <!-- VIEW 5: CITY POLLS MINI-APP -->
@@ -416,7 +468,12 @@
           <strong id="sponsor-heading" class="miniapp-title">Local Bazaar</strong>
         </div>
 
-        <div id="local-ad-slot" class="horizon-card bazaar-card">
+        <div class="seg-tabs" role="tablist" aria-label="Local Bazaar sections" data-seg-group="bazaar">
+          <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-seg-target="local-ad-slot">Shops</button>
+          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-seg-target="bazaar-promote">Promote My Shop</button>
+        </div>
+
+        <div id="local-ad-slot" class="horizon-card bazaar-card" data-seg-pane="bazaar">
           <div id="bazaar-live-list" aria-live="polite"></div>
           <div class="bazaar-item">
             <div>
@@ -439,7 +496,7 @@
         </div>
 
         <!-- Integrated Promote My Shop (replaces standalone :8445 portal) -->
-        <div id="bazaar-promote" class="horizon-card node-card">
+        <div id="bazaar-promote" class="horizon-card node-card" data-seg-pane="bazaar" hidden>
           <strong>Promote My Shop in Your Neighborhood</strong>
           <p class="micro-muted">Zero tracking. Fair split: 40% verified neighbors · 40% helper phones · 20% street repairs.</p>
           <form id="w15-promote-form" class="vault-stack">
@@ -460,6 +517,14 @@
           <strong id="node-app-heading" class="miniapp-title">My Phone Node</strong>
         </div>
 
+        <div class="seg-tabs" role="tablist" aria-label="Node sections" data-seg-group="node">
+          <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-seg-target="node-pane-status">Status</button>
+          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-seg-target="node-pane-controls">Controls</button>
+          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-seg-target="node-pane-earnings">Earnings</button>
+        </div>
+
+        <div id="node-pane-status" class="seg-pane-stack" data-seg-pane="node">
+
         <div class="horizon-card node-card">
           <div class="scorecard-strip">
             <span id="wasm-engine-badge" class="score-badge">Checking engines...</span>
@@ -473,6 +538,9 @@
           </div>
         </div>
 
+        </div><!-- /node-pane-status -->
+
+        <div id="node-pane-controls" class="seg-pane-stack" data-seg-pane="node" hidden>
         <div class="horizon-card node-card">
           <label class="field-group">
             <span id="lbl-node-battery">Battery</span>
@@ -496,7 +564,9 @@
           <button type="button" id="btn-apply-governor" class="btn-horizon-primary">Apply</button>
           <p id="governor-status" class="micro-muted" aria-live="polite"></p>
         </div>
+        </div><!-- /node-pane-controls -->
 
+        <div id="node-pane-earnings" class="seg-pane-stack" data-seg-pane="node" hidden>
         <div class="horizon-card node-card" id="earnings-advisor-card">
           <strong class="eyebrow-label">Your Phone Pays for You — Presets &amp; Earnings Advisor</strong>
           <div class="composer-actions" role="group" aria-label="Node earning preset">
@@ -631,7 +701,7 @@
         </div>
 
         <div class="horizon-card node-card" id="verified-download-card">
-          <strong>Verified Safe Download (Android)</strong>
+          <strong>Android Download &amp; Integrity Check</strong>
           <p class="micro-muted" id="download-trust-summary" aria-live="polite">Checking latest verified release...</p>
           <div id="download-trust-badges" class="diag-list" aria-live="polite"></div>
           <div class="dialog-actions">
@@ -803,6 +873,7 @@
             <p id="w15-backup-status" class="micro-muted" aria-live="polite">Local PIN-locked AES-256-GCM backups work immediately (no cloud account required).</p>
           </div>
         </div>
+        </div><!-- /node-pane-earnings -->
       </section>
 
       <!-- VIEW 9: OFFICIAL & STEWARD DESK (replaces standalone :8446 portal) -->
@@ -859,77 +930,142 @@
         </div>
       </section>
 
-      <!-- VIEW 8: PRIVATE ENCRYPTED GROUP CHAT (2-Phone Invites over Relay + Direct Link) -->
+      <!-- VIEW 8: PRIVATE ENCRYPTED CHAT (Clean Inbox + + New Chat Modal) -->
       <section id="view-chat" class="view-section" hidden>
         <div class="miniapp-topbar">
           <button type="button" id="btn-chat-back" class="btn-back-pill" data-view="feed">Back to Feed</button>
-          <strong id="chat-app-heading" class="miniapp-title">Private Chat</strong>
+          <strong id="chat-app-heading" class="miniapp-title">Messages</strong>
+          <button type="button" id="btn-open-new-chat" class="btn-horizon-primary btn-compact">+ New Chat</button>
         </div>
 
-        <div class="horizon-card node-card">
-          <p id="chat-encrypted-hint" class="micro-muted">Messages are locked on your device before sending.</p>
-          <div class="scorecard-strip">
-            <span id="chat-my-code-label" class="micro-muted">Your Invite Code</span>
-            <button type="button" id="btn-copy-invite" class="btn-secondary-sm">Copy Code</button>
+        <div class="seg-tabs" role="tablist" aria-label="Chat types" data-seg-group="chat">
+          <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-seg-target="chat-pane-groups">Groups</button>
+          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-seg-target="chat-pane-direct">Direct Chats</button>
+        </div>
+
+        <div id="chat-pane-groups" class="seg-pane-stack" data-seg-pane="chat">
+          <div class="horizon-card node-card">
+            <p id="chat-encrypted-hint" class="micro-muted">End-to-end encrypted on your device before sending.</p>
+            <div id="chat-pending-invites" class="diag-list" hidden aria-live="polite"></div>
+            <div class="trending-block">
+              <span id="chat-online-label" class="eyebrow-label">Active People</span>
+              <div id="chat-online-peers" class="chip-wrap"></div>
+            </div>
+            <div id="chat-rooms-list" class="chip-wrap"></div>
           </div>
-          <input id="chat-my-code-box" type="text" class="horizon-input" readonly />
-          <div class="trending-block">
-            <span id="chat-online-label" class="eyebrow-label">Online People</span>
-            <div id="chat-online-peers" class="chip-wrap"></div>
+
+          <div class="horizon-card node-card">
+            <div id="chat-messages-list" class="chat-thread" aria-live="polite"></div>
+            <form id="chat-msg-form" class="reply-box">
+              <input id="chat-msg-input" type="text" class="horizon-input" maxlength="500" placeholder="Write a private message..." />
+              <button type="submit" id="btn-chat-send" class="btn-horizon-primary">Send</button>
+            </form>
           </div>
         </div>
 
-        <div class="horizon-card node-card">
-          <div class="reply-box">
-            <input id="chat-room-name" type="text" class="horizon-input" maxlength="40" placeholder="Group name (e.g. Ward Safety)" />
-            <button type="button" id="btn-create-chat-room" class="btn-horizon-primary">Create Group</button>
+        <div id="chat-pane-direct" class="seg-pane-stack" data-seg-pane="chat" hidden>
+          <div class="horizon-card node-card">
+            <strong class="eyebrow-label">Direct Messages (End-to-End Encrypted)</strong>
+            <div id="dm-msg-list" class="chat-thread" aria-live="polite"></div>
+            <form id="dm-send-form" class="reply-box">
+              <input id="dm-msg-input" type="text" class="horizon-input" maxlength="500" placeholder="Write a direct message..." />
+              <button type="submit" id="btn-dm-send" class="btn-horizon-primary">Send</button>
+            </form>
           </div>
-          <div class="reply-box">
-            <input id="chat-invite-input" type="text" class="horizon-input" placeholder="Paste friend's invite code" />
-            <button type="button" id="btn-invite-member" class="btn-secondary-sm">Invite</button>
-          </div>
-          <div id="chat-pending-invites" class="diag-list" hidden aria-live="polite"></div>
-          <div id="chat-rooms-list" class="chip-wrap"></div>
-        </div>
-
-        <div class="horizon-card node-card">
-          <div id="chat-messages-list" class="chat-thread" aria-live="polite"></div>
-          <form id="chat-msg-form" class="reply-box">
-            <input id="chat-msg-input" type="text" class="horizon-input" maxlength="500" placeholder="Write a private message..." />
-            <button type="submit" id="btn-chat-send" class="btn-horizon-primary">Send</button>
-          </form>
-        </div>
-
-        <div class="horizon-card node-card">
-          <strong class="eyebrow-label">1-on-1 Encrypted Direct Message</strong>
-          <input id="dm-recipient-input" type="text" class="horizon-input" maxlength="64" placeholder="Friend's public ID (64 hex chars)" />
-          <div id="dm-msg-list" class="chat-thread" aria-live="polite"></div>
-          <form id="dm-send-form" class="reply-box">
-            <input id="dm-msg-input" type="text" class="horizon-input" maxlength="500" placeholder="Write a direct private message..." />
-            <button type="submit" id="btn-dm-send" class="btn-horizon-primary">Send DM</button>
-          </form>
         </div>
       </section>
     </main>
 
-    <!-- Floating Bottom App Dock -->
+    <!-- Desktop Right Rail (Clean Search + App Link + Quiet Info Links) -->
+    <aside class="x-right-rail" aria-label="Discover &amp; Links">
+      <div class="horizon-card rail-card">
+        <button type="button" id="btn-rail-search" class="rail-search-trigger" data-view="explore">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>Search SiON...</span>
+        </button>
+      </div>
+      <div class="horizon-card rail-card">
+        <strong class="eyebrow-label">SiON on Android</strong>
+        <p class="micro-muted">Get faster offline reading, push alerts, and background node support.</p>
+        <button type="button" id="btn-open-store-picker" class="btn-horizon-primary btn-compact">Get Android App</button>
+      </div>
+      <footer class="horizon-footer" aria-label="SiON Links">
+        <a href="/about.html">About</a>
+        <a href="/blog.html">Blog</a>
+        <a href="/help.html">Help</a>
+      </footer>
+    </aside>
+    </div><!-- /x-layout -->
+
+    <!-- Clean 5-Icon Mobile Bottom Bar -->
     <nav class="horizon-dock" aria-label="App Dock">
-      <button type="button" class="dock-btn active" data-view="feed" id="dock-feed">Feed</button>
-      <span class="dock-sep" aria-hidden="true"></span>
-      <button type="button" class="dock-btn" data-view="chat" id="dock-chat">Chat</button>
-      <button type="button" class="dock-btn" data-view="civic-fix" id="dock-civic">Civic Fix</button>
-      <button type="button" class="dock-btn" data-view="polls" id="dock-polls">Polls</button>
-      <button type="button" class="dock-btn" data-view="bazaar" id="dock-bazaar">Bazaar</button>
-      <button type="button" class="dock-btn" data-view="node" id="dock-node">My Phone Node</button>
-      <button type="button" class="dock-btn" data-view="apps" id="dock-apps">Apps</button>
+      <button type="button" class="dock-btn active" data-view="feed" id="dock-feed" aria-label="Home">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+        <span>Home</span>
+      </button>
+      <button type="button" class="dock-btn" data-view="explore" id="dock-explore" aria-label="Explore">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <span>Explore</span>
+      </button>
+      <button type="button" class="dock-btn" data-view="civic-fix" id="dock-civic" aria-label="Civic">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Civic</span>
+      </button>
+      <button type="button" class="dock-btn" data-view="chat" id="dock-chat" aria-label="Messages">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>Messages</span>
+      </button>
+      <button type="button" class="dock-btn" data-view="apps" id="dock-apps" aria-label="Apps">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+        <span>Apps</span>
+      </button>
     </nav>
-    <footer class="horizon-footer" aria-label="SiON Links">
-      <button type="button" id="btn-open-store-picker" class="btn-link-subtle">Get Android App</button>
-      <a href="/about.html">About</a>
-      <a href="/blog.html">Blog</a>
-      <a href="/help.html">Help</a>
-    </footer>
   </div>
+
+  <!-- Shared LinkedIn-style Expandable Reaction Picker (All 7 Emotions incl. Disagree & Dissent) -->
+  <div id="reaction-popover" popover="auto" class="reaction-popover" role="menu" aria-label="Choose a reaction"></div>
+
+  <!-- Clean + New Chat Dialog (@Handle · QR · 1-Tap Link; raw codes tucked inside Advanced) -->
+  <dialog id="new-chat-dialog" class="horizon-dialog" closedby="any" aria-labelledby="new-chat-title">
+    <div class="dialog-head">
+      <strong id="new-chat-title">Start a Private Chat</strong>
+      <button type="button" id="btn-close-new-chat" class="btn-back-pill">Close</button>
+    </div>
+    <div class="vault-stack">
+      <div class="seg-tabs" role="tablist" aria-label="New chat method" data-seg-group="newchat">
+        <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-seg-target="nc-pane-group">New Group</button>
+        <button type="button" class="seg-tab" role="tab" aria-selected="false" data-seg-target="nc-pane-handle">@Handle</button>
+        <button type="button" class="seg-tab" role="tab" aria-selected="false" data-seg-target="nc-pane-qr">QR / Link</button>
+      </div>
+      <div id="nc-pane-group" class="vault-stack" data-seg-pane="newchat">
+        <input id="chat-room-name" type="text" class="horizon-input" maxlength="40" placeholder="Group name (e.g. Ward Safety)" />
+        <button type="button" id="btn-create-chat-room" class="btn-horizon-primary">Create Group</button>
+      </div>
+      <div id="nc-pane-handle" class="vault-stack" data-seg-pane="newchat" hidden>
+        <p class="micro-muted">Enter a friend's @handle or paste their SiON profile ID to message them directly.</p>
+        <input id="dm-recipient-input" type="text" class="horizon-input" maxlength="64" placeholder="@friend or public ID" />
+        <button type="button" id="btn-nc-start-dm" class="btn-horizon-primary">Open Direct Chat</button>
+      </div>
+      <div id="nc-pane-qr" class="vault-stack" data-seg-pane="newchat" hidden>
+        <p class="micro-muted">Share your 1-tap link or scan a friend's QR code to connect safely.</p>
+        <div class="dialog-actions">
+          <button type="button" id="btn-copy-invite" class="btn-horizon-primary">Copy 1-Tap Invite Link</button>
+          <button type="button" id="btn-nc-scan-qr" class="btn-back-pill">Scan QR</button>
+        </div>
+        <details class="tech-details">
+          <summary>Advanced invite code</summary>
+          <div class="vault-stack">
+            <span id="chat-my-code-label" class="micro-muted">Your Invite Code</span>
+            <input id="chat-my-code-box" type="text" class="horizon-input" readonly />
+            <div class="reply-box">
+              <input id="chat-invite-input" type="text" class="horizon-input" placeholder="Paste friend's invite code" />
+              <button type="button" id="btn-invite-member" class="btn-secondary-sm">Invite</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </div>
+  </dialog>
 
   <!-- First-Visit Android App Store Picker -->
   <dialog id="store-picker-dialog" class="horizon-dialog store-picker-dialog" closedby="any" aria-labelledby="store-picker-title">
@@ -941,7 +1077,7 @@
         </div>
         <button type="button" id="btn-close-store-picker" class="btn-back-pill" aria-label="Close">×</button>
       </div>
-      <p class="onb-lead">Install the verified Android app for instant alerts, offline access, and smoother Fingerprint Unlock — or continue right here in your browser.</p>
+      <p class="onb-lead">Install the Android app for instant alerts, offline access, and smoother Fingerprint Unlock — or continue right here in your browser.</p>
       <div class="store-grid">
         <a class="store-card" href="https://zapstore.dev/apps/org.sira.sion.node" target="_blank" rel="noopener noreferrer">
           <span class="store-icon store-zap" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
@@ -953,7 +1089,7 @@
         </a>
         <a class="store-card" href="https://github.com/Sira-Network/sion-core/releases/latest" target="_blank" rel="noopener noreferrer">
           <span class="store-icon store-apk" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg></span>
-          <span class="store-meta"><strong>Direct Verified APK</strong><small>Signed release · VirusTotal &amp; Sigstore verified</small></span>
+          <span class="store-meta"><strong>Direct APK</strong><small>Signed release · VirusTotal &amp; Sigstore attested</small></span>
         </a>
         <a class="store-card" href="https://gitlab.com/fdroid/fdroiddata/-/merge_requests/65051" target="_blank" rel="noopener noreferrer">
           <span class="store-icon store-fd" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></span>
@@ -1275,7 +1411,7 @@
 
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="app.js?v=34"></script>
+  <script type="module" src="app.js?v=35"></script>
   <script src="trust_config.js" defer></script>
   <script src="pwa_frontier.js" defer></script>
   <script src="unified_wave15.js" defer></script>

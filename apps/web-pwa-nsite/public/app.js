@@ -5,7 +5,7 @@
  */
 
 import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=34";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=34";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=35";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   buildGroundIssueContent,
@@ -1018,6 +1018,8 @@ function mountBrowserUi() {
     { code: "urgent", emoji: "🚨", nip25: "🚨", labelKey: "reactUrgent" },
     { code: "helpful", emoji: "💡", nip25: "💡", labelKey: "reactHelpful" },
     { code: "care", emoji: "🤝", nip25: "🤝", labelKey: "reactCare" },
+    { code: "disagree", emoji: "👎", nip25: "👎", labelKey: "reactDisagree" },
+    { code: "dissent", emoji: "😠", nip25: "😠", labelKey: "reactDissent" },
   ];
   const CIVIC_REACTION_CODES = new Set(CIVIC_REACTIONS.map((r) => r.code));
   const MAX_TRACKED_REACTIONS = 10000;
@@ -1051,6 +1053,8 @@ function mountBrowserUi() {
         : c === "🚨" ? "urgent"
         : c === "💡" ? "helpful"
         : c === "🤝" ? "care"
+        : (c === "-" || c === "👎") ? "disagree"
+        : (c === "😠" || c === "😡") ? "dissent"
         : null;
     const tagVal = parseTagValue(ev?.tags || [], "civic-reaction");
     if (tagVal !== undefined && tagVal !== null && tagVal !== "") {
@@ -1068,6 +1072,8 @@ function mountBrowserUi() {
         urgent: 0,
         helpful: 0,
         care: 0,
+        disagree: 0,
+        dissent: 0,
       };
     }
     return post.reactionCounts;
@@ -1493,7 +1499,10 @@ function mountBrowserUi() {
       acctBtn.setAttribute("aria-label", signedIn ? "Account & Safety Lock" : "Sign In or Create Account");
     }
     if ($("header-avatar-initials")) {
-      $("header-avatar-initials").textContent = signedIn ? ini : "Sign In";
+      $("header-avatar-initials").textContent = signedIn ? ini : "S";
+    }
+    if ($("menu-account-label")) {
+      $("menu-account-label").textContent = signedIn ? (profile.name || "Account & Safety Lock") : "Sign In / Create Account";
     }
     if ($("social-avatar")) $("social-avatar").textContent = signedIn ? ini : "S";
     if ($("profile-name")) $("profile-name").value = profile.name || "";
@@ -1619,9 +1628,49 @@ function mountBrowserUi() {
     } catch {}
   }
 
+  let remoteFlags = {};
+  let betaOptIn = Boolean(loadJsonStorage("beta_opt_in", false));
+  const VIEW_TO_FLAG = {
+    "civic-fix": "civic_fix",
+    chat: "private_chat",
+    polls: "polls",
+    bazaar: "bazaar",
+    node: "phone_node",
+    "official-desk": "official_desk",
+  };
+  function isFeatureEnabled(flagId) {
+    if (!flagId) return true;
+    return Object.hasOwn(remoteFlags, flagId) ? remoteFlags[flagId] !== false : true;
+  }
+  async function refreshRemoteFlags() {
+    try {
+      const qs = new URLSearchParams();
+      if (profile?.pubkeyHex) qs.set("npub", profile.pubkeyHex);
+      if (profile?.handle) qs.set("handle", String(profile.handle).replace(/^@/, ""));
+      if (betaOptIn) qs.set("beta", "1");
+      const resp = await fetch(`/api/ops/v1/flags?${qs.toString()}`, { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data && data.ok && data.flags && typeof data.flags === "object") {
+        remoteFlags = data.flags;
+        applyEnabledModules();
+      }
+    } catch {}
+  }
+
   function switchView(nextView) {
-    const allowed = ["feed", "explore", "apps", "civic-fix", "polls", "bazaar", "node", "chat"];
+    const allowed = ["feed", "explore", "apps", "civic-fix", "polls", "bazaar", "node", "chat", "official-desk"];
     if (!allowed.includes(nextView)) return;
+    const flagId = VIEW_TO_FLAG[nextView];
+    if (flagId && !isFeatureEnabled(flagId)) {
+      showToast("This feature is currently turned off or in beta.");
+      return;
+    }
+    const authRequired = new Set(["chat", "apps", "civic-fix", "polls", "bazaar", "node", "official-desk"]);
+    if (authRequired.has(nextView) && !isSignedIn()) {
+      requireSignedIn("Sign in or create an account to use Messages, Civic Fix, and Apps.");
+      return;
+    }
     if (nextView !== "bazaar") clearAdObservers();
     if (nextView !== "node") {
       if (activeMiniAppFrame) closeMiniApp();
@@ -1632,10 +1681,7 @@ function mountBrowserUi() {
       const el = $("view-" + v);
       if (el) el.hidden = v !== nextView;
     }
-    for (const btn of document.querySelectorAll(".pill-tab")) {
-      btn.classList.toggle("active", btn.dataset.view === nextView);
-    }
-    for (const btn of document.querySelectorAll(".dock-btn")) {
+    for (const btn of document.querySelectorAll(".pill-tab, .dock-btn, .x-rail-btn")) {
       btn.classList.toggle("active", btn.dataset.view === nextView);
     }
     if (nextView === "bazaar") {
@@ -1923,83 +1969,141 @@ function mountBrowserUi() {
       card.appendChild(audio);
     }
 
+    async function togglePostReaction(post, r) {
+      if (!requireSignedIn("Sign in or create an account to react to posts.")) return;
+      const rKey = post.id + ":" + r.code;
+      const currentCounts = ensurePostReactionCounts(post);
+      const isAlreadyActive = r.code === "support"
+        ? (likedIds.has(post.id) || Boolean(myReactionEventIds[rKey]))
+        : Boolean(myReactionEventIds[rKey]);
+      if (isAlreadyActive) {
+        const prevEvId = myReactionEventIds[rKey];
+        delete myReactionEventIds[rKey];
+        seenReactionByActor.delete(`${post.id}:${profile.pubkeyHex}:${r.code}`);
+        if (prevEvId) reactionEventMeta.delete(prevEvId);
+        if (r.code === "support") {
+          likedIds.delete(post.id);
+          saveJsonStorage("liked", Array.from(likedIds));
+        }
+        currentCounts[r.code] = Math.max(0, (Number(currentCounts[r.code]) || 0) - 1);
+        if (r.code === "support") post.likes = currentCounts.support;
+        saveJsonStorage("myReactionEventIds", myReactionEventIds);
+        renderFocusedPost();
+        renderSocialFeed();
+        renderExploreFeed();
+        if (prevEvId && typeof prevEvId === "string" && /^[0-9a-f]{64}$/i.test(prevEvId)) {
+          const delEv = signNip01Event(profile.secretKeyHex, {
+            kind: 5,
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [["e", prevEvId]],
+            content: "undo reaction",
+          });
+          await relay.publish(delEv);
+        }
+      } else {
+        const ev = signNip01Event(profile.secretKeyHex, {
+          kind: 7,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [["e", post.id], ["p", post.pubkey], ["civic-reaction", r.code]],
+          content: r.nip25,
+        });
+        myReactionEventIds[rKey] = ev.id;
+        setBoundedMap(seenReactionByActor, `${post.id}:${profile.pubkeyHex}:${r.code}`, ev.id);
+        setBoundedMap(reactionEventMeta, ev.id, { type: "reaction", postId: post.id, pubkey: profile.pubkeyHex, code: r.code });
+        if (r.code === "support") {
+          likedIds.add(post.id);
+          saveJsonStorage("liked", Array.from(likedIds));
+        }
+        currentCounts[r.code] = (Number(currentCounts[r.code]) || 0) + 1;
+        if (r.code === "support") post.likes = currentCounts.support;
+        saveJsonStorage("myReactionEventIds", myReactionEventIds);
+        renderFocusedPost();
+        renderSocialFeed();
+        renderExploreFeed();
+        await relay.publish(ev);
+      }
+    }
+
+    function openReactionPopover(post, anchorEl) {
+      const pop = $("reaction-popover");
+      if (!pop) return;
+      pop.textContent = "";
+      for (const r of CIVIC_REACTIONS) {
+        const rKey = post.id + ":" + r.code;
+        const activeNow = r.code === "support"
+          ? (likedIds.has(post.id) || Object.hasOwn(myReactionEventIds, rKey))
+          : Object.hasOwn(myReactionEventIds, rKey);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "reaction-popover-item" + (activeNow ? " active" : "");
+        btn.dataset.reaction = r.code;
+        btn.setAttribute("role", "menuitem");
+        btn.setAttribute("aria-pressed", activeNow ? "true" : "false");
+        const label = t(lang, r.labelKey);
+        btn.title = label;
+        btn.setAttribute("aria-label", label);
+        const emoSpan = document.createTextNode(r.emoji);
+        const lblSpan = document.createElement("span");
+        lblSpan.textContent = label.split(" ")[0];
+        btn.append(emoSpan, lblSpan);
+        btn.addEventListener("click", async () => {
+          try { pop.hidePopover?.(); } catch {}
+          await togglePostReaction(post, r);
+        });
+        pop.appendChild(btn);
+      }
+      const rect = anchorEl.getBoundingClientRect();
+      try {
+        if (typeof pop.showPopover === "function") {
+          pop.showPopover();
+        } else {
+          pop.hidden = false;
+        }
+      } catch {}
+      const popW = pop.offsetWidth || 340;
+      const popH = pop.offsetHeight || 56;
+      const top = Math.max(8, rect.top - popH - 8);
+      const left = Math.min(window.innerWidth - popW - 8, Math.max(8, rect.left));
+      pop.style.top = top + "px";
+      pop.style.left = left + "px";
+    }
+
     const reactionBar = document.createElement("div");
-    reactionBar.className = "civic-reaction-bar";
+    reactionBar.className = "civic-reaction-bar reaction-summary-row";
     reactionBar.setAttribute("role", "group");
-    reactionBar.setAttribute("aria-label", "Civic reactions");
+    reactionBar.setAttribute("aria-label", "Reactions");
     const counts = ensurePostReactionCounts(post);
 
+    let totalReactions = 0;
+    let myActiveReaction = null;
+    const usedEmojis = [];
     for (const r of CIVIC_REACTIONS) {
+      const c = Number(counts[r.code]) || 0;
+      totalReactions += c;
+      if (c > 0 && usedEmojis.length < 3) usedEmojis.push(r.emoji);
       const rKey = post.id + ":" + r.code;
-      const activeNow = r.code === "support"
+      const isActive = r.code === "support"
         ? (likedIds.has(post.id) || Object.hasOwn(myReactionEventIds, rKey))
         : Object.hasOwn(myReactionEventIds, rKey);
-      const isActive = activeNow;
-      const count = Number(counts[r.code]) || 0;
-      const pill = document.createElement("button");
-      pill.type = "button";
-      pill.className = "reaction-pill" + (isActive ? " active" : "");
-      pill.dataset.reaction = r.code;
-      pill.setAttribute("aria-pressed", isActive ? "true" : "false");
-      const label = t(lang, r.labelKey);
-      pill.title = label;
-      pill.setAttribute("aria-label", label + (count > 0 ? " (" + count + ")" : ""));
-      pill.appendChild(document.createTextNode(count > 0 ? `${r.emoji} ${count}` : r.emoji));
-      pill.addEventListener("click", async () => {
-        if (!requireSignedIn("Sign in or create an account to react to posts.")) return;
-        const currentCounts = ensurePostReactionCounts(post);
-        const activeNow = r.code === "support"
-          ? (likedIds.has(post.id) || Boolean(myReactionEventIds[rKey]))
-          : Boolean(myReactionEventIds[rKey]);
-        if (activeNow) {
-          const prevEvId = myReactionEventIds[rKey];
-          delete myReactionEventIds[rKey];
-          seenReactionByActor.delete(`${post.id}:${profile.pubkeyHex}:${r.code}`);
-          if (prevEvId) reactionEventMeta.delete(prevEvId);
-          if (r.code === "support") {
-            likedIds.delete(post.id);
-            saveJsonStorage("liked", Array.from(likedIds));
-          }
-          currentCounts[r.code] = Math.max(0, (Number(currentCounts[r.code]) || 0) - 1);
-          if (r.code === "support") post.likes = currentCounts.support;
-          saveJsonStorage("myReactionEventIds", myReactionEventIds);
-          renderFocusedPost();
-          renderSocialFeed();
-          renderExploreFeed();
-          if (prevEvId && typeof prevEvId === "string" && /^[0-9a-f]{64}$/i.test(prevEvId)) {
-            const delEv = signNip01Event(profile.secretKeyHex, {
-              kind: 5,
-              created_at: Math.floor(Date.now() / 1000),
-              tags: [["e", prevEvId]],
-              content: "undo reaction",
-            });
-            await relay.publish(delEv);
-          }
-        } else {
-          const ev = signNip01Event(profile.secretKeyHex, {
-            kind: 7,
-            created_at: Math.floor(Date.now() / 1000),
-            tags: [["e", post.id], ["p", post.pubkey], ["civic-reaction", r.code]],
-            content: r.nip25,
-          });
-          myReactionEventIds[rKey] = ev.id;
-          setBoundedMap(seenReactionByActor, `${post.id}:${profile.pubkeyHex}:${r.code}`, ev.id);
-          setBoundedMap(reactionEventMeta, ev.id, { type: "reaction", postId: post.id, pubkey: profile.pubkeyHex, code: r.code });
-          if (r.code === "support") {
-            likedIds.add(post.id);
-            saveJsonStorage("liked", Array.from(likedIds));
-          }
-          currentCounts[r.code] = (Number(currentCounts[r.code]) || 0) + 1;
-          if (r.code === "support") post.likes = currentCounts.support;
-          saveJsonStorage("myReactionEventIds", myReactionEventIds);
-          renderFocusedPost();
-          renderSocialFeed();
-          renderExploreFeed();
-          await relay.publish(ev);
-        }
-      });
-      reactionBar.appendChild(pill);
+      if (isActive && !myActiveReaction) myActiveReaction = r;
     }
+
+    const reactTrigger = document.createElement("button");
+    reactTrigger.type = "button";
+    reactTrigger.className = "reaction-trigger-btn" + (myActiveReaction ? " active" : "");
+    reactTrigger.setAttribute("aria-haspopup", "menu");
+    reactTrigger.setAttribute("aria-controls", "reaction-popover");
+    const triggerEmoji = myActiveReaction ? myActiveReaction.emoji : (usedEmojis[0] || "❤️");
+    const triggerText = myActiveReaction ? t(lang, myActiveReaction.labelKey) : "React";
+    reactTrigger.textContent = totalReactions > 0
+      ? `${usedEmojis.join("") || triggerEmoji} ${triggerText} · ${totalReactions}`
+      : `${triggerEmoji} ${triggerText}`;
+    reactTrigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openReactionPopover(post, reactTrigger);
+    });
+    reactionBar.appendChild(reactTrigger);
+    if (options.deferred) card.classList.add("feed-deferred");
 
     const footer = document.createElement("div");
     footer.className = "post-footer-bar";
@@ -2169,9 +2273,9 @@ function mountBrowserUi() {
       return;
     }
 
-    for (const post of filtered.slice(0, 50)) {
-      listEl.appendChild(buildSocialPostCard(post));
-    }
+    filtered.slice(0, 50).forEach((post, idx) => {
+      listEl.appendChild(buildSocialPostCard(post, { deferred: idx >= 4 }));
+    });
   }
 
   function renderExploreFeed() {
@@ -2191,9 +2295,9 @@ function mountBrowserUi() {
       listEl.appendChild(empty);
       return;
     }
-    for (const post of matched.slice(0, 30)) {
-      listEl.appendChild(buildSocialPostCard(post));
-    }
+    matched.slice(0, 30).forEach((post, idx) => {
+      listEl.appendChild(buildSocialPostCard(post, { deferred: idx >= 4 }));
+    });
   }
 
   function renderCivicIssues() {
@@ -2493,11 +2597,17 @@ function mountBrowserUi() {
     if ($("sponsor-heading")) $("sponsor-heading").textContent = t(meta.code, "bazaarAppName");
     if ($("btn-sponsor-cta")) $("btn-sponsor-cta").textContent = t(meta.code, "sponsorCta");
 
-    if ($("dock-feed")) $("dock-feed").textContent = t(meta.code, "navFeed");
-    if ($("dock-civic")) $("dock-civic").textContent = t(meta.code, "civicAppName");
-    if ($("dock-polls")) $("dock-polls").textContent = t(meta.code, "pollsAppName");
-    if ($("dock-bazaar")) $("dock-bazaar").textContent = t(meta.code, "bazaarAppName");
-    if ($("dock-apps")) $("dock-apps").textContent = t(meta.code, "navApps");
+    const setDockLabel = (id, text) => {
+      const el = $(id);
+      if (!el) return;
+      const span = el.querySelector("span");
+      if (span) span.textContent = text;
+      else el.textContent = text;
+    };
+    setDockLabel("dock-feed", t(meta.code, "navFeed"));
+    setDockLabel("dock-explore", t(meta.code, "navExplore"));
+    setDockLabel("dock-civic", t(meta.code, "civicAppName"));
+    setDockLabel("dock-apps", t(meta.code, "navApps"));
 
     if ($("camera-title")) $("camera-title").textContent = t(meta.code, "captureTitle");
     if ($("btn-capture-shot")) $("btn-capture-shot").textContent = t(meta.code, "captureShot");
@@ -2516,7 +2626,6 @@ function mountBrowserUi() {
     if ($("app-node-name")) $("app-node-name").textContent = t(meta.code, "nodeAppName");
     if ($("app-node-sub")) $("app-node-sub").textContent = t(meta.code, "nodeAppSub");
     if ($("node-app-heading")) $("node-app-heading").textContent = t(meta.code, "nodeAppName");
-    if ($("dock-node")) $("dock-node").textContent = t(meta.code, "nodeAppName");
     if ($("btn-run-diagnostics")) $("btn-run-diagnostics").textContent = t(meta.code, "runEngineCheck");
     if ($("lbl-node-battery")) $("lbl-node-battery").textContent = t(meta.code, "nodeBatteryLabel");
     if ($("lbl-node-storage")) $("lbl-node-storage").textContent = t(meta.code, "nodeStorageLabel");
@@ -2530,7 +2639,11 @@ function mountBrowserUi() {
     if ($("app-chat-name")) $("app-chat-name").textContent = t(meta.code, "chatAppName");
     if ($("app-chat-sub")) $("app-chat-sub").textContent = t(meta.code, "chatAppSub");
     if ($("chat-app-heading")) $("chat-app-heading").textContent = t(meta.code, "chatAppName");
-    if ($("dock-chat")) $("dock-chat").textContent = t(meta.code, "chatAppName");
+    if ($("dock-chat")) {
+      const sp = $("dock-chat").querySelector("span");
+      if (sp) sp.textContent = t(meta.code, "chatAppName");
+      else $("dock-chat").textContent = t(meta.code, "chatAppName");
+    }
     if ($("chat-encrypted-hint")) $("chat-encrypted-hint").textContent = t(meta.code, "chatEncryptedHint");
     if ($("chat-my-code-label")) $("chat-my-code-label").textContent = t(meta.code, "chatMyInviteCode");
     if ($("btn-copy-invite")) $("btn-copy-invite").textContent = t(meta.code, "chatCopyCode");
@@ -3402,10 +3515,12 @@ function mountBrowserUi() {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "trend-chip";
-      btn.textContent = peer.author + " (" + peer.shortCode + ")";
+      const cleanName = String(peer.author || "Member").replace(/\s*\([A-Z0-9-]{4,12}\)\s*$/i, "").trim();
+      btn.textContent = cleanName || "Member";
       btn.addEventListener("click", () => {
         if ($("chat-invite-input")) $("chat-invite-input").value = peer.kpJson;
-        showToast("Selected " + peer.author);
+        if ($("dm-recipient-input")) $("dm-recipient-input").value = peer.pubkey;
+        showToast("Selected " + (cleanName || "Member"));
       });
       wrap.appendChild(btn);
     }
@@ -3476,9 +3591,10 @@ function mountBrowserUi() {
   function updateChatInviteBadge() {
     const dockChat = $("dock-chat");
     if (dockChat) {
-      const base = dockChat.getAttribute("data-base-label") || dockChat.textContent.replace(/\s*\(\d+\)$/, "");
+      const target = dockChat.querySelector("span") || dockChat;
+      const base = dockChat.getAttribute("data-base-label") || target.textContent.replace(/\s*\(\d+\)$/, "");
       dockChat.setAttribute("data-base-label", base);
-      dockChat.textContent = pendingWelcomes.length > 0 ? `${base} (${pendingWelcomes.length})` : base;
+      target.textContent = pendingWelcomes.length > 0 ? `${base} (${pendingWelcomes.length})` : base;
     }
   }
 
@@ -4195,8 +4311,57 @@ function mountBrowserUi() {
     $(id)?.addEventListener("input", updateSliderOutputs);
   }
 
+  // Segmented sub-tabs (Civic Fix, Bazaar, Node, Chat, New Chat)
+  for (const tab of document.querySelectorAll("[data-seg-target]")) {
+    tab.addEventListener("click", () => {
+      const group = tab.closest("[data-seg-group]")?.dataset.segGroup;
+      const targetId = tab.dataset.segTarget;
+      if (!group || !targetId) return;
+      for (const b of document.querySelectorAll(`[data-seg-group="${group}"] [data-seg-target]`)) {
+        const active = b === tab;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      }
+      for (const pane of document.querySelectorAll(`[data-seg-pane="${group}"]`)) {
+        pane.hidden = pane.id !== targetId;
+      }
+    });
+  }
+
+  $("btn-rail-post")?.addEventListener("click", () => {
+    switchView("feed");
+    $("social-text")?.focus();
+  });
+
+  $("btn-open-new-chat")?.addEventListener("click", () => {
+    if (!requireSignedIn("Sign in or create an account to start a private chat.")) return;
+    $("new-chat-dialog")?.showModal?.();
+  });
+  $("btn-close-new-chat")?.addEventListener("click", () => $("new-chat-dialog")?.close?.());
+  $("btn-nc-start-dm")?.addEventListener("click", () => {
+    const v = $("dm-recipient-input")?.value.trim();
+    if (!v) { showToast("Enter a @handle or public ID"); return; }
+    $("new-chat-dialog")?.close?.();
+    const dmTab = document.querySelector('[data-seg-group="chat"] [data-seg-target="chat-pane-direct"]');
+    dmTab?.click();
+    $("dm-msg-input")?.focus();
+  });
+  $("btn-nc-scan-qr")?.addEventListener("click", () => {
+    $("new-chat-dialog")?.close?.();
+    if (typeof openQrScanner === "function") {
+      openQrScanner((parsed) => {
+        const raw = typeof parsed === "string" ? parsed : (parsed?.uri || parsed?.raw || "");
+        if (raw && $("chat-invite-input")) {
+          $("chat-invite-input").value = raw;
+          showToast("Invite code scanned — tap Invite to join");
+        }
+      });
+    }
+  });
+
   // Profile & Duress PIN Vault (Guests open dismissible Sign-In dialog)
   $("btn-open-account")?.addEventListener("click", () => {
+    try { $("header-menu-popover")?.hidePopover?.(); } catch {}
     if (!isSignedIn()) {
       requireSignedIn("Sign in or create an account to comment, post, and customize SiON.");
       return;
@@ -5831,10 +5996,12 @@ function mountBrowserUi() {
   function applyEnabledModules() {
     for (const mod of HORIZON_MODULES) {
       const dom = MODULE_DOM_MAP[mod.id];
-      const on = mod.required || enabledModules.has(mod.id);
+      const on = mod.required || (enabledModules.has(mod.id) && isFeatureEnabled(mod.id));
       if (dom?.dock && $(dom.dock)) $(dom.dock).hidden = !on;
       if (dom?.card && $(dom.card)) $(dom.card).hidden = !on;
     }
+    if ($("card-app-official")) $("card-app-official").hidden = !isFeatureEnabled("official_desk");
+    if ($("live-audio-card")) $("live-audio-card").hidden = !isFeatureEnabled("live_audio");
   }
   function renderFeatureToggles() {
     const list = $("feature-toggles-list");
@@ -6761,6 +6928,19 @@ function mountBrowserUi() {
       try { relay.requestPostById(initialDeepLink.postId); } catch {}
     }
   }
+  const betaToggleEl = $("toggle-beta-optin");
+  if (betaToggleEl) {
+    betaToggleEl.checked = betaOptIn;
+    betaToggleEl.addEventListener("change", () => {
+      betaOptIn = Boolean(betaToggleEl.checked);
+      saveJsonStorage("beta_opt_in", betaOptIn);
+      refreshRemoteFlags().catch(() => null);
+      showToast(betaOptIn ? "Joined Beta features" : "Left Beta features");
+    });
+  }
+  refreshRemoteFlags().catch(() => null);
+  setInterval(() => { if (!document.hidden) refreshRemoteFlags().catch(() => null); }, 60000);
+
   if (!hasLockVault) relay.connect();
   if (hasLockVault) {
     ensureEngineBooted();
