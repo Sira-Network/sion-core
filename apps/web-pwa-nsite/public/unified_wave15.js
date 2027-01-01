@@ -171,7 +171,7 @@
       promForm.addEventListener("submit", (e) => {
         e.preventDefault();
         const st = $("w15-promote-status");
-        if (st) st.textContent = `Saved promotion preview for "${$("w15-shop-name").value.trim()}" (Test Mode — live PayU charges stay OFF until keys are added in Console).`;
+        if (st) st.textContent = `Saved promotion preview for "${$("w15-shop-name").value.trim()}" (Preview mode — payments are currently paused).`;
       });
     }
 
@@ -377,7 +377,7 @@
     const gdriveBtn = $("w15-btn-gdrive-toggle");
     if (gdriveBtn) {
       gdriveBtn.addEventListener("click", () => {
-        backupSt.textContent = "Live Google Drive upload activates once GOOGLE_DRIVE_CLIENT_ID is saved in Operator Console (:8447 → Network Keys). Until then, use Download Encrypted Backup (.sion.enc) and save it in Google Drive manually.";
+        backupSt.textContent = "Automatic cloud backup is coming soon. You can download your encrypted backup file (.sion.enc) and save it anywhere you prefer.";
       });
     }
 

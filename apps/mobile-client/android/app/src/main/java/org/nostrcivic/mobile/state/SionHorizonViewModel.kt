@@ -117,11 +117,10 @@ enum class CivicReactionType(
     val labelKey: String,
     val defaultLabel: String
 ) {
-    SUPPORT("support", "❤️", "+", "reactSupport", "Support"),
-    IMPACT("impact", "📍", "📍", "reactImpact", "Happening Here"),
+    SUPPORT("support", "❤️", "+", "reactSupport", "Like"),
+    HELPFUL("helpful", "💡", "💡", "reactHelpful", "Insightful"),
     URGENT("urgent", "🚨", "🚨", "reactUrgent", "Urgent"),
-    HELPFUL("helpful", "💡", "💡", "reactHelpful", "Helpful"),
-    CARE("care", "🤝", "🤝", "reactCare", "Care"),
+    IMPACT("impact", "👀", "👀", "reactImpact", "Happening here too"),
     DISAGREE("disagree", "👎", "👎", "reactDisagree", "Disagree"),
     DISSENT("dissent", "😠", "😠", "reactDissent", "Dissent");
 
@@ -248,7 +247,7 @@ data class HorizonUiState(
     val cdnBytesVerified: Long = 0L,
     val computeTasksDone: Int = 0,
     val lastComputeSummary: String = "No compute task run yet",
-    val payoutStatusLabel: String = "Payouts OFF — pending legal & PayU sign-off",
+    val payoutStatusLabel: String = "Rewards are currently paused (preview)",
     val audioRooms: List<String> = listOf("Sunday Park Cleanup Townhall", "Ward 148 Water Supply Check"),
     val transparencySummary: String = "0 active regional holds · 100% orders logged with SLA clock.",
     val miniAppActive: Boolean = false,
@@ -571,6 +570,7 @@ class SionHorizonController(
 
     fun toggleBetaOptIn() {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in to manage beta feature settings.")) return
         val next = !_state.value.betaOptIn
         vault.putBoolean("beta_opt_in", next)
         _state.update { it.copy(betaOptIn = next) }
@@ -983,8 +983,20 @@ class SionHorizonController(
                 .put("purpose", "signup")
                 .put("altcha", altcha)
                 .toString()
-            client.postBoundedJson("$GUARDIAN_BASE_URL/auth/email-otp/request", body).onSuccess {
-                _state.update { it.copy(emailOtpStatus = "✓ 6-digit code sent! Check your inbox (valid 10 min).") }
+            client.postBoundedJson("$GUARDIAN_BASE_URL/auth/email-otp/request", body).onSuccess { respStr ->
+                val obj = runCatching { JSONObject(respStr) }.getOrNull()
+                if (obj?.optString("fallback_mode") == "altcha_passkey" && obj.optBoolean("verified", false)) {
+                    val tok = obj.optString("signup_proof_token", "")
+                    if (tok.isNotBlank()) vault.putSealedSecret("signup_email_proof_token", tok)
+                    _state.update {
+                        it.copy(
+                            emailVerified = true,
+                            emailOtpStatus = obj.optString("message", "✓ Device verified! Continue setting up your Fingerprint or PIN.")
+                        )
+                    }
+                } else {
+                    _state.update { it.copy(emailOtpStatus = "✓ 6-digit code sent! Check your inbox (valid 10 min).") }
+                }
             }.onFailure { err ->
                 _state.update { it.copy(emailOtpStatus = err.message ?: "Could not send code right now.") }
             }
@@ -1055,7 +1067,7 @@ class SionHorizonController(
     fun notifyPrivateGooglePending() {
         _state.update {
             it.copy(
-                statusToast = "Privacy-first Google Sign-In opens once the server OAuth client ID is configured."
+                statusToast = "Private Google Sign-In is coming soon. Create an account in 10 seconds or use Passkey / QR."
             )
         }
     }
@@ -1320,7 +1332,7 @@ class SionHorizonController(
                         return@launch
                     }
                 }
-                "Photo scrubbed & checked by Rust engine"
+                "Photo cleaned (location removed) and ready"
             } else {
                 null
             }
@@ -1475,7 +1487,7 @@ class SionHorizonController(
                 return@launch
             }
             val room = ChatRoom(roomId, clean, listOf(_state.value.handle), emptyList())
-            _state.update { it.copy(chatRooms = listOf(room) + it.chatRooms, errorBanner = null, statusToast = "Encrypted Marmot group created") }
+            _state.update { it.copy(chatRooms = listOf(room) + it.chatRooms, errorBanner = null, statusToast = "Private encrypted group created") }
         }
     }
 
@@ -1529,12 +1541,12 @@ class SionHorizonController(
         if (clean.isEmpty()) return
         ioScope.launch(ioDispatcher) {
             val wrapped = engineRepo.nip17WrapDm(pk, clean).getOrElse { err ->
-                _state.update { it.copy(errorBanner = "NIP-17 encryption failed: ${err.message}") }
+                _state.update { it.copy(errorBanner = "Could not encrypt message: ${err.message}") }
                 return@launch
             }
             networkClient?.sendEventFrame(JSONArray().put("EVENT").put(wrapped).toString())
             val msg = ChatMessage(UUID.randomUUID().toString().take(8), "You → ${pk.take(8)}…", clean, true)
-            _state.update { it.copy(directMessages = it.directMessages + msg, errorBanner = null, statusToast = "NIP-17 encrypted DM sent") }
+            _state.update { it.copy(directMessages = it.directMessages + msg, errorBanner = null, statusToast = "Encrypted message sent") }
         }
     }
 
@@ -1548,7 +1560,7 @@ class SionHorizonController(
                 it.copy(
                     busy = false,
                     selfTestResults = res,
-                    statusToast = "Rust engine check: $passed/${res.size} passed"
+                    statusToast = "Device safety check: $passed/${res.size} passed"
                 )
             }
         }
@@ -1753,7 +1765,7 @@ class SionHorizonController(
                 if (cur.vaultMode != VaultMode.UNLOCKED) return@launch
                 if (res.size >= 14 && passed == res.size) {
                     val nextTasks = cur.computeTasksDone + 1
-                    val summary = "$passed/${res.size} Rust engines verified (${elapsedMs} ms)"
+                    val summary = "$passed/${res.size} safety checks passed (${elapsedMs} ms)"
                     vault.putString("contrib_compute_tasks", nextTasks.toString())
                     vault.putString("contrib_compute_last", summary)
                     _state.value = cur.copy(

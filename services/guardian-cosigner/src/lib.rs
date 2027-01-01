@@ -573,7 +573,7 @@ impl GuardianCosignerService {
             return Err(HttpResponse::err(
                 503,
                 "Service Unavailable",
-                "Email verification is not configured yet. Add SION_SMTP_USER and SION_SMTP_APP_PASSWORD in deploy/docker/.env.",
+                "Email verification is temporarily unavailable.",
             ));
         }
         let code = self
@@ -581,6 +581,17 @@ impl GuardianCosignerService {
             .issue_code(&email, purpose, now_utc)
             .map_err(|(c, m)| HttpResponse::err(c, "Rejected", m))?;
         Ok((email, code, purpose))
+    }
+
+    /// Issues a fallback signup proof token ONLY for `OtpPurpose::Signup` after ALTCHA PoW passes.
+    pub fn issue_signup_altcha_fallback(
+        &self,
+        email_raw: &str,
+        now_utc: i64,
+    ) -> Result<(String, String), HttpResponse> {
+        let email = smtp_otp::validate_email_strict(email_raw)
+            .map_err(|e| HttpResponse::err(400, "Bad Request", e))?;
+        Ok(self.otp_store.issue_altcha_fallback_token(&email, now_utc))
     }
 
     pub fn enrolled_count(&self) -> usize {
@@ -2545,6 +2556,32 @@ mod wave1_onboarding_tests {
         }))
         .unwrap();
         assert_eq!(svc.handle_http_request("POST", "/handles/claim", &forged, now).status_code, 401);
+    }
+
+    #[test]
+    fn email_otp_altcha_fallback_is_signup_only_and_admin_fails_closed() {
+        let mut svc = GuardianCosignerService::new_in_memory().unwrap();
+        svc.smtp_config.user.clear();
+        svc.smtp_config.app_password.clear();
+        svc.smtp_config.admin_emails = vec!["admin@example.org".to_string()];
+        let now = 1_767_000_000_i64;
+
+        // 1. Admin OTP NEVER falls back when SMTP is unconfigured (fail closed 503).
+        let admin_res = svc.issue_email_otp("admin@example.org", "admin", now);
+        assert!(admin_res.is_err());
+        assert_eq!(admin_res.unwrap_err().status_code, 503);
+
+        // 2. Non-admin email rejected 403 for admin purpose.
+        let non_admin = svc.issue_email_otp("user@example.org", "admin", now);
+        assert_eq!(non_admin.unwrap_err().status_code, 403);
+
+        // 3. Signup fallback requires valid email, mints valid Signup proof, NEVER valid as Admin!
+        assert_eq!(svc.issue_signup_altcha_fallback("bad@@email", now).unwrap_err().status_code, 400);
+        let (tok, prefix) = svc.issue_signup_altcha_fallback("citizen@example.org", now).unwrap();
+        assert_eq!(prefix.len(), 16);
+        assert!(svc.otp_store.verify_signed_token(&tok, smtp_otp::OtpPurpose::Signup, now));
+        assert!(!svc.otp_store.verify_signed_token(&tok, smtp_otp::OtpPurpose::Admin, now));
+        assert!(!svc.otp_store.verify_signed_token(&tok, smtp_otp::OtpPurpose::Signup, now + smtp_otp::SIGNUP_PROOF_TTL_SECS + 1));
     }
 
     #[test]

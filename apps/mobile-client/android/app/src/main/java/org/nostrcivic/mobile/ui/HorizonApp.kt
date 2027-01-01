@@ -281,10 +281,6 @@ fun HorizonApp(
                                     onClick = { controller.toggleEasyView() }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Join Beta: ${if (state.betaOptIn) "ON" else "OFF"}") },
-                                    onClick = { controller.toggleBetaOptIn() }
-                                )
-                                DropdownMenuItem(
                                     text = { Text("SiON Air Mode: ${if (state.airMode) "ON" else "OFF"}") },
                                     onClick = { controller.toggleAirMode() }
                                 )
@@ -558,6 +554,7 @@ fun HorizonApp(
                         },
                         onOpenHelp = { controller.setHelpDialogVisible(true) },
                         onOpenAdvanced = { controller.setAdvancedDialogVisible(true) },
+                        onToggleBetaOptIn = controller::toggleBetaOptIn,
                         onLockNow = controller::lockScreen,
                         onDismiss = { controller.setAccountDialogVisible(false) }
                     )

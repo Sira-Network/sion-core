@@ -253,8 +253,7 @@
         summaryEl.textContent = "Verified release " + String(m.version || "") + " (" + pkg + ")";
         badgesEl.textContent = "";
         addBadge("Multi-AV Scan", "0 / " + vt.total + " Clean", expectedUrl);
-        addBadge("Build Origin", m.slsa_verified === true ? "SLSA / Sigstore Verified" : "Pending");
-        addBadge("F-Droid Build", m.fdroid_reproducible === true ? "Reproducible Verified" : "Queued");
+        addBadge("Build Origin", m.slsa_verified === true ? "Official Signed Build" : "Pending");
         addBadge("Permissions", "No SMS, Call-Log or Accessibility");
         addBadge("SHA-256", sha.slice(0, 16) + "...");
         if (copyBtn) {

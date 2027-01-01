@@ -287,6 +287,18 @@ impl EmailOtpStore {
         got_bytes.len() == want_bytes.len() && got_bytes.ct_eq(want_bytes).unwrap_u8() == 1
     }
 
+    /// Issues a time-limited HMAC-signed `signup` proof token after ALTCHA PoW succeeds and
+    /// email OTP delivery is unavailable (e.g. Resend daily 100-email quota reached).
+    /// Strictly scoped to `OtpPurpose::Signup` — never valid for `OtpPurpose::Admin`.
+    pub fn issue_altcha_fallback_token(&self, email_lower: &str, now_utc: i64) -> (String, String) {
+        let key = self.email_key(email_lower, OtpPurpose::Signup);
+        let exp = now_utc + SIGNUP_PROOF_TTL_SECS;
+        let email_prefix = hex::encode(&key[..8]);
+        let payload = format!("{}.{}.{}", OtpPurpose::Signup.as_str(), exp, email_prefix);
+        let sig = self.sign_token(&payload);
+        (format!("{payload}.{sig}"), email_prefix)
+    }
+
     fn sign_token(&self, payload: &str) -> String {
         let Ok(mut mac) = HmacSha256::new_from_slice(&self.hmac_key) else {
             return String::new();
@@ -325,7 +337,7 @@ pub async fn send_smtp_otp_email(
     purpose: OtpPurpose,
 ) -> Result<(), String> {
     if !cfg.is_configured() {
-        return Err("Email sending is not configured yet (set SION_SMTP_USER and SION_SMTP_APP_PASSWORD).".to_string());
+        return Err("Email delivery is temporarily unavailable.".to_string());
     }
     let clean_to = validate_email_strict(to_email).map_err(|e| e.to_string())?;
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {

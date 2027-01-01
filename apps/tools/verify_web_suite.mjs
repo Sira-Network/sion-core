@@ -686,7 +686,7 @@ assert.ok(horizonSpec.HORIZON_MODULES.some((m) => m.id === "social_feed" && m.re
 assert.ok(horizonSpec.HORIZON_MODULES.some((m) => m.id === "background_relay" && m.requiresMicroRelay === true && m.defaultEnabled === false));
 
 // Wave 21 (#87 + #83) + Wave A (v35): Undo Repost, 7 Civic Reactions (incl. Disagree & Dissent) across all 23 languages, and 16 kbps Opus
-const requiredReactionKeys = ["undoRepostBtn", "reactSupport", "reactImpact", "reactUrgent", "reactHelpful", "reactCare", "reactDisagree", "reactDissent"];
+const requiredReactionKeys = ["undoRepostBtn", "reactSupport", "reactHelpful", "reactUrgent", "reactImpact", "reactDisagree", "reactDissent"];
 for (const lang of LANGUAGES) {
   for (const key of requiredReactionKeys) {
     assert.ok(
@@ -1085,12 +1085,31 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=39'), "index.html must bump app.js?v=39");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=39'), "index.html must bump styles.css?v=39");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v39";'), "sw.js must bump CACHE_NAME to sion-web-v39");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=40'), "index.html must bump app.js?v=40");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=40'), "index.html must bump styles.css?v=40");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v40";'), "sw.js must bump CACHE_NAME to sion-web-v40");
   assert.ok(pwaHtmlSrc.includes('id="reaction-popover"'), "index.html must include shared #reaction-popover");
   assert.ok(pwaHtmlSrc.includes('id="new-chat-dialog"'), "index.html must include #new-chat-dialog");
   assert.ok(pwaHtmlSrc.includes('id="toggle-beta-optin"'), "index.html must include Wave B beta opt-in toggle");
+  const headerPopoverBlock = pwaHtmlSrc.match(/id="header-menu-popover"[\s\S]*?<\/div>\s*\n\s*<div class="x-layout"/)?.[0] || "";
+  assert.equal(headerPopoverBlock.includes("toggle-beta-optin"), false, "toggle-beta-optin must NOT be in header menu popover");
+  const vaultDialogBlock = pwaHtmlSrc.match(/id="vault-dialog"[\s\S]*?<\/dialog>/)?.[0] || "";
+  assert.ok(vaultDialogBlock.includes("toggle-beta-optin"), "toggle-beta-optin must live inside #vault-dialog account settings");
+  assert.ok(appSrc.includes('if (isSignedIn() && betaOptIn) qs.set("beta", "1")'), "beta flags must only be requested when signed in");
+  assert.equal(/F-Droid \(In Review\)/i.test(pwaHtmlSrc), false, "index.html must remove F-Droid (In Review)");
+  const reactionsBlock = appSrc.match(/const CIVIC_REACTIONS = \[[\s\S]*?\];/)?.[0] || "";
+  for (const em of ["❤️", "💡", "🚨", "👀", "👎", "😠"]) {
+    assert.ok(reactionsBlock.includes(em), `CIVIC_REACTIONS must include ${em}`);
+  }
+  assert.equal(/🤝|📍|"care"/.test(reactionsBlock), false, "CIVIC_REACTIONS must contain exactly the 6 approved emojis");
+  const pwaFrontierSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/pwa_frontier.js"), "utf8");
+  const aboutLeakSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/about.html"), "utf8");
+  const leakRe = /OAuth Client ID|SION_OIDC_GOOGLE_CLIENT_ID|GOOGLE_DRIVE_CLIENT_ID|Operator Console|:8447|PayU sign-off|SLSA provenance|F-Droid \(In Review\)/i;
+  for (const [name, src] of [["index.html", pwaHtmlSrc], ["about.html", aboutLeakSrc], ["pwa_frontier.js", pwaFrontierSrc]]) {
+    assert.equal(leakRe.test(src), false, `${name} must not leak internal config/vendor/F-Droid copy`);
+  }
+  const w15Check = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/unified_wave15.js"), "utf8");
+  assert.equal(leakRe.test(w15Check), false, "unified_wave15.js must not leak internal config/vendor copy");
   assert.ok(pwaHtmlSrc.includes('id="btn-rail-account-menu"'), "index.html must include desktop left-rail Account/Menu button");
   assert.ok(pwaHtmlSrc.includes('id="btn-mobile-fab"'), "index.html must include mobile floating compose FAB");
   const stylesSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/styles.css"), "utf8");

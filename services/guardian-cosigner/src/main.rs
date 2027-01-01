@@ -326,14 +326,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ),
                     Err(_) => return to_async_resp(HttpResponse::err(400, "Bad Request", "invalid email-otp JSON")),
                 };
+                let is_signup = purpose_raw.trim().eq_ignore_ascii_case("signup");
                 let issued = match svc_h.write() {
                     Ok(mut guard) => {
-                        if purpose_raw.trim().eq_ignore_ascii_case("signup") {
+                        if is_signup {
                             if let Err(resp) = guard.verify_altcha(&altcha_raw, req.now_utc) {
                                 return to_async_resp(resp);
                             }
                         }
                         let cfg = guard.smtp_config().clone();
+                        if is_signup && !cfg.is_configured() {
+                            return match guard.issue_signup_altcha_fallback(&email_raw, req.now_utc) {
+                                Ok((token, prefix)) => to_async_resp(HttpResponse::json(
+                                    200,
+                                    "OK",
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "sent": false,
+                                        "verified": true,
+                                        "fallback_mode": "altcha_passkey",
+                                        "signup_proof_token": token,
+                                        "email_hash_prefix": prefix,
+                                        "message": "Device verified! Continue setting up your Passkey or PIN.",
+                                    }),
+                                )),
+                                Err(resp) => to_async_resp(resp),
+                            };
+                        }
                         guard.issue_email_otp(&email_raw, &purpose_raw, req.now_utc).map(|x| (x, cfg))
                     }
                     Err(_) => return to_async_resp(HttpResponse::err(500, "Internal Server Error", "lock poisoned")),
@@ -357,7 +376,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "expires_in_secs": guardian_cosigner::smtp_otp::OTP_TTL_SECS,
                         }),
                     )),
-                    Err(err) => to_async_resp(HttpResponse::err(502, "Bad Gateway", format!("Could not send email: {err}"))),
+                    Err(_err) if purpose == guardian_cosigner::smtp_otp::OtpPurpose::Signup => {
+                        match svc_h.read() {
+                            Ok(guard) => match guard.issue_signup_altcha_fallback(&to_email, req.now_utc) {
+                                Ok((token, prefix)) => to_async_resp(HttpResponse::json(
+                                    200,
+                                    "OK",
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "sent": false,
+                                        "verified": true,
+                                        "fallback_mode": "altcha_passkey",
+                                        "signup_proof_token": token,
+                                        "email_hash_prefix": prefix,
+                                        "message": "Device verified! Continue setting up your Passkey or PIN.",
+                                    }),
+                                )),
+                                Err(resp) => to_async_resp(resp),
+                            },
+                            Err(_) => to_async_resp(HttpResponse::err(500, "Internal Server Error", "lock poisoned")),
+                        }
+                    }
+                    Err(_err) => to_async_resp(HttpResponse::err(
+                        502,
+                        "Bad Gateway",
+                        "Verification email could not be sent right now. Use your Owner Pass to sign in.",
+                    )),
                 };
             }
             if req.method == "GET" {

@@ -553,8 +553,12 @@ class SionHorizonViewModelTest {
         assertFalse(afterOff.repostedByMe)
         assertEquals(initialReposts, afterOff.reposts)
 
-        // All 7 civic reactions (incl. Disagree & Dissent) toggle ON and OFF cleanly
-        assertEquals(7, CivicReactionType.entries.size)
+        // Exactly 6 approved reactions toggle ON and OFF cleanly
+        assertEquals(6, CivicReactionType.entries.size)
+        assertEquals(
+            listOf("❤️", "💡", "🚨", "👀", "👎", "😠"),
+            CivicReactionType.entries.map { it.emoji }
+        )
         for (r in CivicReactionType.entries) {
             val before = ctrl.state.value.posts.first { it.id == postId }
             val startCount = before.reactionCounts[r] ?: if (r == CivicReactionType.SUPPORT) before.likes else 0
@@ -655,9 +659,30 @@ class SionHorizonViewModelTest {
 
         assertFalse(ctrl.state.value.betaOptIn)
         ctrl.toggleBetaOptIn()
-        assertTrue(ctrl.state.value.betaOptIn)
+        assertFalse("Guests cannot toggle Beta features", ctrl.state.value.betaOptIn)
+        assertTrue(ctrl.state.value.showOnboardingSheet)
         assertFalse(ctrl.state.value.airMode)
         ctrl.toggleAirMode()
         assertTrue(ctrl.state.value.airMode)
+
+        // Internal config / vendor strings must never leak to end users
+        ctrl.notifyPrivateGooglePending()
+        val googleMsg = ctrl.state.value.statusToast.orEmpty()
+        assertFalse(googleMsg.contains("OAuth", ignoreCase = true))
+        assertFalse(googleMsg.contains("client ID", ignoreCase = true))
+        assertFalse(ctrl.state.value.payoutStatusLabel.contains("PayU", ignoreCase = true))
+
+        // Signed-in users CAN toggle Beta features
+        vault.putBoolean("onboarding_complete", true)
+        val signedIn = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        assertFalse(signedIn.state.value.betaOptIn)
+        signedIn.toggleBetaOptIn()
+        assertTrue(signedIn.state.value.betaOptIn)
     }
 }

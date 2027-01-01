@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=39";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=39";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=40";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=40";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   buildGroundIssueContent,
@@ -987,7 +987,7 @@ function mountBrowserUi() {
       ["Civic Reports Filed", String(contrib.civicReports || 0), "Signed local proofs"],
       ["Offline Gazette Lookups", String(contrib.gazetteLookups || 0), "Zero-PII Edge MCP"],
       ["Privacy-Safe Reach (IN)", lastReachLabel, "k-anonymous rollup"],
-      ["Creator Payouts", "₹0 (OFF)", "Pending legal & PayU sign-off"],
+      ["Creator Payouts", "₹0 (OFF)", "Currently paused (preview)"],
     ];
     tbody.textContent = "";
     for (const [label, val, status] of rows) {
@@ -1023,10 +1023,9 @@ function mountBrowserUi() {
   const following = new Set(loadJsonStorage("following", ["demo-ananya", "demo-kabir"]));
   const CIVIC_REACTIONS = [
     { code: "support", emoji: "❤️", nip25: "+", labelKey: "reactSupport" },
-    { code: "impact", emoji: "📍", nip25: "📍", labelKey: "reactImpact" },
-    { code: "urgent", emoji: "🚨", nip25: "🚨", labelKey: "reactUrgent" },
     { code: "helpful", emoji: "💡", nip25: "💡", labelKey: "reactHelpful" },
-    { code: "care", emoji: "🤝", nip25: "🤝", labelKey: "reactCare" },
+    { code: "urgent", emoji: "🚨", nip25: "🚨", labelKey: "reactUrgent" },
+    { code: "impact", emoji: "👀", nip25: "👀", labelKey: "reactImpact" },
     { code: "disagree", emoji: "👎", nip25: "👎", labelKey: "reactDisagree" },
     { code: "dissent", emoji: "😠", nip25: "😠", labelKey: "reactDissent" },
   ];
@@ -1058,10 +1057,9 @@ function mountBrowserUi() {
     const c = rawContent.trim();
     const byContent =
       (c === "+" || c === "+1" || c === "❤" || c === "❤️" || c === "♥" || c === "♥️") ? "support"
-        : c === "📍" ? "impact"
-        : c === "🚨" ? "urgent"
         : c === "💡" ? "helpful"
-        : c === "🤝" ? "care"
+        : c === "🚨" ? "urgent"
+        : c === "👀" ? "impact"
         : (c === "-" || c === "👎") ? "disagree"
         : (c === "😠" || c === "😡") ? "dissent"
         : null;
@@ -1077,10 +1075,9 @@ function mountBrowserUi() {
     if (!post.reactionCounts || typeof post.reactionCounts !== "object") {
       post.reactionCounts = {
         support: Number(post.likes) || 0,
-        impact: 0,
-        urgent: 0,
         helpful: 0,
-        care: 0,
+        urgent: 0,
+        impact: 0,
         disagree: 0,
         dissent: 0,
       };
@@ -1675,7 +1672,7 @@ function mountBrowserUi() {
       const qs = new URLSearchParams();
       if (profile?.pubkeyHex) qs.set("npub", profile.pubkeyHex);
       if (profile?.handle) qs.set("handle", String(profile.handle).replace(/^@/, ""));
-      if (betaOptIn) qs.set("beta", "1");
+      if (isSignedIn() && betaOptIn) qs.set("beta", "1");
       const resp = await fetch(`/api/ops/v1/flags?${qs.toString()}`, { cache: "no-store" });
       if (!resp.ok) return;
       const data = await resp.json();
@@ -2838,7 +2835,7 @@ function mountBrowserUi() {
     }
     if (recordingCtx) stopVoiceCapture();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
-      showToast("Open HTTPS (:8443) to record voice");
+      showToast("Open a secure HTTPS page to record voice");
       return;
     }
 
@@ -4606,6 +4603,7 @@ function mountBrowserUi() {
       return;
     }
     updateHeaderAvatar();
+    if ($("toggle-beta-optin")) $("toggle-beta-optin").checked = Boolean(betaOptIn);
     clearDialogFeedback("vault-feedback");
     refreshVaultStatusPills();
     $("vault-dialog")?.showModal();
@@ -5668,7 +5666,7 @@ function mountBrowserUi() {
     leaveAudioRoom();
     const mySeq = audioJoinSeq;
     if (!(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function")) {
-      if (st) st.textContent = "Live voice rooms require HTTPS (:8443) and microphone access.";
+      if (st) st.textContent = "Live voice rooms require a secure HTTPS connection and microphone access.";
       return;
     }
     let stream = null;
@@ -5908,7 +5906,7 @@ function mountBrowserUi() {
         }
       }
     } catch {
-      if (summary) summary.textContent = "Transparency log needs a secure live connection (HTTPS :8443).";
+      if (summary) summary.textContent = "Transparency log requires an active secure connection.";
     }
   });
 
@@ -5938,13 +5936,13 @@ function mountBrowserUi() {
       if (st) {
         st.textContent = rollupTxt +
           " · Local verified chunks: " + stats.chunks + " (" + stats.totalBytes + " B)" +
-          " · Payouts: OFF pending legal & PayU sign-off.";
+          " · Payouts are currently paused.";
       }
     } catch {
-      lastReachLabel = "Needs live HTTPS :8443";
+      lastReachLabel = "Needs a secure connection";
       if (st) {
         st.textContent = "Local verified chunks: " + stats.chunks + " (" + stats.totalBytes + " B)" +
-          " · Live rollup needs HTTPS :8443. Payouts remain OFF pending legal & PayU sign-off.";
+          " · Live summary requires an active secure connection. Payouts are currently paused.";
       }
     }
     renderContributionsTable();
@@ -6719,6 +6717,12 @@ function mountBrowserUi() {
           if (st) st.textContent = j.error || `Could not send code (HTTP ${resp.status}).`;
           return;
         }
+        if (j.fallback_mode === "altcha_passkey" && j.verified) {
+          pendingSignupEmailProof = j.signup_proof_token || "";
+          if ($("onb-email-code-row")) $("onb-email-code-row").hidden = true;
+          if (st) st.textContent = j.message || "✓ Device verified! Continue setting up your Passkey or PIN.";
+          return;
+        }
         if ($("onb-email-code-row")) $("onb-email-code-row").hidden = false;
         if (st) st.textContent = "✓ 6-digit code sent! Check your inbox (expires in 10 min).";
         $("onb-email-code-input")?.focus?.();
@@ -6750,10 +6754,10 @@ function mountBrowserUi() {
     });
     $("onb-pair-back")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
     $("onb-opt-google")?.addEventListener("click", () => {
-      showToast("Private Google Sign-In activates once the server OAuth Client ID is set.");
+      showToast("Private Google Sign-In is coming soon. Create an account in 10 seconds or use Passkey / QR.");
     });
     $("btn-adv-google-zk")?.addEventListener("click", () => {
-      showToast("Private Google Sign-In activates once SION_OIDC_GOOGLE_CLIENT_ID is configured on the server.");
+      showToast("Private Google Sign-In is coming soon. Create an account in 10 seconds or use Passkey / QR.");
     });
 
     // Live handle check + 1-tap suggestions (zero @siranetwork.org clutter!)
@@ -7179,8 +7183,13 @@ function mountBrowserUi() {
   }
   const betaToggleEl = $("toggle-beta-optin");
   if (betaToggleEl) {
-    betaToggleEl.checked = betaOptIn;
+    betaToggleEl.checked = isSignedIn() && betaOptIn;
     betaToggleEl.addEventListener("change", () => {
+      if (!requireSignedIn("Sign in to manage beta feature settings.")) {
+        betaToggleEl.checked = false;
+        betaOptIn = false;
+        return;
+      }
       betaOptIn = Boolean(betaToggleEl.checked);
       saveJsonStorage("beta_opt_in", betaOptIn);
       refreshRemoteFlags().catch(() => null);

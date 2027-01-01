@@ -18,6 +18,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,6 +47,7 @@ fun AccountSafetyDialog(
     onEnableBiometric: (String) -> Unit = {},
     onOpenHelp: () -> Unit = {},
     onOpenAdvanced: () -> Unit = {},
+    onToggleBetaOptIn: () -> Unit = {},
     onLockNow: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -127,6 +129,21 @@ fun AccountSafetyDialog(
                         colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         modifier = Modifier.weight(1f)
                     ) { Text("Lock Now", color = Color.White) }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(hc.surface2)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Join Beta Features", style = MaterialTheme.typography.bodyMedium, color = hc.text, fontWeight = FontWeight.SemiBold)
+                        Text("Try upcoming features early", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                    }
+                    Switch(checked = state.betaOptIn, onCheckedChange = { onToggleBetaOptIn() })
                 }
                 OutlinedButton(onClick = onOpenHelp, modifier = Modifier.fillMaxWidth()) {
                     Text("How SiON Keeps You Safe")
