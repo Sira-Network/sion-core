@@ -1,7 +1,7 @@
 // Service Worker for SION Horizon Neighborhood Network
 // Enforces offline resilience while keeping /relay traffic direct.
 
-const CACHE_NAME = "sion-web-v33";
+const CACHE_NAME = "sion-web-v34";
 const PRECACHE_ROUTES = [
   "/",
   "/index.html",
@@ -12,20 +12,18 @@ const PRECACHE_ROUTES = [
   "/styles.css",
   "/app.js",
   "/altcha_solver.js",
+  "/altcha_worker.js",
+  "/i18n_core.js",
   "/onboarding_v2.js",
   "/qr_codec.js",
-  "/vendor/jsqr.js",
   "/trust_config.js",
   "/pwa_frontier.js",
   "/unified_wave15.js",
   "/pwa_hardware.js",
   "/horizon_spec.js",
-  "/i18n.js",
   "/locations.js",
   "/nostr_crypto.js",
   "/manifest.webmanifest",
-  "/wasm/civic_ffi_core.js",
-  "/wasm/civic_ffi_core_bg.wasm",
 ];
 
 const ALLOWED_TICK_KINDS = new Set([
@@ -238,7 +236,26 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first for HTML & app bundles so updates deploy rapidly on LAN/Tailscale.
+  // Immutable cache-first for ?v=-versioned static assets; network-first for HTML & unversioned files.
+  const isImmutableAsset =
+    url.searchParams.has("v") && /\.(?:js|css|wasm|svg|woff2|avif|webp|png)$/i.test(url.pathname);
+  if (isImmutableAsset) {
+    event.respondWith(
+      caches.match(request).then((cached) => {
+        if (cached) return cached;
+        return fetch(request).then((networkResp) => {
+          if (networkResp && networkResp.ok && networkResp.type === "basic") {
+            const clone = networkResp.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+          }
+          return networkResp;
+        });
+      })
+    );
+    return;
+  }
+
+  // Network-first for HTML & unversioned app bundles so updates deploy rapidly on LAN/Tailscale.
   event.respondWith(
     fetch(request)
       .then((networkResp) => {

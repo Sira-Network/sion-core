@@ -677,6 +677,53 @@ impl GuardianCosignerService {
         self.handle_http_request_with_headers(method, raw_path, body, &BTreeMap::new(), now_utc)
     }
 
+    /// Fast-path dispatcher for pure read-only GET routes so concurrent readers share an `RwLock`.
+    /// Returns `None` for mutating or non-listed routes so callers fall back to a write lock.
+    pub fn handle_read_only_http_request(
+        &self,
+        method: &str,
+        raw_path: &str,
+        headers: &BTreeMap<String, String>,
+        now_utc: i64,
+    ) -> Option<HttpResponse> {
+        if method != "GET" {
+            return None;
+        }
+        let (path_only, query_str) = match raw_path.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (raw_path, ""),
+        };
+        let path = path_only.strip_prefix("/api/guardian").unwrap_or(path_only);
+        match path {
+            "/health" | "/" => Some(HttpResponse::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "ok": true,
+                    "enrolled": self.state.enrolled.len(),
+                    "recovery_enrolled": self.state.recovery.len(),
+                    "revoked": self.state.revoked_npubs.len(),
+                    "handles": self.state.handles.len(),
+                    "role": format!("{:?}", self.role),
+                    "turn_enabled": self.turn_config.is_configured(),
+                    "zklogin_google_enabled": self.oidc_google_client_id.is_some(),
+                    "email_otp_enabled": self.smtp_config.is_configured(),
+                    "altcha_enabled": true,
+                }),
+            )),
+            "/auth/altcha/challenge" => Some(self.issue_altcha_challenge(now_utc)),
+            "/auth/admin-session/check" => Some(match self.require_admin(headers) {
+                Ok(()) => HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "admin_authenticated": true })),
+                Err(resp) => resp,
+            }),
+            "/handles/check" => Some(self.handle_check_handle(query_str)),
+            "/.well-known/nostr.json" => Some(self.handle_nip05_well_known(query_str)),
+            "/admin/users" => Some(self.handle_admin_list_users(headers)),
+            "/admin/reserved-handles" => Some(self.handle_admin_list_reserved(headers)),
+            _ => None,
+        }
+    }
+
     /// Header-aware HTTP dispatcher supporting BIP-340 PoP auth headers on `/ice-config`.
     pub fn handle_http_request_with_headers(
         &mut self,

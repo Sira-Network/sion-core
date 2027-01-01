@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
@@ -275,7 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = env::var("GUARDIAN_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8091".to_string());
     let data_dir = env::var("GUARDIAN_DATA_DIR").unwrap_or_else(|_| "/var/lib/sion-guardian".to_string());
     let trusted_proxies = Arc::new(load_trusted_proxy_ips());
-    let svc = Arc::new(Mutex::new(GuardianCosignerService::open(Path::new(&data_dir))?));
+    let svc = Arc::new(RwLock::new(GuardianCosignerService::open(Path::new(&data_dir))?));
     let limiter = Arc::new(Mutex::new(PerIpRateLimiter::default()));
 
     let listener = TcpListener::bind(&bind_addr).await?;
@@ -326,7 +326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ),
                     Err(_) => return to_async_resp(HttpResponse::err(400, "Bad Request", "invalid email-otp JSON")),
                 };
-                let issued = match svc_h.lock() {
+                let issued = match svc_h.write() {
                     Ok(mut guard) => {
                         if purpose_raw.trim().eq_ignore_ascii_case("signup") {
                             if let Err(resp) = guard.verify_altcha(&altcha_raw, req.now_utc) {
@@ -342,11 +342,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(v) => v,
                     Err(resp) => return to_async_resp(resp),
                 };
-                let send_res = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(
-                        guardian_cosigner::smtp_otp::send_smtp_otp_email(&smtp_cfg, &to_email, &code, purpose),
-                    )
-                });
+                // civic-async-http already executes handlers inside spawn_blocking.
+                let send_res = tokio::runtime::Handle::current().block_on(
+                    guardian_cosigner::smtp_otp::send_smtp_otp_email(&smtp_cfg, &to_email, &code, purpose),
+                );
                 return match send_res {
                     Ok(()) => to_async_resp(HttpResponse::json(
                         200,
@@ -361,7 +360,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(err) => to_async_resp(HttpResponse::err(502, "Bad Gateway", format!("Could not send email: {err}"))),
                 };
             }
-            let resp = match svc_h.lock() {
+            if req.method == "GET" {
+                if let Ok(guard) = svc_h.read() {
+                    if let Some(resp) = guard.handle_read_only_http_request(&req.method, &req.path, &btree_headers, req.now_utc) {
+                        return to_async_resp(resp);
+                    }
+                }
+            }
+            let resp = match svc_h.write() {
                 Ok(mut guard) => guard.handle_http_request_with_headers(
                     &req.method,
                     &req.path,

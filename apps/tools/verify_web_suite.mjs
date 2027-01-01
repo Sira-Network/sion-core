@@ -289,7 +289,7 @@ for (const lang of LANGUAGES) {
   const duressCallCount = (pwaAppSrc.match(/triggerDuressCleanup\(\);/g) || []).length;
   assert.ok(duressCallCount >= 2, `both duress wipe paths must invoke triggerDuressCleanup() (got ${duressCallCount})`);
   assert.ok(pwaAppSrc.includes('localStorage.removeItem("sion_age_tier_v1")'), "triggerDuressCleanup must clear sion_age_tier_v1");
-  assert.ok(swJs.includes("/wasm/civic_ffi_core_bg.wasm"), "sw.js must precache the WebAssembly engine");
+  assert.ok(swJs.includes("isImmutableAsset") && swJs.includes("wasm"), "sw.js must cache WebAssembly on demand as immutable asset");
   assert.ok(swJs.includes("/pwa_frontier.js"), "sw.js must precache pwa_frontier.js");
   assert.ok(swJs.includes('sion-outbox-sync'), "sw.js must handle sion-outbox-sync background sync");
   assert.ok(swJs.includes('"/api/"'), "sw.js must skip caching /api/ endpoints");
@@ -934,6 +934,10 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.ok(!pwaHtmlSrc.includes("bank or UPI"), "onboarding UI must not contain bank/UPI analogy");
   assert.ok(swSrc.includes('"/onboarding_v2.js"'), "sw.js must precache /onboarding_v2.js");
   assert.ok(swSrc.includes('"/altcha_solver.js"'), "sw.js must precache /altcha_solver.js");
+  assert.ok(swSrc.includes('"/altcha_worker.js"'), "sw.js must precache /altcha_worker.js");
+  assert.ok(swSrc.includes('"/i18n_core.js"'), "sw.js must precache /i18n_core.js");
+  assert.ok(!swSrc.includes('"/wasm/civic_ffi_core_bg.wasm"'), "sw.js must not eagerly precache 3MB WASM");
+  assert.ok(!swSrc.includes('"/vendor/jsqr.js"'), "sw.js must not eagerly precache jsQR");
   assert.equal(onb.HELP_ARTICLES.length, 6, "Help center must include all 6 plain-English articles");
 }
 
@@ -959,6 +963,8 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal(solved.number, secretNum, "ALTCHA solver must find exact secret number");
   assert.equal(solved.algorithm, "SHA-256");
   assert.equal(solved.challenge, challenge);
+  assert.equal(altchaMod.sha256HexSync("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sync SHA-256 must match NIST vector");
+  assert.equal(altchaMod.sha256HexSync(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sync SHA-256 empty vector");
 
   let badAlgRejected = false;
   try { await altchaMod.solveAltchaChallenge({ ...ch, algorithm: "MD5" }); } catch { badAlgRejected = true; }
@@ -1079,9 +1085,11 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=33'), "index.html must bump app.js?v=33");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=33'), "index.html must bump styles.css?v=33");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v33";'), "sw.js must bump CACHE_NAME to sion-web-v33");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=34'), "index.html must bump app.js?v=34");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=34'), "index.html must bump styles.css?v=34");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v34";'), "sw.js must bump CACHE_NAME to sion-web-v34");
+  assert.ok(appSrc.includes("scheduleRender("), "app.js must coalesce relay feed renders");
+  assert.ok(!appSrc.includes('import jsQR from "./vendor/jsqr.js"'), "app.js must lazy-load jsQR");
 }
 
 console.log("All Module 10 & SION Horizon assertions passed!");

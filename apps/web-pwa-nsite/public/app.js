@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, getLangMeta, t } from "./i18n.js";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=33";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=34";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=34";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   buildGroundIssueContent,
@@ -44,7 +44,14 @@ import {
   parseQrPayload,
   renderQrSvg,
 } from "./qr_codec.js";
-import jsQR from "./vendor/jsqr.js";
+
+let cachedJsQr = null;
+async function loadJsQr() {
+  if (cachedJsQr) return cachedJsQr;
+  const mod = await import("./vendor/jsqr.js?v=34");
+  cachedJsQr = mod.default || mod;
+  return cachedJsQr;
+}
 
 /**
  * Pure WebAuthn option builders compatible with 1Password, Bitwarden, Google Password Manager,
@@ -2401,6 +2408,15 @@ function mountBrowserUi() {
     saveJsonStorage("prefs", prefs);
     document.documentElement.lang = meta.code;
     document.documentElement.dir = meta.dir;
+    if (meta.code !== "en-IN") {
+      ensureLanguagePack(meta.code).then(() => {
+        if (prefs.lang === meta.code) applyLanguageStrings(meta);
+      });
+    }
+    applyLanguageStrings(meta);
+  }
+
+  function applyLanguageStrings(meta) {
 
     if ($("brand-title")) $("brand-title").textContent = t(meta.code, "appTitle");
     if ($("nav-feed")) $("nav-feed").textContent = t(meta.code, "navFeed");
@@ -2687,6 +2703,34 @@ function mountBrowserUi() {
     }
   }
 
+  let renderRafId = null;
+  let dirtySocial = false;
+  let dirtyExplore = false;
+  let dirtyFocused = false;
+  function scheduleRender({ social = false, explore = false, focused = false } = {}) {
+    if (social) dirtySocial = true;
+    if (explore) dirtyExplore = true;
+    if (focused) dirtyFocused = true;
+    if (renderRafId !== null) return;
+    const run = () => {
+      renderRafId = null;
+      const doSocial = dirtySocial;
+      const doExplore = dirtyExplore;
+      const doFocused = dirtyFocused;
+      dirtySocial = false;
+      dirtyExplore = false;
+      dirtyFocused = false;
+      if (doFocused) renderFocusedPost();
+      if (doSocial) renderSocialFeed();
+      if (doExplore) renderExploreFeed();
+    };
+    if (typeof requestAnimationFrame === "function") {
+      renderRafId = requestAnimationFrame(run);
+    } else {
+      renderRafId = setTimeout(run, 16);
+    }
+  }
+
   function bufferPendingPostAction(targetId, ev) {
     if (!isValidNostrEventId(targetId)) return;
     let list = pendingPostActions.get(targetId);
@@ -2725,9 +2769,11 @@ function mountBrowserUi() {
           if (code === "support") post.likes = counts.support;
           changed = true;
           if (!skipRender) {
-            if (targetId === activeDeepLinkPostId) renderFocusedPost();
-            renderSocialFeed();
-            renderExploreFeed();
+            scheduleRender({
+              focused: targetId === activeDeepLinkPostId,
+              social: true,
+              explore: true,
+            });
           }
         }
         return changed;
@@ -2760,9 +2806,11 @@ function mountBrowserUi() {
           setBoundedMap(reactionEventMeta, ev.id, { type: "repost", postId: targetId, pubkey: ev.pubkey });
           post.reposts = (Number(post.reposts) || 0) + 1;
           if (!skipRender) {
-            if (targetId === activeDeepLinkPostId) renderFocusedPost();
-            renderSocialFeed();
-            renderExploreFeed();
+            scheduleRender({
+              focused: targetId === activeDeepLinkPostId,
+              social: true,
+              explore: true,
+            });
           }
           return true;
         }
@@ -2797,9 +2845,7 @@ function mountBrowserUi() {
           }
         }
         if (updated) {
-          renderFocusedPost();
-          renderSocialFeed();
-          renderExploreFeed();
+          scheduleRender({ focused: true, social: true, explore: true });
         }
       } catch {}
       return;
@@ -2826,8 +2872,8 @@ function mountBrowserUi() {
         const rAuthor = authorProfiles.get(ev.pubkey)?.name || parseTagValue(ev.tags, "author") || "Neighbor " + ev.pubkey.slice(0, 5);
         replyStore[key].push({ id: ev.id, pubkey: ev.pubkey, author: rAuthor, text: String(ev.content || "").slice(0, 240) });
         saveJsonStorage("replies", replyStore);
-        if (key === activeDeepLinkPostId) renderFocusedPost();
-        renderSocialFeed();
+        if (key === activeDeepLinkPostId) scheduleRender({ focused: true, social: true });
+        else scheduleRender({ social: true });
         return;
       }
       if (socialPosts.some((p) => p.id === ev.id)) return;
@@ -2875,11 +2921,11 @@ function mountBrowserUi() {
         });
         renderStories();
       }
-      if (ev.id === activeDeepLinkPostId) {
-        renderFocusedPost();
-      }
-      renderSocialFeed();
-      renderExploreFeed();
+      scheduleRender({
+        focused: ev.id === activeDeepLinkPostId,
+        social: true,
+        explore: true,
+      });
       return;
     }
 
@@ -3035,9 +3081,7 @@ function mountBrowserUi() {
       }
       if (repliesChanged) saveJsonStorage("replies", replyStore);
       if (changed) {
-        renderFocusedPost();
-        renderSocialFeed();
-        renderExploreFeed();
+        scheduleRender({ focused: true, social: true, explore: true });
       }
       return;
     }
@@ -3214,6 +3258,17 @@ function mountBrowserUi() {
     const b = $("guardian-status-badge");
     if (!b) return;
     b.textContent = guardianEnrolled ? t(prefs.lang || "en-IN", "guardianActiveBadge") : "Local PIN vault";
+  }
+
+  let engineBootPromise = null;
+  function ensureEngineBooted() {
+    if (engine) return Promise.resolve(engine);
+    if (!engineBootPromise) {
+      engineBootPromise = bootEngine().finally(() => {
+        if (!engine) engineBootPromise = null;
+      });
+    }
+    return engineBootPromise;
   }
 
   async function bootEngine() {
@@ -6006,10 +6061,11 @@ function mountBrowserUi() {
       return true;
     };
 
-    const decodeCanvasWithJsQr = (canvas) => {
+    const decodeCanvasWithJsQr = async (canvas) => {
       try {
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         if (!ctx || canvas.width < 16 || canvas.height < 16) return "";
+        const jsQR = await loadJsQr();
         const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
         const found = jsQR(img.data, img.width, img.height, { inversionAttempts: "attemptBoth" });
         return found && found.data ? found.data : "";
@@ -6062,7 +6118,7 @@ function mountBrowserUi() {
               const ctx = canvas.getContext("2d", { willReadFrequently: true });
               if (ctx) {
                 ctx.drawImage(vid, 0, 0, vw, vh);
-                const val = decodeCanvasWithJsQr(canvas);
+                const val = await decodeCanvasWithJsQr(canvas);
                 if (val && handleScannedQrText(val)) return;
               }
             }
@@ -6108,7 +6164,7 @@ function mountBrowserUi() {
         const ctx = canvas.getContext("2d", { willReadFrequently: true });
         ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
         bmp.close?.();
-        const val = decodeCanvasWithJsQr(canvas);
+        const val = await decodeCanvasWithJsQr(canvas);
         if (!val) {
           if ($("qr-scan-status")) $("qr-scan-status").textContent = "No QR code found in that image — try a sharper screenshot.";
           return;
@@ -6706,7 +6762,13 @@ function mountBrowserUi() {
     }
   }
   if (!hasLockVault) relay.connect();
-  bootEngine();
+  if (hasLockVault) {
+    ensureEngineBooted();
+  } else if (typeof requestIdleCallback === "function") {
+    requestIdleCallback(() => ensureEngineBooted(), { timeout: 1200 });
+  } else {
+    setTimeout(() => ensureEngineBooted(), 400);
+  }
 }
 
 mountBrowserUi();
