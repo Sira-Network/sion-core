@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0f1115" />
   <title>SION</title>
-  <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="stylesheet" href="styles.css?v=41" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/styles.css?v=42" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -255,6 +255,8 @@
               <button type="button" id="btn-social-photo" class="media-pill-btn">Add Photo</button>
               <input id="social-photo-input" type="file" accept="image/*" hidden />
               <button type="button" id="btn-social-voice" class="media-pill-btn">Record Voice (15s)</button>
+              <button type="button" id="btn-social-file" class="media-pill-btn">Video / PDF</button>
+              <input id="social-file-input" type="file" accept="video/mp4,video/webm,audio/ogg,audio/mp4,application/pdf" hidden />
             </div>
             <button type="submit" id="btn-social-submit" class="btn-horizon-primary">Post</button>
           </div>
@@ -1474,9 +1476,9 @@
 
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="app.js?v=41"></script>
-  <script src="trust_config.js" defer></script>
-  <script src="pwa_frontier.js" defer></script>
-  <script src="unified_wave15.js" defer></script>
+  <script type="module" src="/app.js?v=42"></script>
+  <script src="/trust_config.js" defer></script>
+  <script src="/pwa_frontier.js" defer></script>
+  <script src="/unified_wave15.js" defer></script>
 </body>
 </html>

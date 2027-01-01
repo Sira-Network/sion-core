@@ -92,6 +92,20 @@ export interface SocialReplyDto {
   created_at_utc: number;
 }
 
+export interface MediaAttachmentDto {
+  kind: "image" | "audio" | "video" | "pdf";
+  url: string;
+  mimeType: string;
+  sha256: string;
+  width?: number | null;
+  height?: number | null;
+  sizeBytes?: number | null;
+  filename?: string;
+  alt?: string;
+  thumbDataUrl?: string | null;
+  hlsUrl?: string | null;
+}
+
 export interface SocialPostDto {
   post_id: string;
   author_pubkey_hex: string;
@@ -104,6 +118,7 @@ export interface SocialPostDto {
   liked_by_me: boolean;
   shares: number;
   replies: SocialReplyDto[];
+  mediaAttachments?: MediaAttachmentDto[];
   created_at_utc: number;
 }
 

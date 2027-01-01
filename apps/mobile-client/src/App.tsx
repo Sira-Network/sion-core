@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { NativeModules, Platform, Pressable, StyleSheet, Text, TurboModuleRegistry, View } from "react-native";
+import { Linking, NativeModules, Platform, Pressable, StyleSheet, Text, TurboModuleRegistry, View } from "react-native";
 import { utf8ToBase64 } from "./utils/base64";
 import { CivicMobileClient, InMemoryCivicCoreBridge } from "./bridge/CivicMobileClient";
 import {
@@ -21,11 +21,13 @@ import { SocialFeedScreen } from "./screens/SocialFeedScreen";
 import { VoiceAndPhotoIntakeScreen } from "./screens/VoiceAndPhotoIntakeScreen";
 import { WardAccountabilityScreen } from "./screens/WardAccountabilityScreen";
 import { CivicAppController, CivicAppState } from "./state/CivicAppController";
+import { isSafeSameOriginBlossomUrl, parsePostDeepLink } from "./utils/mediaImeta";
 
 export interface CivicAppProps {
   nativeBridge?: NativeCivicCoreModule;
   initialWardId?: string;
   initialGeohash7?: string;
+  originUrl?: string;
 }
 
 interface RawKotlinCivicModule {
@@ -89,6 +91,7 @@ export const CivicMobileApp: React.FC<CivicAppProps> = ({
   nativeBridge,
   initialWardId = "IN-KA-BLR-W148",
   initialGeohash7 = "tdr1v9q",
+  originUrl = "https://sionhub.com",
 }) => {
   const [controller] = useState(() => {
     const turboMod =
@@ -110,12 +113,50 @@ export const CivicMobileApp: React.FC<CivicAppProps> = ({
   const [appState, setAppState] = useState<CivicAppState>(() => controller.getState());
   const [showPinLock, setShowPinLock] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [focusedPostId, setFocusedPostId] = useState<string | null>(null);
 
   useEffect(() => {
     const unsub = controller.subscribe(setAppState);
     void controller.boot().catch(() => setActionError("Unable to initialize local engine."));
     return unsub;
   }, [controller]);
+
+  useEffect(() => {
+    const handleDeepLink = (rawUrl: string | null | undefined) => {
+      if (!rawUrl) return;
+      const hashIdx = rawUrl.indexOf("#");
+      const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : "";
+      const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+      const qIdx = beforeHash.indexOf("?");
+      const search = qIdx >= 0 ? beforeHash.slice(qIdx) : "";
+      const parsed = parsePostDeepLink(search, hash);
+      if (parsed.valid && parsed.postId) {
+        setFocusedPostId(parsed.postId);
+        controller.setTab("SOCIAL_FEED");
+      }
+    };
+    if (typeof Linking?.getInitialURL === "function") {
+      void Linking.getInitialURL().then(handleDeepLink).catch(() => {});
+    }
+    const sub = typeof Linking?.addEventListener === "function"
+      ? Linking.addEventListener("url", (ev) => handleDeepLink(ev?.url))
+      : null;
+    return () => {
+      sub?.remove?.();
+    };
+  }, [controller]);
+
+  const openVerifiedBlossomUrl = (rawUrl: string) => {
+    const safe = isSafeSameOriginBlossomUrl(rawUrl, originUrl);
+    if (!safe) {
+      setActionError("Blocked unsafe or external media URL.");
+      return;
+    }
+    const target = `${originUrl.replace(/\/+$/, "")}${safe.url}`;
+    if (typeof Linking?.openURL === "function") {
+      void Linking.openURL(target).catch(() => setActionError("Could not open media viewer."));
+    }
+  };
 
   const runAction = (fn: () => unknown | Promise<unknown>) => {
     setActionError(null);
@@ -229,6 +270,24 @@ export const CivicMobileApp: React.FC<CivicAppProps> = ({
             sortMode={appState.feedSortMode}
             posts={controller.getSortedSocialPosts()}
             followingPubkeys={appState.followingPubkeys}
+            originUrl={originUrl}
+            focusedPostId={focusedPostId}
+            isSignedIn={appState.vaultMode === "PRIMARY_CITIZEN"}
+            onRequireSignIn={() => setShowPinLock(true)}
+            onClearFocus={() => setFocusedPostId(null)}
+            onAttachMedia={(kind) => {
+              if (kind === "image" || kind === "audio") {
+                controller.setTab("REPORT_HAZARD");
+              } else {
+                setActionError(`Use the verified ${kind.toUpperCase()} uploader to queue media for safety review.`);
+              }
+            }}
+            onPlayMedia={(att) => openVerifiedBlossomUrl(att.hlsUrl || att.url)}
+            onOpenPdfInline={(att) => {
+              const safe = isSafeSameOriginBlossomUrl(att.url, originUrl);
+              if (!safe) setActionError("Blocked unsafe PDF URL.");
+            }}
+            onDownloadMedia={(att) => openVerifiedBlossomUrl(att.url)}
             onChangeRole={(role) => runAction(() => controller.setActiveWard(appState.wardId, appState.geohash7, role))}
             onChangeSort={(mode) => runAction(() => controller.setFeedSortMode(mode))}
             onPublishPost={(text) => runAction(() => controller.publishSocialPost({ text }))}

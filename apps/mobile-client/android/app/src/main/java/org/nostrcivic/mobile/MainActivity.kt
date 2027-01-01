@@ -400,6 +400,8 @@ class MainActivity : FragmentActivity() {
         val diskTierLabel = readDiskTierLabel()
         val biometricAvailable = isBiometricAvailable()
 
+        intent?.dataString?.let { controller.openDeepLinkUri(it) }
+
         setContent {
             HorizonApp(
                 controller = controller,
@@ -581,6 +583,14 @@ class MainActivity : FragmentActivity() {
         activeRecorder = null
         activeAudioFile?.delete()
         activeAudioFile = null
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (::controller.isInitialized) {
+            intent.dataString?.let { controller.openDeepLinkUri(it) }
+        }
     }
 
     override fun onStart() {

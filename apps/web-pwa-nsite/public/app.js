@@ -4,13 +4,17 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=41";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=41";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=42";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=42";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
+  SAFE_BLOSSOM_MIMES,
   buildGroundIssueContent,
   generateSecretKeyHex,
   getPublicKeyHex,
+  isSafeSameOriginBlossomUrl,
+  parseImetaTags,
+  sanitizeAttachmentFilename,
   sanitizeMediaDataUrl,
   sha256Bytes,
   sha256Hex,
@@ -18,6 +22,12 @@ import {
   signNip01Event,
   verifyNip01Event,
 } from "./nostr_crypto.js";
+export {
+  SAFE_BLOSSOM_MIMES,
+  isSafeSameOriginBlossomUrl,
+  parseImetaTags,
+  sanitizeAttachmentFilename,
+};
 import {
   MAX_CUSTOM_RELAYS,
   OpfsChunkStore,
@@ -1137,8 +1147,9 @@ function mountBrowserUi() {
   let recordingStopTimer = null;
   let recordingStartedMs = 0;
 
+  const localQuarantinedPreviews = new Map(); // sha256 -> safe image dataUrl (author-only, NEVER published to relays)
   const draftMedia = {
-    social: { imageDataUrl: "", imageSha: "", audioDataUrl: "" },
+    social: { imageDataUrl: "", imageSha: "", audioDataUrl: "", extraAttachments: [] },
     civic: { imageDataUrl: "", imageSha: "", audioDataUrl: "" },
   };
 
@@ -1748,6 +1759,11 @@ function mountBrowserUi() {
     const parts = [];
     if (draft.imageDataUrl) parts.push(t(lang, "photoReady"));
     if (draft.audioDataUrl) parts.push(t(lang, "voiceReady"));
+    if (Array.isArray(draft.extraAttachments)) {
+      for (const att of draft.extraAttachments) {
+        parts.push(att.filename || att.kind.toUpperCase());
+      }
+    }
     if (parts.length === 0) {
       row.hidden = true;
       pill.textContent = "";
@@ -1926,6 +1942,192 @@ function mountBrowserUi() {
     }
   }
 
+  function formatAttachmentBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${Math.round(n)} B`;
+  }
+
+  function buildMediaAttachmentNode(att) {
+    const safe = isSafeSameOriginBlossomUrl(att?.url || "", location.origin);
+    if (!safe || !SAFE_BLOSSOM_MIMES.has(String(att?.mimeType || "").toLowerCase())) return null;
+    const url = safe.url;
+    const sha = /^[0-9a-f]{64}$/.test(att.sha256 || "") ? att.sha256 : safe.sha256;
+    const sizeLabel = formatAttachmentBytes(att.sizeBytes);
+    const fname = sanitizeAttachmentFilename(att.filename || "", att.kind === "pdf" ? "document.pdf" : "media");
+
+    if (att.kind === "image") {
+      const fig = document.createElement("figure");
+      fig.className = "post-media-figure";
+      const img = document.createElement("img");
+      img.className = "post-media-img";
+      img.src = url;
+      img.alt = String(att.alt || fname || "Attached image").slice(0, 280);
+      img.loading = "lazy";
+      img.decoding = "async";
+      if (att.width && att.height) {
+        img.width = att.width;
+        img.height = att.height;
+      }
+      const cleanThumb = att.thumbDataUrl ? sanitizeMediaDataUrl(att.thumbDataUrl, "image") : null;
+      if (cleanThumb) {
+        img.style.backgroundImage = `url("${cleanThumb}")`;
+        img.style.backgroundSize = "cover";
+        img.addEventListener("load", () => { img.style.backgroundImage = ""; }, { once: true });
+      }
+      const fallbackImg = att.fallbackDataUrl ? sanitizeMediaDataUrl(att.fallbackDataUrl, "image") : null;
+      if (fallbackImg) {
+        img.addEventListener("error", () => {
+          if (img.dataset.fallbackApplied === "1") return;
+          img.dataset.fallbackApplied = "1";
+          img.src = fallbackImg;
+        }, { once: true });
+      }
+      fig.appendChild(img);
+      if (att.alt) {
+        const cap = document.createElement("figcaption");
+        cap.className = "post-media-caption";
+        cap.textContent = String(att.alt).slice(0, 180);
+        fig.appendChild(cap);
+      }
+      return fig;
+    }
+
+    if (att.kind === "audio") {
+      const wrap = document.createElement("div");
+      wrap.className = "post-media-audio-card";
+      const audio = document.createElement("audio");
+      audio.className = "post-audio";
+      audio.controls = true;
+      audio.preload = "metadata";
+      audio.src = url;
+      const meta = document.createElement("div");
+      meta.className = "post-media-meta";
+      const lbl = document.createElement("span");
+      lbl.textContent = [fname, att.mimeType, sizeLabel].filter(Boolean).join(" · ");
+      meta.appendChild(lbl);
+      if (sha) {
+        const badge = document.createElement("span");
+        badge.className = "post-media-sha";
+        badge.textContent = `SHA-256 ${sha.slice(0, 12)}…`;
+        meta.appendChild(badge);
+      }
+      wrap.append(audio, meta);
+      return wrap;
+    }
+
+    if (att.kind === "video") {
+      const wrap = document.createElement("div");
+      wrap.className = "post-media-video-card";
+      const video = document.createElement("video");
+      video.className = "post-media-video";
+      video.controls = true;
+      video.playsInline = true;
+      video.preload = "metadata";
+      const isHls = safe.isHls || att.mimeType === "application/vnd.apple.mpegurl";
+      const canPlayHls = Boolean(video.canPlayType?.("application/vnd.apple.mpegurl"));
+      const hlsSafe = att.hlsUrl ? isSafeSameOriginBlossomUrl(att.hlsUrl, location.origin) : null;
+      if (hlsSafe && canPlayHls) {
+        video.src = hlsSafe.url;
+        wrap.appendChild(video);
+      } else if (!isHls || canPlayHls) {
+        video.src = (isHls && hlsSafe) ? hlsSafe.url : url;
+        wrap.appendChild(video);
+      } else {
+        const note = document.createElement("p");
+        note.className = "micro-muted";
+        note.textContent = "Adaptive HLS video — open directly in a compatible player if inline playback is unavailable.";
+        wrap.appendChild(note);
+      }
+      const meta = document.createElement("div");
+      meta.className = "post-media-meta";
+      const lbl = document.createElement("span");
+      lbl.textContent = [fname, att.width && att.height ? `${att.width}×${att.height}` : "", sizeLabel].filter(Boolean).join(" · ");
+      const dl = document.createElement("a");
+      dl.className = "btn-back-pill btn-compact";
+      dl.href = url;
+      dl.target = "_blank";
+      dl.rel = "noopener noreferrer";
+      dl.download = fname;
+      dl.textContent = "Open Video";
+      meta.append(lbl, dl);
+      wrap.appendChild(meta);
+      return wrap;
+    }
+
+    if (att.kind === "pdf") {
+      const wrap = document.createElement("div");
+      wrap.className = "post-media-pdf-card";
+      if (sha) wrap.dataset.sha256 = sha;
+
+      const head = document.createElement("div");
+      head.className = "post-pdf-header";
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "post-pdf-title-wrap";
+      const nameEl = document.createElement("strong");
+      nameEl.className = "post-pdf-filename";
+      nameEl.textContent = `PDF · ${fname}`;
+      const subEl = document.createElement("span");
+      subEl.className = "micro-muted";
+      subEl.textContent = [sizeLabel || "Document", att.alt || ""].filter(Boolean).join(" · ");
+      titleWrap.append(nameEl, subEl);
+
+      const actions = document.createElement("div");
+      actions.className = "post-pdf-actions";
+      const previewBtn = document.createElement("button");
+      previewBtn.type = "button";
+      previewBtn.className = "btn-secondary-sm";
+      previewBtn.setAttribute("aria-expanded", "false");
+      previewBtn.textContent = "Preview PDF";
+      const dl = document.createElement("a");
+      dl.className = "btn-back-pill btn-compact";
+      dl.href = url;
+      dl.target = "_blank";
+      dl.rel = "noopener noreferrer";
+      dl.download = fname;
+      dl.textContent = "Open / Download PDF";
+      actions.append(previewBtn, dl);
+      head.append(titleWrap, actions);
+
+      const frameHost = document.createElement("div");
+      frameHost.hidden = true;
+      previewBtn.addEventListener("click", () => {
+        const isOpen = previewBtn.getAttribute("aria-expanded") === "true";
+        if (isOpen) {
+          frameHost.textContent = "";
+          frameHost.hidden = true;
+          previewBtn.setAttribute("aria-expanded", "false");
+          previewBtn.textContent = "Preview PDF";
+        } else {
+          frameHost.textContent = "";
+          const iframe = document.createElement("iframe");
+          iframe.className = "post-pdf-iframe";
+          iframe.src = `${url}#toolbar=1&navpanes=0`;
+          iframe.title = `PDF preview: ${fname}`;
+          iframe.loading = "lazy";
+          frameHost.appendChild(iframe);
+          frameHost.hidden = false;
+          previewBtn.setAttribute("aria-expanded", "true");
+          previewBtn.textContent = "Hide Preview";
+        }
+      });
+
+      const meta = document.createElement("div");
+      meta.className = "post-media-meta";
+      if (sha) {
+        const badge = document.createElement("span");
+        badge.className = "post-media-sha";
+        badge.textContent = `SHA-256: ${sha.slice(0, 12)}…`;
+        meta.appendChild(badge);
+      }
+      wrap.append(head, frameHost, meta);
+      return wrap;
+    }
+    return null;
+  }
+
   function buildSocialPostCard(post, options = {}) {
     const lang = prefs.lang || "en-IN";
     const card = document.createElement("article");
@@ -1999,7 +2201,20 @@ function mountBrowserUi() {
       card.appendChild(p);
     }
 
-    const cleanImg = sanitizeMediaDataUrl(post.imageDataUrl, "image");
+    const rawImgFallback = sanitizeMediaDataUrl(post.imageDataUrl, "image");
+    const mediaList = Array.isArray(post.mediaAttachments) ? post.mediaAttachments : [];
+    const hasRealBlossomImg = mediaList.some((m) => m && m.kind === "image" && !m.fromLegacyX);
+    const hasBlossomAud = mediaList.some((m) => m && m.kind === "audio");
+    for (const att of mediaList) {
+      if (att && att.kind === "image" && att.fromLegacyX && rawImgFallback) continue;
+      const enriched = att && att.kind === "image" && rawImgFallback
+        ? { ...att, fallbackDataUrl: rawImgFallback }
+        : att;
+      const node = buildMediaAttachmentNode(enriched);
+      if (node) card.appendChild(node);
+    }
+
+    const cleanImg = hasRealBlossomImg ? null : rawImgFallback;
     if (cleanImg) {
       const img = document.createElement("img");
       img.className = "post-media-img";
@@ -2008,7 +2223,31 @@ function mountBrowserUi() {
       card.appendChild(img);
     }
 
-    const cleanAudio = sanitizeMediaDataUrl(post.audioDataUrl, "audio");
+    const qMedia = Array.isArray(post.quarantinedMedia) ? post.quarantinedMedia : [];
+    for (const qm of qMedia) {
+      const localPrev = post.pubkey === profile.pubkeyHex && qm?.sha256 ? localQuarantinedPreviews.get(qm.sha256) : null;
+      const safePrev = localPrev ? sanitizeMediaDataUrl(localPrev, "image") : null;
+      if (safePrev) {
+        const fig = document.createElement("figure");
+        fig.className = "post-media-figure";
+        const img = document.createElement("img");
+        img.className = "post-media-img";
+        img.alt = "Your photo pending safety review";
+        img.src = safePrev;
+        const cap = document.createElement("figcaption");
+        cap.className = "post-media-caption";
+        cap.textContent = "Only visible to you · Queued for safety review";
+        fig.append(img, cap);
+        card.appendChild(fig);
+        continue;
+      }
+      const note = document.createElement("p");
+      note.className = "micro-muted";
+      note.textContent = `Queued for safety review: ${sanitizeAttachmentFilename(qm?.filename || "attachment")}`;
+      card.appendChild(note);
+    }
+
+    const cleanAudio = hasBlossomAud ? null : sanitizeMediaDataUrl(post.audioDataUrl, "audio");
     if (cleanAudio) {
       const audio = document.createElement("audio");
       audio.className = "post-audio";
@@ -3151,6 +3390,15 @@ function mountBrowserUi() {
       const locMeta = rawWardTag ? findLocationByWardId(rawWardTag) : null;
       const imageDataUrl = sanitizeMediaDataUrl(parseTagValue(ev.tags, "image"), "image");
       const audioDataUrl = sanitizeMediaDataUrl(parseTagValue(ev.tags, "audio"), "audio");
+      const mediaAttachments = parseImetaTags(ev.tags, { origin: location.origin });
+      const quarantinedMedia = (Array.isArray(ev.tags) ? ev.tags : [])
+        .filter((tg) => Array.isArray(tg) && tg[0] === "quarantined-media" && typeof tg[1] === "string" && /^[0-9a-f]{64}$/.test(tg[1]))
+        .slice(0, 4)
+        .map((tg) => ({
+          sha256: tg[1],
+          mimeType: String(tg[2] || ""),
+          filename: sanitizeAttachmentFilename(tg[3] || "attachment"),
+        }));
       const post = {
         id: ev.id,
         pubkey: ev.pubkey,
@@ -3163,7 +3411,9 @@ function mountBrowserUi() {
         likes: 0,
         reposts: 0,
         imageDataUrl,
+        quarantinedMedia,
         audioDataUrl,
+        mediaAttachments,
         isAiGenerated: (ev.tags || []).some((tg) => tg[0] === "sgi" && tg[1] === "ai-generated"),
       };
       socialPosts.unshift(post);
@@ -3186,6 +3436,7 @@ function mountBrowserUi() {
           time: "Just now",
           text: post.text || "Voice / Photo update",
           imageDataUrl,
+        quarantinedMedia,
           audioDataUrl,
         });
         renderStories();
@@ -4292,8 +4543,68 @@ function mountBrowserUi() {
     if (!requireSignedIn("Sign in or create an account to attach media or post.")) return;
     toggleVoiceCapture("social");
   });
+  $("btn-social-file")?.addEventListener("click", () => {
+    if (!requireSignedIn("Sign in or create an account to attach video or PDF files.")) return;
+    $("social-file-input")?.click();
+  });
+  $("social-file-input")?.addEventListener("change", async (e) => {
+    if (!requireSignedIn("Sign in or create an account to attach video or PDF files.")) { e.target.value = ""; return; }
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const allowedTypes = new Set(["video/mp4", "video/webm", "application/pdf", "audio/ogg", "audio/mp4"]);
+    const extMimeMap = {
+      ".mp4": "video/mp4",
+      ".m4a": "audio/mp4",
+      ".webm": "video/webm",
+      ".ogg": "audio/ogg",
+      ".pdf": "application/pdf",
+    };
+    const lowerName = String(file.name || "").toLowerCase();
+    const extMatch = Object.keys(extMimeMap).find((ext) => lowerName.endsWith(ext));
+    const effectiveMime = allowedTypes.has(file.type) ? file.type : (extMatch ? extMimeMap[extMatch] : "");
+    if (!effectiveMime) {
+      showToast("Only MP4, WebM, OGG, M4A, or PDF files are supported");
+      return;
+    }
+    if (file.size <= 0 || file.size > 12 * 1024 * 1024) {
+      showToast("File must be between 1 byte and 12 MB");
+      return;
+    }
+    if (!Array.isArray(draftMedia.social.extraAttachments)) draftMedia.social.extraAttachments = [];
+    if (draftMedia.social.extraAttachments.length >= 3) {
+      showToast("Maximum 3 extra attachments per post");
+      return;
+    }
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const okMagic = (
+      (effectiveMime === "application/pdf" && buf.length >= 5 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46 && buf[4] === 0x2d) ||
+      (effectiveMime === "video/webm" && buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) ||
+      (effectiveMime === "audio/ogg" && buf.length >= 4 && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) ||
+      ((effectiveMime === "video/mp4" || effectiveMime === "audio/mp4") && buf.length >= 12 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70)
+    );
+    if (!okMagic) {
+      showToast("File contents do not match the selected media format");
+      return;
+    }
+    const sha256 = await sha256HexAsync(buf);
+    const attKind = effectiveMime === "application/pdf"
+      ? "pdf"
+      : (effectiveMime.startsWith("audio/") ? "audio" : "video");
+    const defaultName = attKind === "pdf" ? "document.pdf" : (attKind === "audio" ? "audio.ogg" : "video.mp4");
+    draftMedia.social.extraAttachments.push({
+      kind: attKind,
+      mimeType: effectiveMime,
+      filename: sanitizeAttachmentFilename(file.name, defaultName),
+      sizeBytes: file.size,
+      sha256,
+      bytes: buf,
+    });
+    updateAttachmentRow("social");
+    showToast("Attachment ready — will be checked on post");
+  });
   $("btn-social-clear-attach")?.addEventListener("click", () => {
-    draftMedia.social = { imageDataUrl: "", imageSha: "", audioDataUrl: "" };
+    draftMedia.social = { imageDataUrl: "", imageSha: "", audioDataUrl: "", extraAttachments: [] };
     updateAttachmentRow("social");
   });
 
@@ -4345,7 +4656,8 @@ function mountBrowserUi() {
     if (!requireSignedIn("Sign in or create an account to share a post.")) return;
     const text = $("social-text")?.value.trim() || "";
     const dm = draftMedia.social;
-    if (!text && !dm.imageDataUrl && !dm.audioDataUrl) return;
+    const extras = Array.isArray(dm.extraAttachments) ? dm.extraAttachments : [];
+    if (!text && !dm.imageDataUrl && !dm.audioDataUrl && extras.length === 0) return;
 
     const wardRec = getSelectedWardRecord();
     const tags = [
@@ -4368,10 +4680,66 @@ function mountBrowserUi() {
           return;
         }
         const upBody = await upRes.json();
-        if (upBody?.sha256_hex) tags.push(["x", String(upBody.sha256_hex)]);
+        const isQuarantined = upBody?.quarantined !== false;
+        if (upBody?.sha256_hex && /^[0-9a-f]{64}$/.test(String(upBody.sha256_hex))) {
+          const shaHex = String(upBody.sha256_hex);
+          if (isQuarantined) {
+            // SECURITY: NEVER publish unreviewed image bytes or ["x", shaHex] to the public relay while quarantined.
+            if (localQuarantinedPreviews.size >= 32) {
+              localQuarantinedPreviews.delete(localQuarantinedPreviews.keys().next().value);
+            }
+            localQuarantinedPreviews.set(shaHex, dm.imageDataUrl);
+            tags.push(["quarantined-media", shaHex, "image/webp", "photo.webp"]);
+          } else {
+            tags.push(["x", shaHex]);
+            const promotedMime = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(String(upBody?.mime_type || ""))
+              ? String(upBody.mime_type)
+              : "image/png";
+            tags.push(["imeta", `url /api/cdn/blossom/${shaHex}`, `m ${promotedMime}`, `x ${shaHex}`, "alt Neighborhood photo"]);
+          }
+        }
         showToast("Photo queued for safety review before showing publicly");
       } catch {
         showToast("Photo upload needs a secure connection");
+        return;
+      }
+    }
+    for (const att of extras) {
+      try {
+        const chunks = [];
+        for (let off = 0; off < att.bytes.length; off += 0x8000) {
+          chunks.push(String.fromCharCode(...att.bytes.subarray(off, off + 0x8000)));
+        }
+        const b64 = btoa(chunks.join(""));
+        const upRes = await fetch("/api/compliance/v1/media/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            media_base64: b64,
+            mime_type: att.mimeType,
+            filename: att.filename,
+            ai_declared: Boolean($("social-ai-flag")?.checked),
+          }),
+        });
+        if (!upRes.ok) {
+          showToast(`${att.filename} could not be uploaded for safety check`);
+          return;
+        }
+        const upBody = await upRes.json();
+        const shaHex = /^[0-9a-f]{64}$/.test(String(upBody?.sha256_hex || "")) ? String(upBody.sha256_hex) : att.sha256;
+        if (upBody?.quarantined === false) {
+          tags.push(["x", shaHex]);
+          const promotedMime = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(String(upBody?.mime_type || ""))
+            ? String(upBody.mime_type)
+            : att.mimeType;
+          tags.push(["imeta", `url /api/cdn/blossom/${shaHex}`, `m ${promotedMime}`, `x ${shaHex}`, `size ${att.sizeBytes}`, `filename ${att.filename}`]);
+        } else {
+          // Do NOT push ["x", shaHex] while quarantined — it triggers legacy image fallback (404 <img>).
+          tags.push(["quarantined-media", shaHex, att.mimeType, att.filename]);
+          showToast(`${att.filename} queued for safety review before public display`);
+        }
+      } catch {
+        showToast(`${att.filename} upload needs a secure connection`);
         return;
       }
     }
@@ -4387,7 +4755,7 @@ function mountBrowserUi() {
     ingestNostrEvent(ev);
     $("social-text").value = "";
     if ($("social-ai-flag")) $("social-ai-flag").checked = false;
-    draftMedia.social = { imageDataUrl: "", imageSha: "", audioDataUrl: "" };
+    draftMedia.social = { imageDataUrl: "", imageSha: "", audioDataUrl: "", extraAttachments: [] };
     updateAttachmentRow("social");
     if ($("social-composer-form")) $("social-composer-form").hidden = true;
     await relay.publish(ev);

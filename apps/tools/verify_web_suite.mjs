@@ -893,9 +893,9 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   const spkiBytes = Buffer.from(keyMatch[1], "base64");
   assert.equal(spkiBytes.length, 44, "Ed25519 SPKI DER key must be 44 bytes");
   await globalThis.crypto.subtle.importKey("spki", spkiBytes, { name: "Ed25519" }, false, ["verify"]);
-  const idxTrust = pwaHtmlSrc.indexOf('src="trust_config.js"');
-  const idxFrontier = pwaHtmlSrc.indexOf('src="pwa_frontier.js"');
-  assert.ok(idxTrust > 0 && idxFrontier > idxTrust, "index.html must load trust_config.js before pwa_frontier.js");
+  const idxTrust = pwaHtmlSrc.indexOf('src="/trust_config.js"');
+  const idxFrontier = pwaHtmlSrc.indexOf('src="/pwa_frontier.js"');
+  assert.ok(idxTrust > 0 && idxFrontier > idxTrust, "index.html must load /trust_config.js before /pwa_frontier.js");
   assert.ok(swSrc.includes('"/trust_config.js"'), "sw.js must precache /trust_config.js");
 }
 
@@ -1085,9 +1085,45 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=41'), "index.html must bump app.js?v=41");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=41'), "index.html must bump styles.css?v=41");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v41";'), "sw.js must bump CACHE_NAME to sion-web-v41");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=42'), "index.html must bump app.js?v=42");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=42'), "index.html must bump styles.css?v=42");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v42";'), "sw.js must bump CACHE_NAME to sion-web-v42");
+  assert.ok(swSrc.includes('"/app.js?v=42"') && swSrc.includes('"/styles.css?v=42"') && !swSrc.includes("?v=41"), "sw.js PRECACHE_ROUTES must use ?v=42");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=42"') && pwaHtmlSrc.includes('href="/styles.css?v=42"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('id="btn-social-file"'), "index.html must include Video / PDF composer button");
+  {
+    const { isSafeSameOriginBlossomUrl, parseImetaTags } = await import("../web-pwa-nsite/public/nostr_crypto.js");
+    const s1 = "1".repeat(64);
+    const s2 = "2".repeat(64);
+    const s3 = "3".repeat(64);
+    const s4 = "4".repeat(64);
+    const parsed = parseImetaTags([
+      ["imeta", `url /api/cdn/blossom/${s1}`, "m image/webp", `x ${s1}`, "dim 1200x628", "size 27372", "alt Scorecard"],
+      ["imeta", `url https://sionhub.com/api/cdn/blossom/${s2}`, "m audio/ogg", `x ${s2}`, "size 14200", "filename voice.ogg"],
+      ["imeta", `url /api/cdn/blossom/${s3}`, "m video/mp4", `x ${s3}`, "dim 1280x720", "hls /api/cdn/hls/clip-01/master.m3u8"],
+      ["imeta", `url /api/cdn/blossom/${s4}`, "m application/pdf", `x ${s4}`, "size 1048576", "filename gazette.pdf"],
+      ["imeta", `url /api/cdn/blossom/${s1}`, "m image/svg+xml", `x ${s1}`],
+      ["imeta", `url https://evil.example/api/cdn/blossom/${s1}`, "m image/webp", `x ${s1}`],
+      ["imeta", `url /api/cdn/blossom/${s1}`, "m image/webp", `x ${s2}`],
+      ["imeta", "url /api/cdn/hls/bad-pdf/master.m3u8", "m application/pdf"],
+    ], { origin: "https://sionhub.com" });
+    assert.equal(parsed.length, 4, "parseImetaTags must accept 4 valid types and reject SVG/external/SHA-mismatch/non-video-HLS");
+    assert.deepEqual(parsed.map((p) => p.kind), ["image", "audio", "video", "pdf"]);
+    assert.equal(isSafeSameOriginBlossomUrl(`/blossom/${s1}`, "https://sionhub.com"), null, "BLOSSOM_PATH_RE must require /api/cdn/blossom/<sha>");
+    assert.equal(isSafeSameOriginBlossomUrl("/hls/clip-01/master.m3u8", "https://sionhub.com"), null, "HLS_PATH_RE must require /api/cdn/hls/");
+    assert.equal(isSafeSameOriginBlossomUrl(`https://evil.example/api/cdn/blossom/${s1}`, "https://sionhub.com"), null);
+    assert.equal(isSafeSameOriginBlossomUrl(`/api/cdn/blossom/${s1}?x=1`, "https://sionhub.com"), null);
+    const legacyX = parseImetaTags([["x", s1], ["x", "not-a-sha"], ["x", s1], ["x", s2]], { origin: "https://sionhub.com" });
+    assert.equal(legacyX.length, 2, "legacy x fallback must synthesize unique valid Blossom entries");
+    assert.equal(legacyX[0].url, `/api/cdn/blossom/${s1}`);
+    assert.equal(legacyX[0].fromLegacyX, true, "legacy x fallback must be flagged so quarantined author preview takes precedence");
+    assert.ok(appSrc.includes("post-pdf-iframe") && appSrc.includes("Preview PDF"), "app.js must render inline PDF preview toggle");
+    assert.ok(appSrc.includes("12 * 1024 * 1024") && appSrc.includes("fallbackDataUrl"), "app.js must enforce 12 MiB cap and quarantined image fallback");
+    assert.ok(appSrc.includes('"quarantined-media"') && pwaHtmlSrc.includes('accept="video/mp4,video/webm,audio/ogg,audio/mp4,application/pdf"'), "quarantined extra media must not emit legacy x tag and input must accept audio/ogg,audio/mp4");
+    const photoQBlock = appSrc.match(/if \(isQuarantined\) \{([\s\S]*?)\n\s*\} else \{/)?.[1] || "";
+    assert.ok(photoQBlock.includes("localQuarantinedPreviews.set") && photoQBlock.includes('"quarantined-media"'), "quarantined photos must stay local-only and emit quarantined-media tag");
+    assert.equal(photoQBlock.includes('["image",'), false, "quarantined photos MUST NEVER publish raw image dataUrl to the public relay");
+  }
   assert.ok(appSrc.includes("create_marmot_dm_room") && appSrc.includes("rotate_marmot_epoch"), "app.js must use forward-secret 2-member Marmot DM rooms with epoch rotation");
   assert.ok(appSrc.includes("encrypt_private_follows") && appSrc.includes("decrypt_private_follows"), "app.js must encrypt NIP-51 private follow lists");
   assert.ok(appSrc.includes("/api/search?q="), "app.js must query global /api/search index");

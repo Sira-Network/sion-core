@@ -847,4 +847,101 @@ class SionHorizonViewModelTest {
         assertEquals("dm-1234567890abcdef", parsed?.roomTag)
         assertTrue(parsed?.rawJson?.contains("\"kind\":444") == true)
     }
+
+    @Test
+    fun kotlinImetaQuarantineAndDeepLinkParity() {
+        val sImg = "1".repeat(64)
+        val sAud = "2".repeat(64)
+        val sVid = "3".repeat(64)
+        val sPdf = "4".repeat(64)
+        val tags = org.json.JSONArray()
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/$sImg").put("m image/webp").put("x $sImg").put("dim 1200x628").put("size 27372").put("alt Scorecard"))
+            .put(org.json.JSONArray().put("imeta").put("url https://sionhub.com/api/cdn/blossom/$sAud").put("m audio/ogg").put("x $sAud").put("size 14200").put("filename voice.ogg"))
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/$sVid").put("m video/mp4").put("x $sVid").put("dim 1280x720").put("size 524288").put("hls /api/cdn/hls/clip-01/master.m3u8"))
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/$sPdf").put("m application/pdf").put("x $sPdf").put("size 1048576").put("filename ../../evil/gazette.pdf"))
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/$sImg").put("m image/webp").put("x $sImg")) // duplicate URL ignored
+        val parsed = org.nostrcivic.mobile.security.MediaImetaParser.parseImetaTags(tags)
+        assertEquals(4, parsed.size)
+        assertEquals(
+            listOf(
+                org.nostrcivic.mobile.security.MediaKind.IMAGE,
+                org.nostrcivic.mobile.security.MediaKind.AUDIO,
+                org.nostrcivic.mobile.security.MediaKind.VIDEO,
+                org.nostrcivic.mobile.security.MediaKind.PDF
+            ),
+            parsed.map { it.kind }
+        )
+        assertEquals(1200, parsed[0].width)
+        assertEquals(628, parsed[0].height)
+        assertEquals("/api/cdn/hls/clip-01/master.m3u8", parsed[2].hlsUrl)
+        assertEquals("evilgazette.pdf", parsed[3].filename)
+        assertEquals("1.0 MB", org.nostrcivic.mobile.security.MediaImetaParser.formatAttachmentBytes(parsed[3].sizeBytes))
+
+        // Hostile rejections: SVG, HTML, external origin, SHA mismatch, traversal, non-video HLS, query smuggling
+        val hostile = org.json.JSONArray()
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/$sImg").put("m image/svg+xml").put("x $sImg"))
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/$sImg").put("m text/html").put("x $sImg"))
+            .put(org.json.JSONArray().put("imeta").put("url https://evil.example/api/cdn/blossom/$sImg").put("m image/webp").put("x $sImg"))
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/$sImg").put("m image/webp").put("x $sAud"))
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/../secret").put("m image/webp"))
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/hls/bad-pdf/master.m3u8").put("m application/pdf"))
+            .put(org.json.JSONArray().put("imeta").put("url /api/cdn/blossom/$sImg?foo=1").put("m image/webp"))
+        assertTrue(org.nostrcivic.mobile.security.MediaImetaParser.parseImetaTags(hostile).isEmpty())
+        assertEquals(null, org.nostrcivic.mobile.security.MediaImetaParser.isSafeSameOriginBlossomUrl("/blossom/$sImg"))
+
+        // Legacy x fallback only when zero imeta present
+        val legacy = org.nostrcivic.mobile.security.MediaImetaParser.parseImetaTags(
+            org.json.JSONArray()
+                .put(org.json.JSONArray().put("x").put(sImg))
+                .put(org.json.JSONArray().put("x").put("invalid"))
+        )
+        assertEquals(1, legacy.size)
+        assertTrue(legacy[0].fromLegacyX)
+
+        // quarantined-media tag parsing never synthesizes imeta
+        val qItems = org.nostrcivic.mobile.security.MediaImetaParser.parseQuarantinedMediaTags(
+            org.json.JSONArray().put(org.json.JSONArray().put("quarantined-media").put(sPdf).put("application/pdf").put("../doc.pdf"))
+        )
+        assertEquals(1, qItems.size)
+        assertEquals("doc.pdf", qItems[0].filename)
+        assertTrue(org.nostrcivic.mobile.security.MediaImetaParser.parseImetaTags(
+            org.json.JSONArray().put(org.json.JSONArray().put("quarantined-media").put(sPdf).put("application/pdf").put("doc.pdf"))
+        ).isEmpty())
+
+        // Deep-link parsing (?post=, #post-, /p/, invalid) & controller focus flow
+        val id = "44ddd6d597574aeace044780f2e2a62504f16fc7a57f29211a52077afbd883d4"
+        assertEquals(id, org.nostrcivic.mobile.security.MediaImetaParser.parsePostDeepLink("https://sionhub.com/?post=$id&src=bsky").postId)
+        assertEquals(id, org.nostrcivic.mobile.security.MediaImetaParser.parsePostDeepLink("https://sionhub.com/#post-$id").postId)
+        assertEquals(id, org.nostrcivic.mobile.security.MediaImetaParser.parsePostDeepLink("https://sionhub.com/p/$id").postId)
+        assertFalse(org.nostrcivic.mobile.security.MediaImetaParser.parsePostDeepLink("https://sionhub.com/?post=not-valid").valid)
+
+        val vault = InMemoryVaultPreferencesStore()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = false),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        ctrl.openDeepLinkUri("https://sionhub.com/?post=$id")
+        assertEquals(id, ctrl.state.value.focusedPostId)
+        assertEquals("Loading shared post…", ctrl.state.value.focusedPostStatus)
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = id,
+                pubkey = "b".repeat(64),
+                createdAt = 1_767_200_000L,
+                kind = 1,
+                content = "Shared civic report",
+                wardTag = "W148",
+                mediaAttachments = parsed,
+                quarantinedMedia = qItems
+            )
+        )
+        assertEquals(null, ctrl.state.value.focusedPostStatus)
+        assertEquals(1, ctrl.getVisiblePosts(exploreMode = false).size)
+        assertEquals(4, ctrl.getVisiblePosts(exploreMode = false).first().mediaAttachments.size)
+        ctrl.clearFocusedPost()
+        assertEquals(null, ctrl.state.value.focusedPostId)
+    }
 }

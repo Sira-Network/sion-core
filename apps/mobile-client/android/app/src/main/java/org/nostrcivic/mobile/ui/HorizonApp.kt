@@ -370,6 +370,19 @@ fun HorizonApp(
                                     }
                                     runCatching { context.startActivity(Intent.createChooser(sendIntent, "Share SiON post")) }
                                 },
+                                onClearFocusedPost = controller::clearFocusedPost,
+                                onLoadMediaBytes = controller::loadVerifiedBlossomImageBytes,
+                                onOpenVerifiedMediaUrl = { relUrl ->
+                                    val safe = org.nostrcivic.mobile.security.MediaImetaParser.isSafeSameOriginBlossomUrl(relUrl)
+                                    if (safe != null) {
+                                        val fullUrl = "${org.nostrcivic.mobile.security.MediaImetaParser.DEFAULT_ORIGIN}${safe.first}"
+                                        val viewIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(fullUrl))
+                                        runCatching { context.startActivity(viewIntent) }
+                                            .onFailure { controller.showStatusToast("No app available to open this media.") }
+                                    } else {
+                                        controller.showStatusToast("Blocked unsafe media link.")
+                                    }
+                                },
                                 onTakeCameraPhoto = onTakeCameraPhoto,
                                 onPickGalleryPhoto = onPickGalleryPhoto,
                                 onToggleVoiceRecord = onToggleVoiceRecord

@@ -16,6 +16,9 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import org.nostrcivic.mobile.BuildConfig
+import org.nostrcivic.mobile.security.MediaAttachment
+import org.nostrcivic.mobile.security.MediaImetaParser
+import org.nostrcivic.mobile.security.QuarantinedMediaItem
 import org.nostrcivic.mobile.security.RelayUrlValidator
 import java.net.InetAddress
 import java.net.UnknownHostException
@@ -32,7 +35,9 @@ data class RelayPostEvent(
     val dTag: String? = null,
     val pTag: String? = null,
     val roomTag: String? = null,
-    val rawJson: String = ""
+    val rawJson: String = "",
+    val mediaAttachments: List<MediaAttachment> = emptyList(),
+    val quarantinedMedia: List<QuarantinedMediaItem> = emptyList()
 )
 
 /**
@@ -199,6 +204,44 @@ class SionNetworkClient(
         return ws.send(eventJson)
     }
 
+    fun requestPostById(postId: String): Boolean {
+        if (!MediaImetaParser.isValidNostrEventId(postId)) return false
+        val ws = synchronized(socketLock) {
+            if (!_connected.value) null else socket
+        } ?: return false
+        val req = JSONArray()
+            .put("REQ")
+            .put("sion-post")
+            .put(JSONObject().put("ids", JSONArray().put(postId)).put("limit", 1))
+        return ws.send(req.toString())
+    }
+
+    suspend fun fetchBoundedBytes(url: String, maxBytes: Int = 8 * 1024 * 1024): Result<ByteArray> =
+        withContext(Dispatchers.IO) {
+            val validated = RelayUrlValidator.validateHttpsUrl(url, allowDebugLoopback = BuildConfig.DEBUG)
+                .getOrElse { return@withContext Result.failure(it) }
+            runCatching {
+                val req = Request.Builder().url(validated).get().build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    val body = resp.body ?: error("Empty response")
+                    body.byteStream().use { stream ->
+                        val buf = ByteArray(16 * 1024)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) error("Media exceeded ${maxBytes / (1024 * 1024)} MiB cap")
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    }
+                }
+            }
+        }
+
     fun disconnect() {
         val prev: WebSocket?
         synchronized(socketLock) {
@@ -300,7 +343,9 @@ class SionNetworkClient(
                 dTag = dTag,
                 pTag = pTag,
                 roomTag = roomTag,
-                rawJson = ev.toString()
+                rawJson = ev.toString(),
+                mediaAttachments = MediaImetaParser.parseImetaTags(tags),
+                quarantinedMedia = MediaImetaParser.parseQuarantinedMediaTags(tags)
             )
         } catch (_: Exception) {
             null

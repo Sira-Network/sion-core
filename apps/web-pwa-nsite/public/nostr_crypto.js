@@ -406,6 +406,207 @@ export function sanitizeMediaDataUrl(url, kind = "any") {
   return imgRe.test(url) || audRe.test(url) ? url : null;
 }
 
+export const SAFE_BLOSSOM_MIMES = new Set([
+  "image/webp",
+  "image/avif",
+  "image/jxl",
+  "image/png",
+  "image/jpeg",
+  "audio/ogg",
+  "audio/webm",
+  "audio/mp4",
+  "video/mp4",
+  "video/webm",
+  "application/vnd.apple.mpegurl",
+  "application/pdf",
+]);
+
+const BLOSSOM_HEX64_RE = /^[0-9a-f]{64}$/;
+const BLOSSOM_PATH_RE = /^\/api\/cdn\/blossom\/([0-9a-f]{64})$/;
+const HLS_PATH_RE = /^\/api\/cdn\/hls\/([A-Za-z0-9_-]{1,80})\/master\.m3u8$/;
+const DIM_RE = /^(\d{1,5})x(\d{1,5})$/;
+const MAX_IMETA_ATTACHMENTS = 4;
+const MAX_IMETA_BYTES = 64 * 1024 * 1024;
+const MAX_IMETA_THUMB_CHARS = 4096;
+
+export function sanitizeAttachmentFilename(raw, fallback = "attachment") {
+  const s = String(raw || "")
+    .replace(/[\u0000-\u001f\u007f/\\]+/g, "")
+    .replace(/[^A-Za-z0-9._ -]+/g, "_")
+    .trim()
+    .slice(0, 80);
+  if (!s || s === "." || s === "..") return fallback;
+  return s;
+}
+
+export function isSafeSameOriginBlossomUrl(rawUrl, expectedOrigin = "") {
+  if (typeof rawUrl !== "string" || !rawUrl || /[\u0000-\u001f\u007f\s?#\\]/.test(rawUrl)) {
+    return null;
+  }
+  let path = rawUrl;
+  if (rawUrl.startsWith("https://")) {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return null;
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (!expectedOrigin) return null;
+    let expOrigin;
+    try {
+      expOrigin = new URL(expectedOrigin).origin;
+    } catch {
+      return null;
+    }
+    if (parsed.origin !== expOrigin) return null;
+    path = parsed.pathname;
+  } else if (!rawUrl.startsWith("/")) {
+    return null;
+  }
+  if (path.includes("..")) return null;
+  const bMatch = path.match(BLOSSOM_PATH_RE);
+  if (bMatch) {
+    return { url: path, sha256: bMatch[1], isHls: false };
+  }
+  const hMatch = path.match(HLS_PATH_RE);
+  if (hMatch) {
+    return { url: path, sha256: "", isHls: true };
+  }
+  return null;
+}
+
+function classifyMediaKind(mimeType, isHls) {
+  if (isHls) {
+    return (mimeType === "application/vnd.apple.mpegurl" || mimeType.startsWith("video/")) ? "video" : null;
+  }
+  if (mimeType === "application/vnd.apple.mpegurl" || mimeType.startsWith("video/")) return "video";
+  if (mimeType.startsWith("image/")) return "image";
+  if (mimeType.startsWith("audio/")) return "audio";
+  if (mimeType === "application/pdf") return "pdf";
+  return null;
+}
+
+/**
+ * Strict parser for NIP-92 `imeta` tags and fallback `x` SHA-256 Blossom tags.
+ * Only same-origin `/api/cdn/blossom/<64-hex>` or `/api/cdn/hls/<id>/master.m3u8`
+ * URLs and explicitly allowlisted safe MIME types (never SVG/HTML/JS) are accepted.
+ */
+export function parseImetaTags(tags, { origin = "" } = {}) {
+  if (!Array.isArray(tags)) return [];
+  const results = [];
+  const seenUrls = new Set();
+
+  for (const tg of tags) {
+    if (results.length >= MAX_IMETA_ATTACHMENTS) break;
+    if (!Array.isArray(tg) || tg[0] !== "imeta") continue;
+
+    const fields = Object.create(null);
+    for (let i = 1; i < tg.length; i += 1) {
+      const part = String(tg[i] || "");
+      const sp = part.indexOf(" ");
+      if (sp <= 0) continue;
+      const k = part.slice(0, sp).trim().toLowerCase();
+      const v = part.slice(sp + 1).trim();
+      if (k && v && !Object.hasOwn(fields, k)) fields[k] = v;
+    }
+
+    const safeUrl = isSafeSameOriginBlossomUrl(fields.url || "", origin);
+    if (!safeUrl) continue;
+    const mime = String(fields.m || "").toLowerCase().split(";", 1)[0].trim();
+    if (!SAFE_BLOSSOM_MIMES.has(mime)) continue;
+    const kind = classifyMediaKind(mime, safeUrl.isHls);
+    if (!kind) continue;
+
+    let sha256 = safeUrl.sha256;
+    if (fields.x) {
+      if (!BLOSSOM_HEX64_RE.test(fields.x)) continue;
+      if (safeUrl.sha256 && safeUrl.sha256 !== fields.x) continue;
+      sha256 = fields.x;
+    }
+    if (!safeUrl.isHls && !BLOSSOM_HEX64_RE.test(sha256)) continue;
+
+    let width = null;
+    let height = null;
+    if (fields.dim) {
+      const dm = fields.dim.match(DIM_RE);
+      if (dm) {
+        const w = Number(dm[1]);
+        const h = Number(dm[2]);
+        if (w >= 1 && w <= 16384 && h >= 1 && h <= 16384) {
+          width = w;
+          height = h;
+        }
+      }
+    }
+
+    let sizeBytes = null;
+    if (fields.size && /^\d+$/.test(fields.size)) {
+      const sz = Number(fields.size);
+      if (Number.isSafeInteger(sz) && sz > 0 && sz <= MAX_IMETA_BYTES) {
+        sizeBytes = sz;
+      }
+    }
+
+    let thumbDataUrl = null;
+    if (fields.thumb && fields.thumb.length <= MAX_IMETA_THUMB_CHARS) {
+      thumbDataUrl = sanitizeMediaDataUrl(fields.thumb, "image");
+    }
+
+    let hlsUrl = null;
+    if (fields.hls) {
+      const safeHls = isSafeSameOriginBlossomUrl(fields.hls, origin);
+      if (safeHls && safeHls.isHls) hlsUrl = safeHls.url;
+    }
+
+    const defaultExt = kind === "pdf" ? "document.pdf" : kind === "video" ? "video.mp4" : kind === "audio" ? "audio.ogg" : "image.webp";
+    const filename = sanitizeAttachmentFilename(fields.filename || "", defaultExt);
+    const alt = String(fields.alt || "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 280);
+
+    if (seenUrls.has(safeUrl.url)) continue;
+    seenUrls.add(safeUrl.url);
+    results.push({
+      kind,
+      url: safeUrl.url,
+      mimeType: mime,
+      sha256,
+      width,
+      height,
+      sizeBytes,
+      filename,
+      alt,
+      thumbDataUrl,
+      hlsUrl,
+    });
+  }
+  if (results.length === 0) {
+    for (const tg of tags) {
+      if (results.length >= MAX_IMETA_ATTACHMENTS) break;
+      if (!Array.isArray(tg) || tg[0] !== "x") continue;
+      const sha = String(tg[1] || "").trim();
+      if (!BLOSSOM_HEX64_RE.test(sha)) continue;
+      const url = `/api/cdn/blossom/${sha}`;
+      if (seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      results.push({
+        kind: "image",
+        url,
+        mimeType: "image/webp",
+        sha256: sha,
+        width: null,
+        height: null,
+        sizeBytes: null,
+        filename: "image.webp",
+        alt: "Attached media",
+        thumbDataUrl: null,
+        hlsUrl: null,
+        fromLegacyX: true,
+      });
+    }
+  }
+  return results;
+}
+
 /**
  * Builds an exact Rust `GroundIssueRecord` (`kind: 30880`) payload accepted by `strfry-civic-policy`.
  */

@@ -1,5 +1,7 @@
 package org.nostrcivic.mobile.ui.screens
 
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -34,6 +37,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -43,11 +47,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.nostrcivic.mobile.generated.HorizonShapeTokens
+import org.nostrcivic.mobile.security.MediaAttachment
+import org.nostrcivic.mobile.security.MediaImetaParser
+import org.nostrcivic.mobile.security.MediaKind
 import org.nostrcivic.mobile.state.CivicReactionType
 import org.nostrcivic.mobile.state.FeedFilter
 import org.nostrcivic.mobile.state.FeedSort
@@ -70,6 +80,9 @@ fun FeedScreen(
     onReply: (String, String) -> Unit,
     onFollow: (String) -> Unit,
     onShare: (SocialPost) -> Unit = {},
+    onClearFocusedPost: () -> Unit = {},
+    onLoadMediaBytes: suspend (String) -> ByteArray? = { null },
+    onOpenVerifiedMediaUrl: (String) -> Unit = {},
     onTakeCameraPhoto: ((PhotoAttachment) -> Unit) -> Unit,
     onPickGalleryPhoto: ((PhotoAttachment) -> Unit) -> Unit,
     onToggleVoiceRecord: (Boolean, (String) -> Unit) -> Unit
@@ -83,6 +96,7 @@ fun FeedScreen(
     val replyDrafts = remember { mutableStateMapOf<String, String>() }
     val expandedReplies = remember { mutableStateMapOf<String, Boolean>() }
     var storiesExpanded by remember { mutableStateOf(false) }
+    var activePdfPreview by remember { mutableStateOf<MediaAttachment?>(null) }
 
     Box(modifier = Modifier.fillMaxSize().background(hc.bg)) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -145,6 +159,37 @@ fun FeedScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(bottom = 84.dp)
             ) {
+                if (state.focusedPostId != null || state.focusedPostStatus != null) {
+                    item(key = "focused_post_banner") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(hc.accentSoft)
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Shared Post",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = hc.accent,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                TextButton(onClick = onClearFocusedPost) {
+                                    Text("Back to all posts", color = hc.accent, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            if (state.focusedPostStatus != null) {
+                                Text(state.focusedPostStatus, color = hc.text, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        HorizontalDivider(color = hc.border)
+                    }
+                }
                 if (posts.isEmpty()) {
                     item {
                         Text(
@@ -170,6 +215,9 @@ fun FeedScreen(
                             onRepost = { onRepost(post.id) },
                             onFollow = { onFollow(post.authorPubkey) },
                             onShare = { onShare(post) },
+                            onLoadMediaBytes = onLoadMediaBytes,
+                            onOpenVerifiedMediaUrl = onOpenVerifiedMediaUrl,
+                            onPreviewPdf = { att -> activePdfPreview = att },
                             onSendReply = {
                                 if (replyDraft.isNotBlank()) {
                                     onReply(post.id, replyDraft)
@@ -289,6 +337,55 @@ fun FeedScreen(
             }
         )
     }
+
+    activePdfPreview?.let { pdf ->
+        AlertDialog(
+            onDismissRequest = { activePdfPreview = null },
+            containerColor = hc.surface,
+            title = { Text("PDF · ${pdf.filename}", color = hc.text, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Type: ${pdf.mimeType}${MediaImetaParser.formatAttachmentBytes(pdf.sizeBytes).takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = hc.text
+                    )
+                    if (pdf.alt.isNotBlank()) {
+                        Text(pdf.alt, style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                    }
+                    if (pdf.sha256.isNotBlank()) {
+                        Text(
+                            "SHA-256: ${pdf.sha256}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = hc.muted
+                        )
+                    }
+                    Text(
+                        "Opens safely in your device's PDF viewer over verified HTTPS.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = hc.muted
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onOpenVerifiedMediaUrl(pdf.url)
+                        activePdfPreview = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
+                ) {
+                    Text("Open in PDF Viewer", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { activePdfPreview = null }) {
+                    Text("Close", color = hc.muted)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -304,6 +401,9 @@ private fun PostCard(
     onRepost: () -> Unit,
     onFollow: () -> Unit,
     onShare: () -> Unit,
+    onLoadMediaBytes: suspend (String) -> ByteArray? = { null },
+    onOpenVerifiedMediaUrl: (String) -> Unit = {},
+    onPreviewPdf: (MediaAttachment) -> Unit = {},
     onSendReply: () -> Unit
 ) {
     val hc = LocalHorizonColors.current
@@ -357,6 +457,21 @@ private fun PostCard(
         }
         if (post.attachmentNote != null) {
             Text(post.attachmentNote, style = MaterialTheme.typography.bodySmall, color = hc.green)
+        }
+        for (att in post.mediaAttachments) {
+            MediaAttachmentCard(
+                att = att,
+                onLoadMediaBytes = onLoadMediaBytes,
+                onOpenVerifiedMediaUrl = onOpenVerifiedMediaUrl,
+                onPreviewPdf = onPreviewPdf
+            )
+        }
+        for (qm in post.quarantinedMedia) {
+            Text(
+                "Queued for safety review: ${qm.filename}",
+                style = MaterialTheme.typography.bodySmall,
+                color = hc.muted
+            )
         }
 
         // Single clean X.com 4-action row (Reply · Repost · Expandable 7-Reaction Picker · Share)
@@ -431,6 +546,136 @@ private fun PostCard(
                     shape = RoundedCornerShape(999.dp)
                 ) {
                     Text(t("sendReply", "Send"), color = Color.White)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaAttachmentCard(
+    att: MediaAttachment,
+    onLoadMediaBytes: suspend (String) -> ByteArray?,
+    onOpenVerifiedMediaUrl: (String) -> Unit,
+    onPreviewPdf: (MediaAttachment) -> Unit
+) {
+    val hc = LocalHorizonColors.current
+    val sizeLabel = MediaImetaParser.formatAttachmentBytes(att.sizeBytes)
+    val shaShort = if (att.sha256.length >= 12) "SHA-256: ${att.sha256.take(12)}…" else ""
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(hc.surface2)
+            .border(1.dp, hc.border, RoundedCornerShape(12.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        when (att.kind) {
+            MediaKind.IMAGE -> {
+                var bitmap by remember(att.url) { mutableStateOf<android.graphics.Bitmap?>(null) }
+                var failed by remember(att.url) { mutableStateOf(false) }
+                LaunchedEffect(att.url) {
+                    val bytes = onLoadMediaBytes(att.url)
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val decoded = runCatching {
+                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                            var sample = 1
+                            while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) {
+                                sample *= 2
+                            }
+                            BitmapFactory.decodeByteArray(
+                                bytes,
+                                0,
+                                bytes.size,
+                                BitmapFactory.Options().apply { inSampleSize = sample }
+                            )
+                        }.getOrNull()
+                        if (decoded != null) bitmap = decoded else failed = true
+                    } else {
+                        failed = true
+                    }
+                }
+                val bmp = bitmap
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = att.alt.ifBlank { att.filename },
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onOpenVerifiedMediaUrl(att.url) }
+                    )
+                } else {
+                    Text(
+                        if (failed) "Image unavailable (${att.filename})" else "Loading image…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = hc.muted
+                    )
+                }
+                if (att.alt.isNotBlank()) {
+                    Text(att.alt, style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                }
+            }
+
+            MediaKind.AUDIO -> {
+                Text("Audio · ${att.filename}", style = MaterialTheme.typography.bodyMedium, color = hc.text, fontWeight = FontWeight.SemiBold)
+                Text(
+                    listOf(att.mimeType, sizeLabel, shaShort).filter { it.isNotBlank() }.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = hc.muted
+                )
+                OutlinedButton(onClick = { onOpenVerifiedMediaUrl(att.url) }) {
+                    Text("Play Audio", color = hc.accent)
+                }
+            }
+
+            MediaKind.VIDEO -> {
+                val dimLabel = if (att.width != null && att.height != null) "${att.width}×${att.height}" else ""
+                Text("Video · ${att.filename}", style = MaterialTheme.typography.bodyMedium, color = hc.text, fontWeight = FontWeight.SemiBold)
+                Text(
+                    listOf(dimLabel, sizeLabel, if (att.hlsUrl != null) "Adaptive HLS" else att.mimeType)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = hc.muted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onOpenVerifiedMediaUrl(att.hlsUrl ?: att.url) },
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
+                    ) {
+                        Text(if (att.hlsUrl != null) "Play Video (HLS)" else "Play Video", color = Color.White)
+                    }
+                    if (att.hlsUrl != null) {
+                        OutlinedButton(onClick = { onOpenVerifiedMediaUrl(att.url) }) {
+                            Text("Open File", color = hc.accent)
+                        }
+                    }
+                }
+            }
+
+            MediaKind.PDF -> {
+                Text("PDF · ${att.filename}", style = MaterialTheme.typography.bodyMedium, color = hc.text, fontWeight = FontWeight.SemiBold)
+                Text(
+                    listOf(sizeLabel.ifBlank { "Document" }, att.alt, shaShort).filter { it.isNotBlank() }.joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = hc.muted
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onPreviewPdf(att) }) {
+                        Text("Preview PDF", color = hc.accent)
+                    }
+                    Button(
+                        onClick = { onOpenVerifiedMediaUrl(att.url) },
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
+                    ) {
+                        Text("Open PDF", color = Color.White)
+                    }
                 }
             }
         }

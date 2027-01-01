@@ -146,7 +146,9 @@ data class SocialPost(
     val aiEdited: Boolean = false,
     val attachmentNote: String? = null,
     val fromRelay: Boolean = false,
-    val replies: List<SocialReply> = emptyList()
+    val replies: List<SocialReply> = emptyList(),
+    val mediaAttachments: List<org.nostrcivic.mobile.security.MediaAttachment> = emptyList(),
+    val quarantinedMedia: List<org.nostrcivic.mobile.security.QuarantinedMediaItem> = emptyList()
 )
 
 data class CivicIssueItem(
@@ -277,7 +279,9 @@ data class HorizonUiState(
     val accountFeedbackIsError: Boolean = false,
     val busy: Boolean = false,
     val statusToast: String? = null,
-    val errorBanner: String? = null
+    val errorBanner: String? = null,
+    val focusedPostId: String? = null,
+    val focusedPostStatus: String? = null
 )
 
 class SionHorizonController(
@@ -317,6 +321,7 @@ class SionHorizonController(
     private val peerKeyPackages = LinkedHashMap<String, String>()
     private val marmotDmRooms = LinkedHashMap<String, MarmotDmSession>()
     private val handledWelcomeIds = LinkedHashSet<String>()
+    private val blossomImageCache = LinkedHashMap<String, ByteArray>()
     private var myPubkeyHex: String = (vault.getUnsealedSecret("guardian_npub_hex") ?: "").trim().lowercase()
     private var privateFollowsUpdatedAt: Long = vault.getString("private_follows_updated_at")?.toLongOrNull() ?: 0L
     private var ownMarmotKpPublished = false
@@ -1294,7 +1299,7 @@ class SionHorizonController(
                 return
             }
         }
-        if (ev.content.isBlank()) return
+        if (ev.content.isBlank() && ev.mediaAttachments.isEmpty() && ev.quarantinedMedia.isEmpty()) return
         val existing = _state.value.posts
         if (existing.any { it.id == ev.id }) return
         val post = SocialPost(
@@ -1305,13 +1310,76 @@ class SionHorizonController(
             reporterRole = "resident",
             text = ev.content.take(500),
             createdAtSec = if (ev.createdAt > 0) ev.createdAt else System.currentTimeMillis() / 1000L,
-            fromRelay = true
+            fromRelay = true,
+            mediaAttachments = ev.mediaAttachments,
+            quarantinedMedia = ev.quarantinedMedia
         )
-        _state.update { it.copy(posts = listOf(post) + it.posts.take(99)) }
+        _state.update { s ->
+            val clearFocused = s.focusedPostId == ev.id
+            s.copy(
+                posts = listOf(post) + s.posts.take(99),
+                focusedPostStatus = if (clearFocused) null else s.focusedPostStatus
+            )
+        }
+    }
+
+    fun openDeepLinkUri(rawUri: String) {
+        if (!isUnlocked()) return
+        val parsed = org.nostrcivic.mobile.security.MediaImetaParser.parsePostDeepLink(rawUri)
+        if (!parsed.present) return
+        if (!parsed.valid || parsed.postId == null) {
+            _state.update {
+                it.copy(
+                    activeView = HorizonView.FEED,
+                    focusedPostId = null,
+                    focusedPostStatus = "This post link is invalid."
+                )
+            }
+            return
+        }
+        val pid = parsed.postId
+        val alreadyLoaded = _state.value.posts.any { it.id == pid }
+        _state.update {
+            it.copy(
+                activeView = HorizonView.FEED,
+                focusedPostId = pid,
+                focusedPostStatus = if (alreadyLoaded) null else "Loading shared post…"
+            )
+        }
+        if (!alreadyLoaded) {
+            networkClient?.requestPostById(pid)
+        }
+    }
+
+    fun clearFocusedPost() {
+        _state.update { it.copy(focusedPostId = null, focusedPostStatus = null) }
+    }
+
+    suspend fun loadVerifiedBlossomImageBytes(relPath: String): ByteArray? {
+        val safe = org.nostrcivic.mobile.security.MediaImetaParser.isSafeSameOriginBlossomUrl(relPath) ?: return null
+        val path = safe.first
+        synchronized(blossomImageCache) {
+            blossomImageCache[path]?.let { return it }
+        }
+        val client = networkClient ?: return null
+        val fullUrl = "${org.nostrcivic.mobile.security.MediaImetaParser.DEFAULT_ORIGIN}$path"
+        val bytes = client.fetchBoundedBytes(fullUrl, maxBytes = 8 * 1024 * 1024).getOrNull() ?: return null
+        synchronized(blossomImageCache) {
+            if (blossomImageCache.size >= 24) {
+                blossomImageCache.entries.firstOrNull()?.key?.let { blossomImageCache.remove(it) }
+            }
+            blossomImageCache[path] = bytes
+        }
+        return bytes
     }
 
     fun getVisiblePosts(exploreMode: Boolean = false): List<SocialPost> {
         val s = _state.value
+        val focused = s.focusedPostId
+        if (!exploreMode && focused != null) {
+            val match = s.posts.filter { it.id == focused }
+            if (match.isNotEmpty()) return match
+        }
         var list = s.posts
         if (exploreMode && s.searchQuery.isNotBlank()) {
             val q = s.searchQuery.lowercase()
