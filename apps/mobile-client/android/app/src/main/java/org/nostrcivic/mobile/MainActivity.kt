@@ -414,7 +414,17 @@ class MainActivity : FragmentActivity() {
                 onBiometricUnlock = { cb ->
                     promptBiometricUnlock(vault, cb)
                 },
-                onPrivateGoogleClick = { controller.notifyPrivateGooglePending() },
+                onPrivateGoogleClick = {
+                    controller.startPrivateGoogleSignIn { authUrl ->
+                        runOnUiThread {
+                            runCatching {
+                                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(authUrl)))
+                            }.onFailure {
+                                controller.showStatusToast("Could not open browser for Google Sign-In.")
+                            }
+                        }
+                    }
+                },
                 onOpenOrGetEdgeGallery = { openOrGetEdgeGallery() },
                 onTakeCameraPhoto = { cb ->
                     pendingPhotoCallback = cb

@@ -1085,11 +1085,11 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=42'), "index.html must bump app.js?v=42");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=42'), "index.html must bump styles.css?v=42");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v42";'), "sw.js must bump CACHE_NAME to sion-web-v42");
-  assert.ok(swSrc.includes('"/app.js?v=42"') && swSrc.includes('"/styles.css?v=42"') && !swSrc.includes("?v=41"), "sw.js PRECACHE_ROUTES must use ?v=42");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=42"') && pwaHtmlSrc.includes('href="/styles.css?v=42"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=43'), "index.html must bump app.js?v=43");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=43'), "index.html must bump styles.css?v=43");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v43";'), "sw.js must bump CACHE_NAME to sion-web-v43");
+  assert.ok(swSrc.includes('"/app.js?v=43"') && swSrc.includes('"/styles.css?v=43"') && !swSrc.includes("?v=42"), "sw.js PRECACHE_ROUTES must use ?v=43");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=43"') && pwaHtmlSrc.includes('href="/styles.css?v=43"'), "index.html must use root-relative app.js/styles.css paths");
   assert.ok(pwaHtmlSrc.includes('id="btn-social-file"'), "index.html must include Video / PDF composer button");
   {
     const { isSafeSameOriginBlossomUrl, parseImetaTags } = await import("../web-pwa-nsite/public/nostr_crypto.js");
@@ -1127,6 +1127,15 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.ok(appSrc.includes("create_marmot_dm_room") && appSrc.includes("rotate_marmot_epoch"), "app.js must use forward-secret 2-member Marmot DM rooms with epoch rotation");
   assert.ok(appSrc.includes("encrypt_private_follows") && appSrc.includes("decrypt_private_follows"), "app.js must encrypt NIP-51 private follow lists");
   assert.ok(appSrc.includes("/api/search?q="), "app.js must query global /api/search index");
+  assert.ok(appSrc.includes("/api/guardian/auth/google/config") && appSrc.includes("/api/guardian/zklogin/verify"), "app.js must wire live Private Google Sign-In");
+  assert.equal(/Private Google Sign-In is coming soon/i.test(appSrc), false, "app.js must not leave Google Sign-In stub toast");
+  const cbHtml = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/auth/google/callback.html"), "utf8");
+  const cbJs = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/auth/google/callback.js"), "utf8");
+  assert.equal(/<script(?![^>]*\bsrc=)/i.test(cbHtml), false, "OAuth callback.html must forbid inline scripts");
+  assert.ok(cbJs.includes("window.location.origin") && !cbJs.includes("innerHTML"), "OAuth callback.js must pin postMessage origin and avoid innerHTML");
+  assert.ok(cbJs.includes('BroadcastChannel("sion_google_oidc_v1")'), "OAuth callback.js must fall back to BroadcastChannel");
+  assert.ok(swSrc.includes('url.pathname.startsWith("/auth/")'), "sw.js must bypass caching for /auth/ callbacks");
+  assert.equal(appSrc.includes("noopener=no"), false, "app.js must not pass noopener=no to window.open");
   const nginxSrc = fs.readFileSync(path.resolve(__dirname, "../../deploy/docker/nginx-web.conf"), "utf8");
   assert.equal(/location = \/relay[\s\S]{0,400}X-Forwarded-For \$remote_addr/.test(nginxSrc), false, "nginx-web.conf must strip client IPs on /relay");
   assert.ok(nginxSrc.includes("server_name siranetwork.org www.siranetwork.org;"), "nginx-web.conf must route siranetwork.org to Concept A static site");

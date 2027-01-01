@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=42";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=42";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=43";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=43";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   SAFE_BLOSSOM_MIMES,
@@ -7414,11 +7414,120 @@ function mountBrowserUi() {
       }
     });
     $("onb-pair-back")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
+    let googleOidcBusy = false;
+    async function startPrivateGoogleSignIn(statusEl) {
+      if (googleOidcBusy) return;
+      googleOidcBusy = true;
+      const setMsg = (m) => {
+        if (statusEl) statusEl.textContent = m;
+        showToast(m);
+      };
+      try {
+        const cfgRes = await fetch("/api/guardian/auth/google/config", { cache: "no-store" });
+        const cfg = await cfgRes.json().catch(() => ({}));
+        if (!cfgRes.ok || !cfg.enabled || !cfg.client_id || !cfg.nonce || !cfg.state) {
+          setMsg("Google Sign-In is temporarily unavailable — create an account in 10 seconds or use Passkey / QR.");
+          return;
+        }
+        const redirectUri = `${location.origin}/auth/google/callback`;
+        const authUrl =
+          "https://accounts.google.com/o/oauth2/v2/auth?" +
+          new URLSearchParams({
+            client_id: cfg.client_id,
+            redirect_uri: redirectUri,
+            response_type: "id_token",
+            scope: "openid",
+            nonce: cfg.nonce,
+            state: cfg.state,
+            prompt: "select_account",
+          }).toString();
+        const popup = window.open(authUrl, "sion_google_oidc", "width=480,height=640");
+        if (!popup) {
+          setMsg("Please allow popups for Google Sign-In, or use Email Code / Passkey.");
+          return;
+        }
+        const callbackData = await new Promise((resolve, reject) => {
+          let settled = false;
+          let bc = null;
+          let closePoll = null;
+          const cleanup = () => {
+            clearTimeout(timer);
+            if (closePoll) {
+              clearInterval(closePoll);
+              closePoll = null;
+            }
+            window.removeEventListener("message", onMsg);
+            if (bc) {
+              try { bc.close(); } catch {}
+              bc = null;
+            }
+          };
+          const handlePayload = (data) => {
+            if (settled) return;
+            if (!data || data.type !== "sion:google-oidc-callback") return;
+            if (data.state !== cfg.state) return;
+            settled = true;
+            cleanup();
+            resolve(data);
+          };
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error("Google sign-in timed out."));
+          }, 120_000);
+          closePoll = setInterval(() => {
+            if (settled) return;
+            try {
+              if (popup.closed) {
+                settled = true;
+                cleanup();
+                resolve({ error: "popup_closed" });
+              }
+            } catch {}
+          }, 500);
+          const onMsg = (ev) => {
+            if (ev.origin !== location.origin) return;
+            handlePayload(ev.data);
+          };
+          window.addEventListener("message", onMsg);
+          if (typeof BroadcastChannel !== "undefined") {
+            try {
+              bc = new BroadcastChannel("sion_google_oidc_v1");
+              bc.onmessage = (ev) => handlePayload(ev.data);
+            } catch {}
+          }
+        });
+        if (callbackData.error || !callbackData.id_token) {
+          setMsg("Google sign-in was cancelled.");
+          return;
+        }
+        const verifyRes = await fetch("/api/guardian/zklogin/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id_token: callbackData.id_token, nonce: cfg.nonce }),
+        });
+        const vj = await verifyRes.json().catch(() => ({}));
+        if (!verifyRes.ok || !vj.ok || !vj.signup_proof_token) {
+          setMsg(vj.error || "Could not verify Google sign-in. Try again or use Email Code.");
+          return;
+        }
+        pendingSignupEmailProof = vj.signup_proof_token;
+        setMsg(vj.message || "✓ Verified with Google! Your Gmail address is NOT stored.");
+        if (typeof showOnboardingStep === "function" && $("onb-step-1") && !$("onb-step-1").hidden) {
+          showOnboardingStep("onb-step-2");
+        }
+      } catch (e) {
+        setMsg(errText(e) || "Google sign-in failed.");
+      } finally {
+        googleOidcBusy = false;
+      }
+    }
     $("onb-opt-google")?.addEventListener("click", () => {
-      showToast("Private Google Sign-In is coming soon. Create an account in 10 seconds or use Passkey / QR.");
+      startPrivateGoogleSignIn($("onb-email-status"));
     });
     $("btn-adv-google-zk")?.addEventListener("click", () => {
-      showToast("Private Google Sign-In is coming soon. Create an account in 10 seconds or use Passkey / QR.");
+      startPrivateGoogleSignIn($("adv-feedback") || $("onb-email-status"));
     });
 
     // Live handle check + 1-tap suggestions (zero @siranetwork.org clutter!)

@@ -299,6 +299,16 @@ impl EmailOtpStore {
         (format!("{payload}.{sig}"), email_prefix)
     }
 
+    /// Issues a signed signup proof token bound strictly to a blinded identity commitment hex
+    /// (zero email address ever touched or stored).
+    pub fn issue_signup_proof_for_commitment(&self, commitment_hex: &str, now_utc: i64) -> (String, String) {
+        let exp = now_utc + SIGNUP_PROOF_TTL_SECS;
+        let prefix: String = commitment_hex.chars().take(16).collect();
+        let payload = format!("{}.{}.{}", OtpPurpose::Signup.as_str(), exp, prefix);
+        let sig = self.sign_token(&payload);
+        (format!("{payload}.{sig}"), prefix)
+    }
+
     fn sign_token(&self, payload: &str) -> String {
         let Ok(mut mac) = HmacSha256::new_from_slice(&self.hmac_key) else {
             return String::new();

@@ -1,5 +1,5 @@
 // Same-origin ES module Web Worker for ALTCHA SHA-256 Proof-of-Work.
-import { solveAltchaSync } from "./altcha_solver.js?v=42";
+import { solveAltchaSync } from "./altcha_solver.js?v=43";
 
 self.onmessage = (ev) => {
   try {

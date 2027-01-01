@@ -67,6 +67,7 @@
                 <data android:scheme="https" android:host="sionhub.com" />
                 <data android:path="/" />
                 <data android:pathPrefix="/p/" />
+                <data android:path="/auth/google/callback" />
             </intent-filter>
         </activity>
 

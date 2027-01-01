@@ -283,4 +283,39 @@ object MediaImetaParser {
         }
         return ParsedPostDeepLink(false, false, null, null)
     }
+
+    /**
+     * Parses `https://sionhub.com/auth/google/callback#id_token=...&state=...&error=...`.
+     * Returns `Triple(idToken, state, error)` or `null` if URI does not match the exact callback path/host.
+     */
+    fun parseGoogleOidcCallbackUri(rawUri: String?): Triple<String?, String?, String?>? {
+        val text = rawUri?.trim() ?: return null
+        if (text.isEmpty() || text.length > 10_240) return null
+        val u = runCatching { URI(text) }.getOrNull() ?: return null
+        if (!u.scheme.equals("https", ignoreCase = true) ||
+            !u.host.equals("sionhub.com", ignoreCase = true) ||
+            u.userInfo != null ||
+            u.rawQuery != null ||
+            (u.port != -1 && u.port != 443) ||
+            u.rawPath != "/auth/google/callback"
+        ) {
+            return null
+        }
+        val frag = u.rawFragment ?: return null
+        val params = HashMap<String, String>()
+        frag.split('&').forEach { pair ->
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                val k = pair.substring(0, idx)
+                val v = runCatching { java.net.URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }
+                    .getOrDefault(pair.substring(idx + 1))
+                params.putIfAbsent(k, v)
+            }
+        }
+        return Triple(
+            params["id_token"]?.takeIf { it.isNotBlank() },
+            params["state"]?.takeIf { it.isNotBlank() },
+            params["error"]?.takeIf { it.isNotBlank() }
+        )
+    }
 }

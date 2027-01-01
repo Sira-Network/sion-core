@@ -410,6 +410,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
             }
+            if req.method == "POST" && req.path.split('?').next() == Some("/zklogin/verify") {
+                let kid_hint = serde_json::from_slice::<serde_json::Value>(&req.body)
+                    .ok()
+                    .and_then(|v| v.get("id_token").and_then(|t| t.as_str()).map(str::to_string))
+                    .and_then(|t| guardian_cosigner::oidc_google::peek_jwt_kid(&t));
+                let should_refresh = svc_h
+                    .write()
+                    .ok()
+                    .is_some_and(|mut g| g.begin_google_jwks_refresh(req.now_utc, kid_hint.as_deref()));
+                if should_refresh {
+                    // civic-async-http already executes handlers inside spawn_blocking.
+                    match tokio::runtime::Handle::current().block_on(
+                        guardian_cosigner::oidc_google::fetch_google_jwks_https(),
+                    ) {
+                        Ok(keys) => {
+                            if let Ok(mut guard) = svc_h.write() {
+                                guard.update_google_jwks(keys, req.now_utc);
+                            }
+                        }
+                        Err(e) => {
+                            let safe_reason: String = e
+                                .chars()
+                                .filter(|c| c.is_ascii() && !c.is_ascii_control())
+                                .take(120)
+                                .collect();
+                            eprintln!("guardian oidc jwks refresh failed: {safe_reason}");
+                        }
+                    }
+                }
+            }
             if req.method == "GET" {
                 if let Ok(guard) = svc_h.read() {
                     if let Some(resp) = guard.handle_read_only_http_request(&req.method, &req.path, &btree_headers, req.now_utc) {

@@ -944,4 +944,53 @@ class SionHorizonViewModelTest {
         ctrl.clearFocusedPost()
         assertEquals(null, ctrl.state.value.focusedPostId)
     }
+
+    @Test
+    fun googleOidcCallbackParserAndSingleUseStateGuard() {
+        val parser = org.nostrcivic.mobile.security.MediaImetaParser
+        // Reject wrong host, scheme, port, userInfo, query, and path
+        assertEquals(null, parser.parseGoogleOidcCallbackUri("http://sionhub.com/auth/google/callback#id_token=a.b.c&state=s1"))
+        assertEquals(null, parser.parseGoogleOidcCallbackUri("https://evil.example/auth/google/callback#id_token=a.b.c&state=s1"))
+        assertEquals(null, parser.parseGoogleOidcCallbackUri("https://sionhub.com:8444/auth/google/callback#id_token=a.b.c&state=s1"))
+        assertEquals(null, parser.parseGoogleOidcCallbackUri("https://user@sionhub.com/auth/google/callback#id_token=a.b.c&state=s1"))
+        assertEquals(null, parser.parseGoogleOidcCallbackUri("https://sionhub.com/auth/google/callback?x=1#id_token=a.b.c&state=s1"))
+        assertEquals(null, parser.parseGoogleOidcCallbackUri("https://sionhub.com/other/callback#id_token=a.b.c&state=s1"))
+        assertEquals(null, parser.parseGoogleOidcCallbackUri("https://sionhub.com/auth/google/callback"))
+
+        val ok = parser.parseGoogleOidcCallbackUri("https://sionhub.com/auth/google/callback#id_token=hdr.pay.sig&state=abc123")
+        assertTrue(ok != null)
+        assertEquals("hdr.pay.sig", ok!!.first)
+        assertEquals("abc123", ok.second)
+        assertEquals(null, ok.third)
+
+        val err = parser.parseGoogleOidcCallbackUri("https://sionhub.com/auth/google/callback#error=access_denied&state=abc123")
+        assertTrue(err != null)
+        assertEquals(null, err!!.first)
+        assertEquals("abc123", err.second)
+        assertEquals("access_denied", err.third)
+
+        val vault = InMemoryVaultPreferencesStore()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = false),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        // State mismatch rejected AND consumes pending challenge (single-use)
+        ctrl.seedPendingGoogleChallengeForTest("n".repeat(32), "s".repeat(32))
+        assertTrue(ctrl.handleGoogleOidcCallbackUri("https://sionhub.com/auth/google/callback#id_token=a.b.c&state=wrongstate"))
+        assertTrue(ctrl.state.value.emailOtpStatus.contains("expired or did not match"))
+        assertFalse(ctrl.state.value.emailVerified)
+
+        // Replaying the real state after mismatch fails because challenge was cleared
+        assertTrue(ctrl.handleGoogleOidcCallbackUri("https://sionhub.com/auth/google/callback#id_token=a.b.c&state=${"s".repeat(32)}"))
+        assertTrue(ctrl.state.value.emailOtpStatus.contains("expired or did not match"))
+
+        // Valid state with error=access_denied marks cancelled and consumes challenge
+        ctrl.seedPendingGoogleChallengeForTest("n".repeat(32), "t".repeat(32))
+        ctrl.openDeepLinkUri("https://sionhub.com/auth/google/callback#error=access_denied&state=${"t".repeat(32)}")
+        assertTrue(ctrl.state.value.emailOtpStatus.contains("cancelled"))
+        assertFalse(ctrl.state.value.emailVerified)
+    }
 }

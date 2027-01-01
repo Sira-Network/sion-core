@@ -308,6 +308,9 @@ class SionHorizonController(
     private val stateMutationLock = Any()
     private var unlockInFlight: Boolean = false
     private var failedUnlockAttempts: Int = 0
+    @Volatile private var pendingGoogleNonce: String? = null
+    @Volatile private var pendingGoogleState: String? = null
+    @Volatile private var pendingGoogleIssuedAtMs: Long = 0L
     private var lockoutUntilWallMs: Long = Long.MIN_VALUE
     private var lastFailWallMs: Long = Long.MIN_VALUE
     private var lockoutUntilMonoMs: Long = Long.MIN_VALUE
@@ -346,7 +349,9 @@ class SionHorizonController(
         private const val GUARDIAN_SHARE_KEY = "guardian_cloud_share"
         private const val GUARDIAN_NPUB_KEY = "guardian_npub_hex"
         private const val HAS_DURESS_PIN_KEY = "has_duress_pin"
-        private const val GUARDIAN_BASE_URL = "https://sion.siranetwork.org/api/guardian"
+        private const val GUARDIAN_BASE_URL = "https://sionhub.com/api/guardian"
+        private const val GOOGLE_OIDC_REDIRECT_URI = "https://sionhub.com/auth/google/callback"
+        private const val GOOGLE_OIDC_TTL_MS = 300_000L
     }
 
     init {
@@ -1129,10 +1134,133 @@ class SionHorizonController(
         }
     }
 
+    internal fun seedPendingGoogleChallengeForTest(nonce: String, state: String, issuedAtMs: Long = clockMs()) {
+        pendingGoogleNonce = nonce
+        pendingGoogleState = state
+        pendingGoogleIssuedAtMs = issuedAtMs
+    }
+
+    fun startPrivateGoogleSignIn(onLaunchAuthUrl: (String) -> Unit) {
+        _state.update { it.copy(emailOtpStatus = "Connecting to Google Sign-In…") }
+        ioScope.launch(ioDispatcher) {
+            val client = networkClient ?: SionNetworkClient()
+            val respStr = client.fetchBoundedJson("$GUARDIAN_BASE_URL/auth/google/config")
+                .getOrElse {
+                    _state.update {
+                        it.copy(
+                            emailOtpStatus = "Google Sign-In is temporarily unavailable — use Email Code or Passkey.",
+                            statusToast = "Google Sign-In is temporarily unavailable."
+                        )
+                    }
+                    return@launch
+                }
+            val cfg = runCatching { JSONObject(respStr) }.getOrNull()
+            val enabled = cfg?.optBoolean("enabled", false) == true
+            val clientId = cfg?.optString("client_id", "").orEmpty().trim()
+            val nonce = cfg?.optString("nonce", "").orEmpty().trim()
+            val state = cfg?.optString("state", "").orEmpty().trim()
+            if (!enabled || clientId.isBlank() || nonce.isBlank() || state.isBlank()) {
+                _state.update {
+                    it.copy(
+                        emailOtpStatus = "Google Sign-In is temporarily unavailable — create an account in 10 seconds or use Passkey / QR.",
+                        statusToast = "Google Sign-In is temporarily unavailable."
+                    )
+                }
+                return@launch
+            }
+            pendingGoogleNonce = nonce
+            pendingGoogleState = state
+            pendingGoogleIssuedAtMs = clockMs()
+            fun enc(v: String): String = java.net.URLEncoder.encode(v, "UTF-8")
+            val authUrl = "https://accounts.google.com/o/oauth2/v2/auth" +
+                "?client_id=${enc(clientId)}" +
+                "&redirect_uri=${enc(GOOGLE_OIDC_REDIRECT_URI)}" +
+                "&response_type=id_token" +
+                "&scope=openid" +
+                "&nonce=${enc(nonce)}" +
+                "&state=${enc(state)}" +
+                "&prompt=select_account"
+            onLaunchAuthUrl(authUrl)
+        }
+    }
+
+    fun handleGoogleOidcCallbackUri(rawUri: String): Boolean {
+        val parsed = org.nostrcivic.mobile.security.MediaImetaParser.parseGoogleOidcCallbackUri(rawUri)
+            ?: return false
+        val (idToken, state, error) = parsed
+        val expectedState = pendingGoogleState
+        val expectedNonce = pendingGoogleNonce
+        val issuedAt = pendingGoogleIssuedAtMs
+        // Single-use: clear pending challenge immediately on any callback attempt.
+        pendingGoogleState = null
+        pendingGoogleNonce = null
+        pendingGoogleIssuedAtMs = 0L
+
+        val expired = expectedState.isNullOrBlank() ||
+            expectedNonce.isNullOrBlank() ||
+            clockMs() - issuedAt > GOOGLE_OIDC_TTL_MS
+        if (expired || state.isNullOrBlank() || state != expectedState) {
+            _state.update {
+                it.copy(
+                    emailOtpStatus = "Google sign-in session expired or did not match. Please try again.",
+                    statusToast = "Google sign-in session mismatch."
+                )
+            }
+            return true
+        }
+        if (!error.isNullOrBlank() || idToken.isNullOrBlank()) {
+            _state.update {
+                it.copy(
+                    emailOtpStatus = "Google sign-in was cancelled.",
+                    statusToast = "Google sign-in was cancelled."
+                )
+            }
+            return true
+        }
+        _state.update { it.copy(emailOtpStatus = "Verifying Google sign-in…") }
+        ioScope.launch(ioDispatcher) {
+            val client = networkClient ?: SionNetworkClient()
+            val body = JSONObject()
+                .put("id_token", idToken)
+                .put("nonce", expectedNonce)
+                .toString()
+            client.postBoundedJson("$GUARDIAN_BASE_URL/zklogin/verify", body).onSuccess { respStr ->
+                val obj = runCatching { JSONObject(respStr) }.getOrNull()
+                val tok = obj?.optString("signup_proof_token", "").orEmpty()
+                if (obj?.optBoolean("ok", false) == true && tok.isNotBlank()) {
+                    vault.putSealedSecret("signup_email_proof_token", tok)
+                    val msg = obj.optString("message", "✓ Verified with Google! Your Gmail address is NOT stored.")
+                    _state.update {
+                        it.copy(
+                            emailVerified = true,
+                            emailOtpStatus = msg,
+                            statusToast = msg
+                        )
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            emailOtpStatus = "Could not verify Google sign-in. Try again or use Email Code.",
+                            statusToast = "Google sign-in could not be verified."
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        emailOtpStatus = err.message ?: "Could not verify Google sign-in. Try again or use Email Code.",
+                        statusToast = "Google sign-in could not be verified."
+                    )
+                }
+            }
+        }
+        return true
+    }
+
     fun notifyPrivateGooglePending() {
         _state.update {
             it.copy(
-                statusToast = "Private Google Sign-In is coming soon. Create an account in 10 seconds or use Passkey / QR."
+                statusToast = "Private Google Sign-In is temporarily unavailable. Create an account in 10 seconds or use Passkey / QR."
             )
         }
     }
@@ -1325,6 +1453,7 @@ class SionHorizonController(
 
     fun openDeepLinkUri(rawUri: String) {
         if (!isUnlocked()) return
+        if (handleGoogleOidcCallbackUri(rawUri)) return
         val parsed = org.nostrcivic.mobile.security.MediaImetaParser.parsePostDeepLink(rawUri)
         if (!parsed.present) return
         if (!parsed.valid || parsed.postId == null) {

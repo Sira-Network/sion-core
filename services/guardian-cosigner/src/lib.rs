@@ -12,6 +12,7 @@
 //! - Instant permanent revocation (`/revoke`) triggered automatically on Duress PIN.
 
 pub mod altcha;
+pub mod oidc_google;
 pub mod smtp_otp;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -198,6 +199,8 @@ struct PersistedStateV2 {
     extra_reserved_handles: BTreeSet<String>,
     #[serde(default)]
     released_reserved_handles: BTreeSet<String>,
+    #[serde(default)]
+    google_sub_commitments: BTreeMap<String, i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -338,6 +341,11 @@ pub struct GuardianCosignerService {
     oidc_google_client_id: Option<String>,
     oidc_google_issuer: String,
     oidc_pinned_jwks: Vec<OidcPublicJwkRecord>,
+    oidc_google_jwks: Vec<oidc_google::GoogleRsaJwk>,
+    oidc_jwks_has_static_override: bool,
+    oidc_jwks_fetched_at: i64,
+    oidc_jwks_last_attempt_at: i64,
+    oidc_pending_nonces: BTreeMap<String, i64>,
     admin_token: Option<String>,
     otp_store: smtp_otp::EmailOtpStore,
     smtp_config: smtp_otp::SmtpConfig,
@@ -390,6 +398,13 @@ impl GuardianCosignerService {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://accounts.google.com".to_string()),
             oidc_pinned_jwks: Self::load_oidc_pinned_jwks_from_env(),
+            oidc_google_jwks: Self::load_oidc_google_jwks_from_env(),
+            oidc_jwks_has_static_override: std::env::var("SION_OIDC_GOOGLE_JWKS_JSON")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty()),
+            oidc_jwks_fetched_at: 0,
+            oidc_jwks_last_attempt_at: 0,
+            oidc_pending_nonces: BTreeMap::new(),
             admin_token: Self::load_admin_token_from_env(),
             otp_store: smtp_otp::EmailOtpStore::new(master_key).map_err(|_| GuardianError::Crypto)?,
             smtp_config: smtp_otp::SmtpConfig::from_env(),
@@ -486,6 +501,7 @@ impl GuardianCosignerService {
                         suspended_npubs: BTreeSet::new(),
                         extra_reserved_handles: BTreeSet::new(),
                         released_reserved_handles: BTreeSet::new(),
+                        google_sub_commitments: BTreeMap::new(),
                     },
                     true,
                 )
@@ -519,6 +535,13 @@ impl GuardianCosignerService {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "https://accounts.google.com".to_string()),
             oidc_pinned_jwks: Self::load_oidc_pinned_jwks_from_env(),
+            oidc_google_jwks: Self::load_oidc_google_jwks_from_env(),
+            oidc_jwks_has_static_override: std::env::var("SION_OIDC_GOOGLE_JWKS_JSON")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty()),
+            oidc_jwks_fetched_at: 0,
+            oidc_jwks_last_attempt_at: 0,
+            oidc_pending_nonces: BTreeMap::new(),
             admin_token: Self::load_admin_token_from_env(),
             otp_store: smtp_otp::EmailOtpStore::new(master_key).map_err(|_| GuardianError::Crypto)?,
             smtp_config: smtp_otp::SmtpConfig::from_env(),
@@ -645,6 +668,62 @@ impl GuardianCosignerService {
             .unwrap_or_default()
     }
 
+    fn load_oidc_google_jwks_from_env() -> Vec<oidc_google::GoogleRsaJwk> {
+        std::env::var("SION_OIDC_GOOGLE_JWKS_JSON")
+            .ok()
+            .and_then(|s| oidc_google::parse_google_jwks_json(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn needs_google_jwks_refresh(&self, now_utc: i64, kid_hint: Option<&str>) -> bool {
+        if self.oidc_google_client_id.is_none() || self.oidc_jwks_has_static_override {
+            return false;
+        }
+        let since_attempt = now_utc.saturating_sub(self.oidc_jwks_last_attempt_at);
+        if self.oidc_jwks_last_attempt_at != 0
+            && since_attempt < oidc_google::GOOGLE_JWKS_REFRESH_COOLDOWN_SECS
+        {
+            return false;
+        }
+        let age = now_utc.saturating_sub(self.oidc_jwks_fetched_at);
+        if self.oidc_google_jwks.is_empty() {
+            return true;
+        }
+        if age >= oidc_google::GOOGLE_JWKS_TTL_SECS {
+            return true;
+        }
+        if let Some(kid) = kid_hint {
+            if !self.oidc_google_jwks.iter().any(|k| k.kid == kid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Single-flight cooldown reservation: stamps `oidc_jwks_last_attempt_at` under the write
+    /// lock before spawning an outbound JWKS fetch so failures and concurrent requests obey the
+    /// 60s cooldown.
+    pub fn begin_google_jwks_refresh(&mut self, now_utc: i64, kid_hint: Option<&str>) -> bool {
+        if !self.needs_google_jwks_refresh(now_utc, kid_hint) {
+            return false;
+        }
+        self.oidc_jwks_last_attempt_at = now_utc;
+        true
+    }
+
+    pub fn update_google_jwks(&mut self, keys: Vec<oidc_google::GoogleRsaJwk>, now_utc: i64) {
+        if !keys.is_empty() {
+            self.oidc_google_jwks = keys;
+            self.oidc_jwks_fetched_at = now_utc;
+        }
+    }
+
+    pub fn set_oidc_google_jwks(&mut self, keys: Vec<oidc_google::GoogleRsaJwk>, now_utc: i64) {
+        self.oidc_google_jwks = keys;
+        self.oidc_jwks_fetched_at = now_utc;
+        self.oidc_jwks_has_static_override = true;
+    }
+
     pub fn set_oidc_google_client_id(&mut self, client_id: Option<String>) {
         self.oidc_google_client_id = client_id
             .map(|s| s.trim().to_string())
@@ -723,6 +802,7 @@ impl GuardianCosignerService {
                 }),
             )),
             "/auth/altcha/challenge" => Some(self.issue_altcha_challenge(now_utc)),
+            "/auth/google/config" => None, // mutates RAM-only single-use nonce map
             "/auth/admin-session/check" => Some(match self.require_admin(headers) {
                 Ok(()) => HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "admin_authenticated": true })),
                 Err(resp) => resp,
@@ -795,6 +875,7 @@ impl GuardianCosignerService {
             ("GET", "/.well-known/nostr.json") => self.handle_nip05_well_known(query_str),
             ("POST", "/pair/create") => self.handle_pair_create(body, now_utc),
             ("POST", "/pair/claim") => self.handle_pair_claim(body, now_utc),
+            ("GET", "/auth/google/config") => self.handle_google_auth_config(now_utc),
             ("POST", "/zklogin/verify") => self.handle_zklogin_verify(body, now_utc),
             ("POST", "/enroll") => self.handle_enroll(body),
             ("POST", "/round1") => self.handle_round1(body, now_utc),
@@ -2447,14 +2528,127 @@ impl GuardianCosignerService {
         }
     }
 
-    fn handle_zklogin_verify(&mut self, _body: &[u8], _now_utc: i64) -> HttpResponse {
-        // Hard fail-closed until full Google RS256/JWT signature + enrolled commitment binding is wired.
-        // Prevents accepting caller-asserted zk_identity_commitment / ephemeral_session_pubkey proofs.
-        let _ = (&self.oidc_google_client_id, &self.oidc_google_issuer, &self.oidc_pinned_jwks);
-        HttpResponse::err(
-            503,
-            "Service Unavailable",
-            "Private Google Sign-In RS256/ZK verifier is not active yet — failing closed for safety",
+    fn handle_google_auth_config(&mut self, now_utc: i64) -> HttpResponse {
+        let Some(ref client_id) = self.oidc_google_client_id else {
+            return HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "enabled": false }));
+        };
+        // Prune expired RAM-only nonces (>300s) and cap map at 4096 entries
+        self.oidc_pending_nonces
+            .retain(|_, ts| now_utc.saturating_sub(*ts) <= 300);
+        if self.oidc_pending_nonces.len() >= 4096 {
+            if let Some(oldest) = self
+                .oidc_pending_nonces
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.oidc_pending_nonces.remove(&oldest);
+            }
+        }
+        let mut nonce_b = [0_u8; 16];
+        let mut state_b = [0_u8; 16];
+        if getrandom::fill(&mut nonce_b).is_err() || getrandom::fill(&mut state_b).is_err() {
+            return HttpResponse::err(500, "Internal Server Error", "CSPRNG unavailable");
+        }
+        let nonce = hex::encode(nonce_b);
+        let state = hex::encode(state_b);
+        self.oidc_pending_nonces.insert(nonce.clone(), now_utc);
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "enabled": true,
+                "client_id": client_id,
+                "issuer": self.oidc_google_issuer,
+                "nonce": nonce,
+                "state": state,
+                "expires_in_secs": 300,
+            }),
+        )
+    }
+
+    fn handle_zklogin_verify(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        let Some(ref client_id) = self.oidc_google_client_id else {
+            return HttpResponse::err(
+                503,
+                "Service Unavailable",
+                "Private Google Sign-In is not configured on this server",
+            );
+        };
+        if self.oidc_google_jwks.is_empty() {
+            return HttpResponse::err(
+                503,
+                "Service Unavailable",
+                "Google signing keys unavailable — retry shortly",
+            );
+        }
+        #[derive(Deserialize)]
+        struct VerifyReq {
+            id_token: String,
+            nonce: String,
+        }
+        let req: VerifyReq = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(_) => return HttpResponse::err(400, "Bad Request", "invalid Google verification payload"),
+        };
+        let nonce = req.nonce.trim().to_ascii_lowercase();
+        if nonce.len() != 32 || !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return HttpResponse::err(401, "Unauthorized", "invalid or expired sign-in challenge");
+        }
+        // Single-use nonce consumption: remove immediately before verification so replays always fail 401
+        let Some(issued_at) = self.oidc_pending_nonces.remove(&nonce) else {
+            return HttpResponse::err(401, "Unauthorized", "unknown or already-used sign-in challenge");
+        };
+        if now_utc.saturating_sub(issued_at) > 300 {
+            return HttpResponse::err(401, "Unauthorized", "sign-in challenge expired");
+        }
+        let claims = match oidc_google::verify_google_rs256_id_token(
+            &req.id_token,
+            client_id,
+            &self.oidc_google_issuer,
+            &nonce,
+            &self.oidc_google_jwks,
+            now_utc,
+        ) {
+            Ok(c) => c,
+            Err((code, msg)) => {
+                let reason = if code == 503 { "Service Unavailable" } else { "Unauthorized" };
+                return HttpResponse::err(code, reason, msg);
+            }
+        };
+        // Derive keyed HMAC commitment from (iss, sub); NEVER store email, name, or raw Google sub!
+        let mut mac_digest = Sha256::new();
+        mac_digest.update(self.master_key);
+        mac_digest.update(b"SION-OIDC-SUB-V1|");
+        mac_digest.update(claims.iss.as_bytes());
+        mac_digest.update(b"|");
+        mac_digest.update(claims.sub.as_bytes());
+        let commitment_hex = hex::encode(mac_digest.finalize());
+        let returning_user = self.state.google_sub_commitments.contains_key(&commitment_hex);
+        if !returning_user && self.state.google_sub_commitments.len() < 100_000 {
+            let mut next = self.state.clone();
+            next.google_sub_commitments.insert(commitment_hex.clone(), now_utc);
+            if self.persist_state(&next).is_err() {
+                return HttpResponse::err(500, "Internal Server Error", "could not persist verification state");
+            }
+            self.state = next;
+        }
+        let (signup_proof_token, identity_prefix) = self
+            .otp_store
+            .issue_signup_proof_for_commitment(&commitment_hex, now_utc);
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "verified": true,
+                "auth_mode": "google_oidc_private",
+                "signup_proof_token": signup_proof_token,
+                "identity_prefix": identity_prefix,
+                "returning_user": returning_user,
+                "message": "✓ Verified with Google! Your Gmail address is NOT stored.",
+            }),
         )
     }
 }
@@ -2659,8 +2853,49 @@ mod wave1_onboarding_tests {
             expires_at_utc: now + 7200,
         };
         svc.set_oidc_pinned_jwks(vec![jwk]);
-        // Even with client ID + pinned JWK set, fails closed 503 until real RS256/JWT verification is wired
+        // Even with client ID + legacy pinned JWK only (no RSA RS256 JWKS loaded), fails closed 503
         assert_eq!(svc.handle_http_request("POST", "/zklogin/verify", &req_body, now).status_code, 503);
+
+        // Single-flight cooldown: failed refresh attempt blocks retries for 60s
+        assert!(svc.begin_google_jwks_refresh(now, Some("missing-kid")));
+        assert!(!svc.begin_google_jwks_refresh(now, Some("missing-kid")));
+        assert!(!svc.begin_google_jwks_refresh(now + 30, Some("missing-kid")));
+        assert!(svc.begin_google_jwks_refresh(now + 60, Some("missing-kid")));
+
+        // /auth/google/config returns enabled=true with CSPRNG nonce & state when client ID is set
+        let cfg_res = svc.handle_http_request("GET", "/auth/google/config", &[], now);
+        assert_eq!(cfg_res.status_code, 200);
+        let cfg_j: serde_json::Value = serde_json::from_slice(&cfg_res.body).unwrap();
+        assert_eq!(cfg_j["enabled"], true);
+        assert_eq!(cfg_j["nonce"].as_str().unwrap().len(), 32);
+        assert_eq!(cfg_j["state"].as_str().unwrap().len(), 32);
+
+        // Forged nonce fails closed 401 when RSA JWKS are loaded
+        svc.set_oidc_google_jwks(
+            vec![oidc_google::GoogleRsaJwk {
+                kid: "k1".to_string(),
+                kty: "RSA".to_string(),
+                n: "AAAA".to_string(),
+                e: "AQAB".to_string(),
+                alg: Some("RS256".to_string()),
+            }],
+            now,
+        );
+        let bad_body = serde_json::to_vec(&serde_json::json!({
+            "id_token": "a.b.c",
+            "nonce": "0".repeat(32),
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/zklogin/verify", &bad_body, now).status_code, 401);
+        // Valid issued nonce with malformed token fails 401 AND consumes nonce (single-use)
+        let real_nonce = cfg_j["nonce"].as_str().unwrap();
+        let replay_body = serde_json::to_vec(&serde_json::json!({
+            "id_token": "a.b.c",
+            "nonce": real_nonce,
+        }))
+        .unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/zklogin/verify", &replay_body, now).status_code, 401);
+        assert!(!svc.oidc_pending_nonces.contains_key(real_nonce));
     }
 
     #[test]
