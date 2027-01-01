@@ -1085,11 +1085,11 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=43'), "index.html must bump app.js?v=43");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=43'), "index.html must bump styles.css?v=43");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v43";'), "sw.js must bump CACHE_NAME to sion-web-v43");
-  assert.ok(swSrc.includes('"/app.js?v=43"') && swSrc.includes('"/styles.css?v=43"') && !swSrc.includes("?v=42"), "sw.js PRECACHE_ROUTES must use ?v=43");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=43"') && pwaHtmlSrc.includes('href="/styles.css?v=43"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=44'), "index.html must bump app.js?v=44");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=44'), "index.html must bump styles.css?v=44");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v44";'), "sw.js must bump CACHE_NAME to sion-web-v44");
+  assert.ok(swSrc.includes('"/app.js?v=44"') && swSrc.includes('"/styles.css?v=44"') && !swSrc.includes("?v=43"), "sw.js PRECACHE_ROUTES must use ?v=44");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=44"') && pwaHtmlSrc.includes('href="/styles.css?v=44"'), "index.html must use root-relative app.js/styles.css paths");
   assert.ok(pwaHtmlSrc.includes('id="btn-social-file"'), "index.html must include Video / PDF composer button");
   {
     const { isSafeSameOriginBlossomUrl, parseImetaTags } = await import("../web-pwa-nsite/public/nostr_crypto.js");
@@ -1136,6 +1136,50 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.ok(cbJs.includes('BroadcastChannel("sion_google_oidc_v1")'), "OAuth callback.js must fall back to BroadcastChannel");
   assert.ok(swSrc.includes('url.pathname.startsWith("/auth/")'), "sw.js must bypass caching for /auth/ callbacks");
   assert.equal(appSrc.includes("noopener=no"), false, "app.js must not pass noopener=no to window.open");
+  // P0 Passkey/1Password BufferSource normalization & stuck onboarding feedback regressions
+  {
+    const { normalizeBufferSource } = await import("../web-pwa-nsite/public/app.js");
+    const { PasskeyPrfVault } = await import("../web-pwa-nsite/public/pwa_hardware.js");
+    const u8 = new Uint8Array([1, 2, 3, 4]);
+    assert.ok(normalizeBufferSource(u8) instanceof Uint8Array);
+    assert.deepEqual([...normalizeBufferSource(u8)], [1, 2, 3, 4]);
+    assert.deepEqual([...normalizeBufferSource(u8.buffer)], [1, 2, 3, 4]);
+    assert.deepEqual([...normalizeBufferSource([9, 8, 7])], [9, 8, 7]);
+    const serialized = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [String(i), i + 1]));
+    const normSer = normalizeBufferSource(serialized);
+    assert.ok(normSer instanceof Uint8Array && normSer.byteLength === 32 && normSer[0] === 1 && normSer[31] === 32);
+    assert.equal(normalizeBufferSource({}), null);
+    assert.equal(normalizeBufferSource("not-bytes"), null);
+    assert.equal(normalizeBufferSource(null), null);
+    assert.equal(normalizeBufferSource(undefined), null);
+    // Sparse array holes and oversized inputs MUST be rejected
+    const sparse = [1];
+    sparse.length = 32;
+    assert.equal(normalizeBufferSource(sparse), null, "sparse array must fail closed");
+    const bigArr = new Array(8193).fill(1);
+    assert.equal(normalizeBufferSource(bigArr), null, "oversized array must fail closed");
+    assert.equal(normalizeBufferSource(new Uint8Array(8193)), null, "oversized Uint8Array must fail closed");
+    const bigObj = {};
+    for (let i = 0; i < 8193; i++) bigObj[String(i)] = 1;
+    assert.equal(normalizeBufferSource(bigObj), null, "oversized plain object must fail closed");
+    let sparsePrfErr = "";
+    try {
+      await PasskeyPrfVault._deriveKey(sparse, new Uint8Array(32));
+    } catch (e) {
+      sparsePrfErr = String(e?.message || e);
+    }
+    assert.equal(sparsePrfErr, "invalid PRF", "PasskeyPrfVault._deriveKey must reject sparse array");
+    let prfErr = "";
+    try {
+      await PasskeyPrfVault._deriveKey({}, new Uint8Array(32));
+    } catch (e) {
+      prfErr = String(e?.message || e);
+    }
+    assert.equal(prfErr, "invalid PRF", "PasskeyPrfVault._deriveKey must reject {} with invalid PRF (never raw importKey TypeError)");
+  }
+  assert.ok(/function showOnboardingStep\(stepId\)\s*\{\s*clearDialogFeedback\("onb-feedback"\)/.test(appSrc), "showOnboardingStep must clear #onb-feedback");
+  assert.ok(/const finishToStep4 = \(\) => \{\s*clearDialogFeedback\("onb-feedback"\)/.test(appSrc), "finishToStep4 must clear #onb-feedback");
+  assert.equal(/Fingerprint setup failed:\s*" \+ \(e\?\.name/.test(appSrc), false, "enrollWebBiometric must not surface raw SubtleCrypto/TypeError text");
   const nginxSrc = fs.readFileSync(path.resolve(__dirname, "../../deploy/docker/nginx-web.conf"), "utf8");
   assert.equal(/location = \/relay[\s\S]{0,400}X-Forwarded-For \$remote_addr/.test(nginxSrc), false, "nginx-web.conf must strip client IPs on /relay");
   assert.ok(nginxSrc.includes("server_name siranetwork.org www.siranetwork.org;"), "nginx-web.conf must route siranetwork.org to Concept A static site");

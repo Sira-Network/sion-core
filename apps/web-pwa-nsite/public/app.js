@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=43";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=43";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=44";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=44";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   SAFE_BLOSSOM_MIMES,
@@ -69,6 +69,47 @@ async function loadJsQr() {
  * - Explicitly OMITS `authenticatorAttachment` so password managers (1Password etc.) appear.
  * - Sets `residentKey: "required"` + `requireResidentKey: true` for discoverable passkeys.
  */
+export function normalizeBufferSource(raw, maxBytes = 8192) {
+  if (!raw || !Number.isInteger(maxBytes) || maxBytes <= 0) return null;
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0 || raw.byteLength > maxBytes) return null;
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice();
+  }
+  if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === "[object ArrayBuffer]") {
+    if (raw.byteLength === 0 || raw.byteLength > maxBytes) return null;
+    return new Uint8Array(raw).slice();
+  }
+  if (Array.isArray(raw)) {
+    if (raw.length === 0 || raw.length > maxBytes) return null;
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(raw, i)) return null;
+      const v = raw[i];
+      if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+      out[i] = v;
+    }
+    return out;
+  }
+  if (typeof raw === "object") {
+    let count = 0;
+    for (const k in raw) {
+      if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+      count += 1;
+      if (count > maxBytes) return null;
+    }
+    if (count === 0) return null;
+    const out = new Uint8Array(count);
+    for (let i = 0; i < count; i++) {
+      if (!Object.prototype.hasOwnProperty.call(raw, String(i))) return null;
+      const v = raw[String(i)];
+      if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+      out[i] = v;
+    }
+    return out;
+  }
+  return null;
+}
+
 export function buildPasskeyCreateOptions({ challenge, userId, handle, displayName, hostname, prfSalt, includePrf = true }) {
   const cleanHandle = String(handle || "member").trim().replace(/^@+/, "") || "member";
   const opts = {
@@ -5166,6 +5207,8 @@ function mountBrowserUi() {
     $("vault-dialog")?.showModal();
   });
   $("btn-close-vault")?.addEventListener("click", () => $("vault-dialog")?.close());
+  $("vault-dialog")?.addEventListener("close", () => clearDialogFeedback("vault-feedback"));
+  $("advanced-dialog")?.addEventListener("close", () => clearDialogFeedback("adv-feedback"));
   $("btn-save-profile")?.addEventListener("click", async () => {
     profile.name = ($("profile-name")?.value.trim() || "Neighborhood Member").slice(0, 40);
     profile.handle = ($("profile-handle")?.value.trim() || "@neighbor").slice(0, 32);
@@ -5558,15 +5601,23 @@ function mountBrowserUi() {
   });
 
   async function derivePrfKey(prfOutput) {
-    if (!prfOutput) return null;
-    const raw = await crypto.subtle.importKey("raw", prfOutput, "HKDF", false, ["deriveKey"]);
-    return crypto.subtle.deriveKey(
-      { name: "HKDF", hash: "SHA-256", salt: new TextEncoder().encode("SION-PASSKEY-PRF-V1"), info: new TextEncoder().encode("vault-wrap") },
-      raw,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"]
-    );
+    const bytes = normalizeBufferSource(prfOutput, 64);
+    if (!bytes) return null;
+    try {
+      if (bytes.byteLength < 32 || bytes.every((b) => b === 0)) return null;
+      const raw = await crypto.subtle.importKey("raw", bytes, "HKDF", false, ["deriveKey"]);
+      return await crypto.subtle.deriveKey(
+        { name: "HKDF", hash: "SHA-256", salt: new TextEncoder().encode("SION-PASSKEY-PRF-V1"), info: new TextEncoder().encode("vault-wrap") },
+        raw,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"]
+      );
+    } catch {
+      return null;
+    } finally {
+      bytes.fill(0);
+    }
   }
 
   const BIO_IDB_NAME = "sion_bio_keystore_v1";
@@ -5673,7 +5724,8 @@ function mountBrowserUi() {
           throw firstErr;
         }
       }
-      if (!cred || !cred.rawId) {
+      const credIdBytes = cred ? normalizeBufferSource(cred.rawId) : null;
+      if (!credIdBytes || credIdBytes.byteLength === 0) {
         showToast("Fingerprint prompt cancelled — you can retry anytime.");
         return { ok: false, reason: "cancelled" };
       }
@@ -5687,30 +5739,31 @@ function mountBrowserUi() {
         aesKey = await derivePrfKey(prfRes);
       }
       if (!aesKey) {
-        // Fallback for browsers without WebAuthn PRF:
+        // Fallback for browsers or password managers (e.g. 1Password/Edge) without raw PRF BufferSource:
         // non-extractable AES-256-GCM key stored in IndexedDB, gated by real WebAuthn UV assertion.
         mode = "webauthn_idb";
         aesKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
         await saveNonExtractableBioKey(aesKey);
       }
       const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, secretPayload);
-      saveJsonStorage("passkey_cred_id", bytesToBase64(new Uint8Array(cred.rawId)));
+      saveJsonStorage("passkey_cred_id", bytesToBase64(credIdBytes));
       saveJsonStorage("passkey_prf_salt", bytesToBase64(prfSalt));
       saveJsonStorage("passkey_mode", mode);
       saveJsonStorage("passkey_wrapped_vault", { iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(ct)) });
       if ($("btn-unlock-passkey")) $("btn-unlock-passkey").hidden = false;
       if ($("btn-normal-unlock-bio")) $("btn-normal-unlock-bio").hidden = false;
       refreshVaultStatusPills();
-      showToast(mode === "prf" ? "✓ Fingerprint Unlock is active (hardware-bound)!" : "✓ Fingerprint Unlock is active on this device!");
+      showToast(mode === "prf" ? "✓ Fingerprint Unlock is active (hardware-bound)!" : "✓ Fingerprint / Passkey Unlock is active on this device!");
       return { ok: true, mode };
     } catch (e) {
+      try { console.warn("[sion-passkey]", e); } catch {}
       const msg = e?.name === "NotAllowedError"
         ? "Fingerprint prompt cancelled or timed out — tap again to retry or use your PIN."
         : e?.name === "NotSupportedError"
         ? "No Fingerprint/Face sensor available in this browser — use your PIN."
         : e?.name === "SecurityError"
         ? "Browser blocked Fingerprint on this domain (" + location.hostname + ")."
-        : "Fingerprint setup failed: " + (e?.name || "Error") + " — " + errText(e);
+        : "Passkey setup could not finish on this browser — try again or use your PIN.";
       showToast(msg);
       return { ok: false, reason: e?.name || "error" };
     }
@@ -5751,14 +5804,20 @@ function mountBrowserUi() {
         showErr("Fingerprint verification failed — enter your PIN.");
         return;
       }
-      const clientData = JSON.parse(new TextDecoder().decode(new Uint8Array(assertion.response.clientDataJSON)));
+      const clientDataBytes = normalizeBufferSource(assertion.response.clientDataJSON);
+      const authDataBytes = normalizeBufferSource(assertion.response.authenticatorData);
+      if (!clientDataBytes || !authDataBytes || authDataBytes.byteLength < 37) {
+        showErr("Fingerprint verification failed — enter your PIN.");
+        return;
+      }
+      const clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
       const gotChal = b64UrlToBytes(clientData.challenge);
       const chalMatch = gotChal.length === challenge.length && gotChal.every((b, i) => b === challenge[i]);
       if (!chalMatch || clientData.origin !== window.location.origin || clientData.type !== "webauthn.get") {
         showErr("Security check failed — enter your PIN.");
         return;
       }
-      const authFlags = new Uint8Array(assertion.response.authenticatorData)[32] || 0;
+      const authFlags = authDataBytes[32] || 0;
       // Require User Present (0x01) — allows password managers like 1Password that handle UV internally
       if ((authFlags & 0x01) !== 0x01) {
         showErr("Passkey did not confirm user presence — enter your PIN.");
@@ -7041,6 +7100,10 @@ function mountBrowserUi() {
   }
 
   function showOnboardingStep(stepId) {
+    clearDialogFeedback("onb-feedback");
+    if ($("onb-context-banner") && (stepId !== "onb-step-1" || isSignedIn())) {
+      $("onb-context-banner").hidden = true;
+    }
     for (const id of ["onb-step-1", "onb-step-2", "onb-step-3", "onb-step-4", "onb-restore-words", "onb-restore-qr"]) {
       const el = $(id);
       if (el) el.hidden = id !== stepId;
@@ -7081,7 +7144,12 @@ function mountBrowserUi() {
     });
 
     // Always-available dismiss buttons (Welcome screen NEVER traps users!)
+    dlg.addEventListener("close", () => {
+      clearDialogFeedback("onb-feedback");
+      if ($("onb-context-banner")) $("onb-context-banner").hidden = true;
+    });
     $("btn-close-onboarding")?.addEventListener("click", () => {
+      clearDialogFeedback("onb-feedback");
       if ($("onb-context-banner")) $("onb-context-banner").hidden = true;
       dlg.close?.();
     });
@@ -7603,6 +7671,8 @@ function mountBrowserUi() {
 
     // Screen 3 (two-stage so Fingerprint ALWAYS receives a fresh user click gesture!)
     const finishToStep4 = () => {
+      clearDialogFeedback("onb-feedback");
+      if ($("onb-context-banner")) $("onb-context-banner").hidden = true;
       if ($("onb-done-handle")) $("onb-done-handle").textContent = `${profile.name} (${profile.handle})`;
       saveJsonStorage("onboarding_v2_done", true);
       showOnboardingStep("onb-step-4");
@@ -7691,6 +7761,8 @@ function mountBrowserUi() {
     });
     $("onb-open-extra-lock")?.addEventListener("click", () => {
       dlg.close();
+      clearDialogFeedback("vault-feedback");
+      refreshVaultStatusPills();
       $("vault-dialog")?.showModal?.();
     });
     $("onb-finish")?.addEventListener("click", () => {

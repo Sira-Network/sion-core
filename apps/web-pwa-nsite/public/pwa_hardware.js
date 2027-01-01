@@ -1085,12 +1085,55 @@ export class PasskeyPrfVault {
     return out;
   }
 
+  static _toByteView(raw, maxBytes = 8192) {
+    if (!raw || !Number.isInteger(maxBytes) || maxBytes <= 0) return null;
+    if (ArrayBuffer.isView(raw)) {
+      if (raw.byteLength === 0 || raw.byteLength > maxBytes) return null;
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice();
+    }
+    if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === "[object ArrayBuffer]") {
+      if (raw.byteLength === 0 || raw.byteLength > maxBytes) return null;
+      return new Uint8Array(raw).slice();
+    }
+    if (Array.isArray(raw)) {
+      if (raw.length === 0 || raw.length > maxBytes) return null;
+      const out = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(raw, i)) return null;
+        const v = raw[i];
+        if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+        out[i] = v;
+      }
+      return out;
+    }
+    if (typeof raw === "object") {
+      let count = 0;
+      for (const k in raw) {
+        if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+        count += 1;
+        if (count > maxBytes) return null;
+      }
+      if (count === 0) return null;
+      const out = new Uint8Array(count);
+      for (let i = 0; i < count; i++) {
+        if (!Object.prototype.hasOwnProperty.call(raw, String(i))) return null;
+        const v = raw[String(i)];
+        if (!Number.isInteger(v) || v < 0 || v > 255) return null;
+        out[i] = v;
+      }
+      return out;
+    }
+    return null;
+  }
+
   static async _deriveKey(prfRaw, saltBytes) {
-    const prf = prfRaw instanceof Uint8Array
-      ? new Uint8Array(prfRaw.buffer, prfRaw.byteOffset, prfRaw.byteLength)
-      : new Uint8Array(prfRaw);
+    const prf = PasskeyPrfVault._toByteView(prfRaw, 64);
+    const salt = PasskeyPrfVault._toByteView(saltBytes, 64);
+    if (!prf || !salt) {
+      throw new Error("invalid PRF");
+    }
     try {
-      if (prf.byteLength < 32 || saltBytes.byteLength !== 32 || prf.every((b) => b === 0)) {
+      if (prf.byteLength < 32 || salt.byteLength !== 32 || prf.every((b) => b === 0)) {
         throw new Error("invalid PRF");
       }
       const baseKey = await crypto.subtle.importKey("raw", prf, "HKDF", false, ["deriveKey"]);
@@ -1098,7 +1141,7 @@ export class PasskeyPrfVault {
         {
           name: "HKDF",
           hash: "SHA-256",
-          salt: saltBytes,
+          salt,
           info: new TextEncoder().encode("SION-PASSKEY-PRF-WRAP-V1"),
         },
         baseKey,
@@ -1148,7 +1191,11 @@ export class PasskeyPrfVault {
       if (!prfOut) {
         return { ok: false, fallbackRequired: "pin_or_guardian", reason: "prf_unsupported" };
       }
-      const credIdB64 = PasskeyPrfVault._b64(new Uint8Array(cred.rawId));
+      const rawIdBytes = PasskeyPrfVault._toByteView(cred?.rawId, 1024);
+      if (!rawIdBytes) {
+        return { ok: false, fallbackRequired: "pin_or_guardian", reason: "invalid_credential_id" };
+      }
+      const credIdB64 = PasskeyPrfVault._b64(rawIdBytes);
       if (!PasskeyPrfVault._isSafeAadField(credIdB64)) {
         return { ok: false, fallbackRequired: "pin_or_guardian", reason: "invalid_credential_id" };
       }
