@@ -28,7 +28,11 @@ data class RelayPostEvent(
     val createdAt: Long,
     val kind: Int,
     val content: String,
-    val wardTag: String?
+    val wardTag: String?,
+    val dTag: String? = null,
+    val pTag: String? = null,
+    val roomTag: String? = null,
+    val rawJson: String = ""
 )
 
 /**
@@ -40,7 +44,8 @@ data class RelayPostEvent(
  */
 class SionNetworkClient(
     private val eventVerifier: (String) -> Boolean = { false },
-    private val onIncomingEvent: (RelayPostEvent) -> Unit = {}
+    private val onIncomingEvent: (RelayPostEvent) -> Unit = {},
+    private val useLocalTorSocksProxy: Boolean = false
 ) {
     companion object {
         const val MAX_FRAME_BYTES = 512 * 1024
@@ -62,8 +67,52 @@ class SionNetworkClient(
         }
     }
 
+    internal val torPlaceholderDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> =
+            listOf(InetAddress.getByAddress(hostname, byteArrayOf(127, 0, 0, 1)))
+    }
+
+    internal fun toUnresolvedSocksEndpoint(endpoint: java.net.SocketAddress): java.net.SocketAddress =
+        if (endpoint is java.net.InetSocketAddress) {
+            java.net.InetSocketAddress.createUnresolved(endpoint.hostString, endpoint.port)
+        } else {
+            endpoint
+        }
+
+    private inner class TorSocks5hSocketFactory(
+        private val proxyHost: String = "127.0.0.1",
+        private val proxyPort: Int = 9050
+    ) : javax.net.SocketFactory() {
+        private val socksProxy = java.net.Proxy(
+            java.net.Proxy.Type.SOCKS,
+            java.net.InetSocketAddress(proxyHost, proxyPort)
+        )
+        override fun createSocket(): java.net.Socket = object : java.net.Socket(socksProxy) {
+            override fun connect(endpoint: java.net.SocketAddress, timeout: Int) {
+                super.connect(toUnresolvedSocksEndpoint(endpoint), timeout)
+            }
+        }
+        override fun createSocket(host: String, port: Int): java.net.Socket =
+            createSocket().apply { connect(java.net.InetSocketAddress.createUnresolved(host, port), 6_000) }
+        override fun createSocket(host: String, port: Int, localHost: InetAddress?, localPort: Int): java.net.Socket =
+            createSocket(host, port)
+        override fun createSocket(host: InetAddress, port: Int): java.net.Socket =
+            createSocket().apply { connect(java.net.InetSocketAddress.createUnresolved(host.hostName, port), 6_000) }
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress?, localPort: Int): java.net.Socket =
+            createSocket(address, port)
+    }
+
     private val client = OkHttpClient.Builder()
-        .dns(publicPinnedDns)
+        .apply {
+            if (useLocalTorSocksProxy) {
+                // Prevent system DNS leakage: placeholder Dns preserves hostname, SocketFactory forces SOCKS5h unresolved connect.
+                dns(torPlaceholderDns)
+                proxy(java.net.Proxy.NO_PROXY)
+                socketFactory(TorSocks5hSocketFactory())
+            } else {
+                dns(publicPinnedDns)
+            }
+        }
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
@@ -111,7 +160,7 @@ class SionNetworkClient(
                     .put("sion-horizon-feed")
                     .put(
                         JSONObject()
-                            .put("kinds", JSONArray().put(1).put(1068).put(30405).put(33880))
+                            .put("kinds", JSONArray().put(1).put(443).put(444).put(445).put(1059).put(1068).put(30000).put(30405).put(33880))
                             .put("limit", 40)
                     )
                 webSocket.send(sub.toString())
@@ -226,11 +275,18 @@ class SionNetworkClient(
             if (!eventVerifier(ev.toString())) return null
             val tags = ev.optJSONArray("tags")
             var ward: String? = null
+            var dTag: String? = null
+            var pTag: String? = null
+            var roomTag: String? = null
             if (tags != null) {
                 for (i in 0 until tags.length()) {
                     val t = tags.optJSONArray(i) ?: continue
-                    if (t.length() >= 2 && t.optString(0) == "ward") {
-                        ward = t.optString(1)
+                    if (t.length() < 2) continue
+                    when (t.optString(0)) {
+                        "ward" -> ward = t.optString(1)
+                        "d" -> dTag = t.optString(1)
+                        "p" -> if (pTag == null) pTag = t.optString(1)
+                        "room" -> roomTag = t.optString(1)
                     }
                 }
             }
@@ -240,7 +296,11 @@ class SionNetworkClient(
                 createdAt = ev.optLong("created_at", 0L),
                 kind = ev.optInt("kind", 1),
                 content = ev.optString("content", ""),
-                wardTag = ward
+                wardTag = ward,
+                dTag = dTag,
+                pTag = pTag,
+                roomTag = roomTag,
+                rawJson = ev.toString()
             )
         } catch (_: Exception) {
             null

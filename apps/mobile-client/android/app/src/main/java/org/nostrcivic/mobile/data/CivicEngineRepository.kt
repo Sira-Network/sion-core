@@ -362,6 +362,123 @@ class CivicEngineRepository(
         frame.toString()
     }
 
+    fun createMarmotKeyPackage(nowUtc: Long = System.currentTimeMillis() / 1000L): Result<Pair<String, String>> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "create_marmot_key_package")
+            .put("now_utc", nowUtc)
+            .toString()
+        val res = JSONObject(backend.dispatchJsonRpc(cmd))
+        res.getString("key_package_id") to res.getString("key_package_public_json")
+    }
+
+    fun joinMarmotRoomFromWelcome(welcomeFrame: JSONObject): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "join_marmot_room_from_welcome")
+            .put("welcome_frame", welcomeFrame)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun decryptMarmotMessage(roomId: String, frame: JSONObject): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "decrypt_marmot_message")
+            .put("room_id", roomId)
+            .put("frame", frame)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun applyMarmotCommit(
+        roomId: String,
+        commitFrame: JSONObject,
+        nowUtc: Long = System.currentTimeMillis() / 1000L
+    ): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "apply_marmot_commit")
+            .put("room_id", roomId)
+            .put("commit_frame", commitFrame)
+            .put("now_utc", nowUtc)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun signPrivacyEvent(
+        kind: Int,
+        tags: List<List<String>>,
+        content: String,
+        nowUtc: Long = System.currentTimeMillis() / 1000L
+    ): Result<JSONObject> = runCatching {
+        val tagsArr = org.json.JSONArray()
+        tags.forEach { t ->
+            val inner = org.json.JSONArray()
+            t.forEach { inner.put(it) }
+            tagsArr.put(inner)
+        }
+        val cmd = JSONObject()
+            .put("op", "sign_privacy_event")
+            .put("kind", kind)
+            .put("tags", tagsArr)
+            .put("content", content)
+            .put("now_utc", nowUtc)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd)).getJSONObject("signed_event")
+    }
+
+    fun nip17UnwrapDmSelf(giftWrap: JSONObject): Result<Triple<String, String, Long>> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "nip17_unwrap_dm_self")
+            .put("gift_wrap", giftWrap)
+            .toString()
+        val res = JSONObject(backend.dispatchJsonRpc(cmd))
+        Triple(
+            res.getString("sender_pubkey_hex"),
+            res.getString("content"),
+            res.optLong("created_at", 0L)
+        )
+    }
+
+    fun createMarmotDmRoom(
+        peerPubkeyHex: String,
+        peerKeyPackagePublicJson: String,
+        nowUtc: Long = System.currentTimeMillis() / 1000L
+    ): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "create_marmot_dm_room")
+            .put("peer_pubkey_hex", peerPubkeyHex)
+            .put("peer_key_package_public_json", peerKeyPackagePublicJson)
+            .put("now_utc", nowUtc)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun rotateMarmotEpoch(roomId: String, nowUtc: Long = System.currentTimeMillis() / 1000L): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "rotate_marmot_epoch")
+            .put("room_id", roomId)
+            .put("now_utc", nowUtc)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun encryptPrivateFollows(pubkeys: List<String>): Result<String> = runCatching {
+        val arr = org.json.JSONArray()
+        pubkeys.forEach { arr.put(it) }
+        val cmd = JSONObject()
+            .put("op", "encrypt_private_follows")
+            .put("pubkeys", arr)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd)).getString("ciphertext")
+    }
+
+    fun decryptPrivateFollows(ciphertext: String): Result<List<String>> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "decrypt_private_follows")
+            .put("ciphertext", ciphertext)
+            .toString()
+        val arr = JSONObject(backend.dispatchJsonRpc(cmd)).optJSONArray("pubkeys") ?: org.json.JSONArray()
+        (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { pk -> pk.length == 64 } }
+    }
+
     fun nip17WrapDm(
         recipientHex: String,
         plaintext: String,

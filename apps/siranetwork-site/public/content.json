@@ -1,0 +1,53 @@
+{
+  "generatedAt": "2027-01-01",
+  "site": {
+    "heroHeadline": "News, voice, and community that stay alive when networks go dark.",
+    "heroSub": "SiON Core is an open, privacy-first platform where everyday phones form a resilient neighborhood mesh — with zero ad tracking and instant encrypted chat.",
+    "aboutTitle": "Open civic software owned by its community.",
+    "aboutBody": "Sira Network stewards the open-source SiON Core platform — publishing transparent apps, relay specifications, and plain-English guides so cities, campus groups, and local journalists can communicate without algorithmic manipulation or surveillance.",
+    "stats": [
+      {
+        "label": "Open Source",
+        "value": "100% Core"
+      },
+      {
+        "label": "Local Search",
+        "value": "0.25 ms"
+      },
+      {
+        "label": "Languages",
+        "value": "23 Indian"
+      },
+      {
+        "label": "Ad Trackers",
+        "value": "Zero"
+      }
+    ]
+  },
+  "posts": [
+    {
+      "slug": "2027-01-01-sion-core-v41",
+      "title": "SiON Core v41: Forward-Secret 1:1 Chat, Private Follows & Global Search",
+      "tag": "Release",
+      "date": "2027-01-01",
+      "summary": "1:1 private messages now rotate encryption keys automatically, follow lists stay encrypted, relays strip client IPs, and Explore searches thousands of posts in milliseconds.",
+      "body": "Every private 1:1 chat between supported devices now runs inside a two-member encrypted group with automatic key rotation every 10 messages. Your follow list is encrypted end-to-end before leaving your device, and our relay strips client IP addresses so your network location is never stored alongside your posts.\n\nExplore search is now backed by an in-memory inverted index covering thousands of verified public posts, returning results in under a millisecond on typical queries."
+    },
+    {
+      "slug": "2026-12-29-forward-secret-groups",
+      "title": "How Forward-Secret Group Chats Protect Local Reporters",
+      "tag": "Privacy",
+      "date": "2026-12-29",
+      "summary": "Group rooms rotate encryption keys automatically and hide group identifiers so relays cannot map who talks to whom.",
+      "body": "Traditional messaging relays see who talks to whom and when. SiON Core wraps encrypted group rooms inside rotating keys and blinded routing tags, so even if a device or relay is inspected later, past conversations remain sealed.\n\nEach member can rotate their leaf key at any time, healing the group immediately after a suspected device compromise."
+    },
+    {
+      "slug": "2026-12-22-volunteer-relay",
+      "title": "Running a Volunteer Relay on a Spare Mini-PC",
+      "tag": "Community",
+      "date": "2026-12-22",
+      "summary": "Notes from community pilots keeping local updates reachable with minimal power and bandwidth.",
+      "body": "A single low-power mini-PC or cloud node can keep an entire neighborhood connected during mobile slowdowns. Volunteer relays replicate signed public updates automatically without holding private chat keys or personal email addresses.\n\nFollow the open-core setup guide on GitHub to deploy your own node in minutes."
+    }
+  ]
+}

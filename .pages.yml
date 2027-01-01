@@ -1,0 +1,79 @@
+media:
+  input: apps/siranetwork-site/public/uploads
+  output: /uploads
+
+content:
+  - name: site
+    label: Site Settings & About
+    type: file
+    path: apps/siranetwork-site/content/site.json
+    format: json
+    fields:
+      - name: heroHeadline
+        label: Hero Headline
+        type: string
+        required: true
+      - name: heroSub
+        label: Hero Subtitle
+        type: text
+        required: true
+      - name: aboutTitle
+        label: About Heading
+        type: string
+        required: true
+      - name: aboutBody
+        label: About Copy
+        type: text
+        required: true
+      - name: stats
+        label: Key Metrics (4 cards)
+        type: object
+        list: true
+        fields:
+          - name: label
+            label: Label
+            type: string
+            required: true
+          - name: value
+            label: Value
+            type: string
+            required: true
+
+  - name: posts
+    label: Blog Posts
+    type: collection
+    path: apps/siranetwork-site/content/posts
+    extension: md
+    format: yaml-frontmatter
+    create: true
+    filename: "{year}-{month}-{day}-{primary}.md"
+    view:
+      fields: [title, tag, date]
+      primary: title
+      sort: [date]
+      default:
+        sort: date
+        order: desc
+    fields:
+      - name: title
+        label: Title
+        type: string
+        required: true
+      - name: tag
+        label: Category
+        type: select
+        options:
+          values: [Release, Privacy, Community]
+        required: true
+      - name: date
+        label: Publish Date
+        type: date
+        required: true
+      - name: summary
+        label: Short Summary
+        type: text
+        required: true
+      - name: body
+        label: Article Body
+        type: rich-text
+        required: true

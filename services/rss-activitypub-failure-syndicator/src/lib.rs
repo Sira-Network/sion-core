@@ -625,7 +625,7 @@ impl FailureSyndicatorService {
         })
     }
 
-    /// Serves RSS 2.0, WebFinger, ActivityPub Actor/Outbox, Ward CHI JSON, and RTI PDF endpoints.
+/// Serves RSS 2.0, WebFinger, ActivityPub Actor/Outbox, Ward CHI JSON, and RTI PDF endpoints.
     pub fn handle_http_get(&self, raw_target: &str, now_utc: i64) -> SyndicatorHttpResponse {
         let (path, query) = raw_target
             .split_once('?')
@@ -809,6 +809,31 @@ impl FailureSyndicatorService {
                 content_type: "application/xml; charset=utf-8",
                 body: self.seo_index.render_sitemap_xml().into_bytes(),
             },
+            ["seo", "search"] => {
+                let mut q_val = String::new();
+                let mut limit_val = 20_usize;
+                if let Some(qs) = query {
+                    for pair in qs.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            match k {
+                                "q" => q_val = percent_decode_lossy(v),
+                                "limit" => {
+                                    if let Ok(n) = v.parse::<usize>() {
+                                        limit_val = n.clamp(1, 50);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let payload = self.seo_index.search_json(&q_val, limit_val);
+                SyndicatorHttpResponse {
+                    status_code: 200,
+                    content_type: "application/json; charset=utf-8",
+                    body: payload.to_string().into_bytes(),
+                }
+            }
             ["seo", "p", id] => {
                 if !seo::is_hex64_lower(id) {
                     return SyndicatorHttpResponse {
@@ -845,6 +870,39 @@ impl FailureSyndicatorService {
                 body: b"{\"error\":\"not found\"}".to_vec(),
             },
         }
+    }
+}
+
+fn percent_decode_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(256));
+    let mut i = 0;
+    while i < bytes.len() && out.len() < 256 {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

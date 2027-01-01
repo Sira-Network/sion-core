@@ -186,6 +186,21 @@ pub enum WebRpcCommand {
         commit_frame: MarmotGroupFrame,
         now_utc: i64,
     },
+    RotateMarmotEpoch {
+        room_id: String,
+        now_utc: i64,
+    },
+    CreateMarmotDmRoom {
+        peer_pubkey_hex: String,
+        peer_key_package_public_json: String,
+        now_utc: i64,
+    },
+    EncryptPrivateFollows {
+        pubkeys: Vec<String>,
+    },
+    DecryptPrivateFollows {
+        ciphertext: String,
+    },
     ListMarmotRooms,
     ProvisionVaultRemote {
         primary_pin: String,
@@ -225,6 +240,9 @@ pub enum WebRpcCommand {
         recipient_xonly_pk_hex: String,
         plaintext: String,
         now_utc: i64,
+    },
+    Nip17UnwrapDmSelf {
+        gift_wrap: crate::nostr_event::Nip01SignedEvent,
     },
     Nip17UnwrapDm {
         recipient_sk_hex: String,
@@ -383,6 +401,12 @@ pub enum WebRpcCommand {
         reporter_role: String,
         #[serde(default)]
         ai_edited: bool,
+        now_utc: i64,
+    },
+    SignPrivacyEvent {
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
         now_utc: i64,
     },
     VerifyNip01Event {
@@ -734,6 +758,38 @@ pub fn dispatch_runtime_json_command(
             let (epoch, h_tag) = runtime.apply_marmot_commit(&room_id, &commit_frame, now_utc)?;
             json!({ "room_id": room_id, "epoch": epoch, "blinded_h_tag": h_tag })
         }
+        WebRpcCommand::RotateMarmotEpoch { room_id, now_utc } => {
+            let (epoch, h_tag, commit_frame) = runtime.rotate_marmot_epoch(&room_id, now_utc)?;
+            json!({
+                "room_id": room_id,
+                "epoch": epoch,
+                "blinded_h_tag": h_tag,
+                "commit_frame": commit_frame,
+            })
+        }
+        WebRpcCommand::CreateMarmotDmRoom {
+            peer_pubkey_hex,
+            peer_key_package_public_json,
+            now_utc,
+        } => {
+            let (room_id, epoch, h_tag, commit_frame, welcome_frame) = runtime
+                .create_marmot_dm_room(&peer_pubkey_hex, &peer_key_package_public_json, now_utc)?;
+            json!({
+                "room_id": room_id,
+                "epoch": epoch,
+                "blinded_h_tag": h_tag,
+                "commit_frame": commit_frame,
+                "welcome_frame": welcome_frame,
+            })
+        }
+        WebRpcCommand::EncryptPrivateFollows { pubkeys } => {
+            let (ciphertext, count) = runtime.encrypt_private_follows(pubkeys)?;
+            json!({ "ciphertext": ciphertext, "count": count })
+        }
+        WebRpcCommand::DecryptPrivateFollows { ciphertext } => {
+            let pubkeys = runtime.decrypt_private_follows(&ciphertext)?;
+            json!({ "pubkeys": pubkeys })
+        }
         WebRpcCommand::ListMarmotRooms => {
             let rooms: Vec<Value> = runtime
                 .list_marmot_rooms()?
@@ -927,6 +983,15 @@ pub fn dispatch_runtime_json_command(
             let gift_wrap =
                 runtime.nip17_wrap_dm_self(&recipient_xonly_pk_hex, &plaintext, now_utc)?;
             json!({ "gift_wrap": gift_wrap })
+        }
+        WebRpcCommand::Nip17UnwrapDmSelf { gift_wrap } => {
+            let (sender_pubkey_hex, content, created_at) =
+                runtime.nip17_unwrap_dm_self(&gift_wrap)?;
+            json!({
+                "sender_pubkey_hex": sender_pubkey_hex,
+                "content": content,
+                "created_at": created_at,
+            })
         }
         WebRpcCommand::Nip17UnwrapDm {
             recipient_sk_hex,
@@ -1169,6 +1234,15 @@ pub fn dispatch_runtime_json_command(
             now_utc,
         } => {
             let ev = runtime.sign_social_note(&content, &ward_id, &reporter_role, ai_edited, now_utc)?;
+            json!({ "signed_event": ev })
+        }
+        WebRpcCommand::SignPrivacyEvent {
+            kind,
+            tags,
+            content,
+            now_utc,
+        } => {
+            let ev = runtime.sign_privacy_event(kind, tags, content, now_utc)?;
             json!({ "signed_event": ev })
         }
         WebRpcCommand::VerifyNip01Event { event } => {

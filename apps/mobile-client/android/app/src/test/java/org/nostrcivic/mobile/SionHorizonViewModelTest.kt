@@ -37,7 +37,8 @@ private class StubVaultBackend(
     var photoAction: String = "CREATED_CANONICAL_ISSUE",
     var matchedIssueId: String? = null,
     var selfTestEnginesJson: String? = null,
-    var onRunDiagnostics: (() -> Unit)? = null
+    var onRunDiagnostics: (() -> Unit)? = null,
+    var recordedRpcCommands: MutableList<String> = mutableListOf()
 ) : CivicEngineBackend {
     private var primary = ""
     private var duress = ""
@@ -50,28 +51,50 @@ private class StubVaultBackend(
         primary -> """{"mode":"PRIMARY_CITIZEN"}"""
         else -> error("Incorrect PIN")
     }
-    override fun dispatchJsonRpc(commandJson: String): String = when {
-        commandJson.contains("provision_vault_from_secret") -> {
-            val obj = org.json.JSONObject(commandJson)
-            primary = obj.optString("primary_pin", "")
-            duress = obj.optString("duress_pin", "")
-            """{"npub_xonly_hex":"${"a".repeat(64)}","cloud_share":"share","auth_token_sha256":"${"b".repeat(64)}","enroll_sig_hex":"${"c".repeat(128)}","recovery_words_12":"abandon ability able about above absent absorb abstract absurd abuse access accident"}"""
+    override fun dispatchJsonRpc(commandJson: String): String {
+        recordedRpcCommands.add(commandJson)
+        return when {
+            commandJson.contains("provision_vault_from_secret") -> {
+                val obj = org.json.JSONObject(commandJson)
+                primary = obj.optString("primary_pin", "")
+                duress = obj.optString("duress_pin", "")
+                """{"npub_xonly_hex":"${"a".repeat(64)}","cloud_share":"share","auth_token_sha256":"${"b".repeat(64)}","enroll_sig_hex":"${"c".repeat(128)}","recovery_words_12":"abandon ability able about above absent absorb abstract absurd abuse access accident"}"""
+            }
+            commandJson.contains("export_vault_snapshot") -> """{"snapshot_json":"{\"ok\":true}"}"""
+            commandJson.contains("import_vault_snapshot") -> {
+                importCount += 1
+                if (failImport) error("import boom")
+                """{"ok":true}"""
+            }
+            commandJson.contains("run_self_diagnostics") -> {
+                onRunDiagnostics?.invoke()
+                """{"engines":${selfTestEnginesJson ?: default14EnginesJson()}}"""
+            }
+            commandJson.contains("sign_social_note") -> {
+                if (failSign) error("decoy mode")
+                """{"signed_event":{"id":"ev1","pubkey":"pk1","kind":1,"created_at":1,"tags":[],"content":"hi","sig":"sig1"}}"""
+            }
+            commandJson.contains("encrypt_private_follows") -> """{"ciphertext":"opaque-nip44-ct","count":1}"""
+            commandJson.contains("decrypt_private_follows") -> """{"pubkeys":["${"d".repeat(64)}"]}"""
+            commandJson.contains("sign_privacy_event") -> {
+                val obj = org.json.JSONObject(commandJson)
+                val kind = obj.getInt("kind")
+                val tags = obj.optJSONArray("tags") ?: org.json.JSONArray()
+                val content = obj.optString("content", "")
+                org.json.JSONObject().put(
+                    "signed_event",
+                    org.json.JSONObject()
+                        .put("id", "e".repeat(64))
+                        .put("pubkey", "a".repeat(64))
+                        .put("kind", kind)
+                        .put("created_at", 1L)
+                        .put("tags", tags)
+                        .put("content", content)
+                        .put("sig", "f".repeat(128))
+                ).toString()
+            }
+            else -> """{"ok":true}"""
         }
-        commandJson.contains("export_vault_snapshot") -> """{"snapshot_json":"{\"ok\":true}"}"""
-        commandJson.contains("import_vault_snapshot") -> {
-            importCount += 1
-            if (failImport) error("import boom")
-            """{"ok":true}"""
-        }
-        commandJson.contains("run_self_diagnostics") -> {
-            onRunDiagnostics?.invoke()
-            """{"engines":${selfTestEnginesJson ?: default14EnginesJson()}}"""
-        }
-        commandJson.contains("sign_social_note") -> {
-            if (failSign) error("decoy mode")
-            """{"signed_event":{"id":"ev1","pubkey":"pk1","kind":1,"created_at":1,"tags":[],"content":"hi","sig":"sig1"}}"""
-        }
-        else -> """{"ok":true}"""
     }
     override fun submitPhotoReport(
         statutoryRuleId: String, title: String, summary: String, geohash7: String,
@@ -684,5 +707,144 @@ class SionHorizonViewModelTest {
         assertFalse(signedIn.state.value.betaOptIn)
         signedIn.toggleBetaOptIn()
         assertTrue(signedIn.state.value.betaOptIn)
+    }
+
+    @Test
+    fun v41PrivacyFollowsTorProxyAndRelayEventRouting() {
+        val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
+        vault.putSealedSecret("guardian_npub_hex", "a".repeat(64))
+        val backend = StubVaultBackend()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = false),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        val bobPk = "b".repeat(64)
+
+        // Follow and unfollow back to empty: BOTH must encrypt & sign kind:30000 with zero plaintext 'p' tags
+        ctrl.toggleFollow(bobPk)
+        assertTrue(bobPk in ctrl.state.value.followingPubkeys)
+        ctrl.toggleFollow(bobPk)
+        assertFalse(bobPk in ctrl.state.value.followingPubkeys)
+
+        val encryptCmds = backend.recordedRpcCommands.filter { it.contains("encrypt_private_follows") }
+        assertEquals(2, encryptCmds.size)
+        val signPrivacyCmds = backend.recordedRpcCommands.filter { it.contains("sign_privacy_event") }
+        assertEquals(2, signPrivacyCmds.size)
+        for (cmdStr in signPrivacyCmds) {
+            val obj = org.json.JSONObject(cmdStr)
+            assertEquals(30000, obj.getInt("kind"))
+            val tags = obj.getJSONArray("tags")
+            assertEquals(1, tags.length())
+            val dTag = tags.getJSONArray(0)
+            assertEquals("d", dTag.getString(0))
+            assertEquals("sion-private-follows", dTag.getString(1))
+            assertFalse("Must never emit plaintext 'p' tag", cmdStr.contains("\"p\""))
+        }
+
+        // kind: 443 (matching pubkey), kind: 444 (dm-* dropped), and kind: 30000 (authoritative replace + newer ts)
+        val initialPostCount = ctrl.state.value.posts.size
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "1".repeat(64),
+                pubkey = bobPk,
+                createdAt = 1_767_200_000L,
+                kind = 443,
+                content = """{"identity_xonly_pubkey_hex":"$bobPk"}""",
+                wardTag = null
+            )
+        )
+        assertEquals(initialPostCount, ctrl.state.value.posts.size)
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "4".repeat(64),
+                pubkey = bobPk,
+                createdAt = 1_767_200_000L,
+                kind = 444,
+                content = "{}",
+                wardTag = null,
+                roomTag = "dm-aaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb"
+            )
+        )
+        assertEquals(initialPostCount, ctrl.state.value.posts.size)
+        // Stale kind:30000 (createdAt=1) must be ignored
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "5".repeat(64),
+                pubkey = "a".repeat(64),
+                createdAt = 1L,
+                kind = 30000,
+                content = "opaque-nip44-ct",
+                wardTag = null,
+                dTag = "sion-private-follows"
+            )
+        )
+        assertFalse("d".repeat(64) in ctrl.state.value.followingPubkeys)
+        // Wrong author kind:30000 must be ignored
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "6".repeat(64),
+                pubkey = bobPk,
+                createdAt = 9_999_999_999L,
+                kind = 30000,
+                content = "opaque-nip44-ct",
+                wardTag = null,
+                dTag = "sion-private-follows"
+            )
+        )
+        assertFalse("d".repeat(64) in ctrl.state.value.followingPubkeys)
+        // Newer self-authored kind:30000 replaces followingPubkeys cleanly
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "2".repeat(64),
+                pubkey = "a".repeat(64),
+                createdAt = 9_999_999_999L,
+                kind = 30000,
+                content = "opaque-nip44-ct",
+                wardTag = null,
+                dTag = "sion-private-follows"
+            )
+        )
+        assertEquals(initialPostCount, ctrl.state.value.posts.size)
+        assertEquals(setOf("d".repeat(64)), ctrl.state.value.followingPubkeys)
+
+        // SionNetworkClient Tor-safe placeholder DNS + unresolved SOCKS5h endpoint + tag extraction
+        val torClient = org.nostrcivic.mobile.net.SionNetworkClient(
+            eventVerifier = { true },
+            useLocalTorSocksProxy = true
+        )
+        val fakeAddrs = torClient.torPlaceholderDns.lookup("nonexistent.invalid.onion")
+        assertEquals(1, fakeAddrs.size)
+        assertEquals("nonexistent.invalid.onion", fakeAddrs[0].hostName)
+        val unresolved = torClient.toUnresolvedSocksEndpoint(
+            java.net.InetSocketAddress(fakeAddrs[0], 443)
+        ) as java.net.InetSocketAddress
+        assertTrue(unresolved.isUnresolved)
+        assertEquals("nonexistent.invalid.onion", unresolved.hostString)
+        assertEquals(443, unresolved.port)
+
+        val rawFrame = org.json.JSONArray()
+            .put("EVENT")
+            .put("sub")
+            .put(
+                org.json.JSONObject()
+                    .put("id", "3".repeat(64))
+                    .put("pubkey", bobPk)
+                    .put("created_at", 1_767_200_002L)
+                    .put("kind", 444)
+                    .put("tags", org.json.JSONArray()
+                        .put(org.json.JSONArray().put("d").put("sion-private-follows"))
+                        .put(org.json.JSONArray().put("p").put("a".repeat(64)))
+                        .put(org.json.JSONArray().put("room").put("dm-1234567890abcdef")))
+                    .put("content", "{}")
+            ).toString()
+        val parsed = torClient.parseVerifiedRelayMessage(rawFrame)
+        assertEquals("sion-private-follows", parsed?.dTag)
+        assertEquals("a".repeat(64), parsed?.pTag)
+        assertEquals("dm-1234567890abcdef", parsed?.roomTag)
+        assertTrue(parsed?.rawJson?.contains("\"kind\":444") == true)
     }
 }

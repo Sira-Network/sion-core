@@ -376,7 +376,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "expires_in_secs": guardian_cosigner::smtp_otp::OTP_TTL_SECS,
                         }),
                     )),
-                    Err(_err) if purpose == guardian_cosigner::smtp_otp::OtpPurpose::Signup => {
+                    Err(err) if purpose == guardian_cosigner::smtp_otp::OtpPurpose::Signup => {
+                        let code = err.split(':').next().unwrap_or("smtp_error");
+                        eprintln!("guardian smtp otp error (purpose={}): {code}", purpose.as_str());
                         match svc_h.read() {
                             Ok(guard) => match guard.issue_signup_altcha_fallback(&to_email, req.now_utc) {
                                 Ok((token, prefix)) => to_async_resp(HttpResponse::json(
@@ -397,11 +399,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Err(_) => to_async_resp(HttpResponse::err(500, "Internal Server Error", "lock poisoned")),
                         }
                     }
-                    Err(_err) => to_async_resp(HttpResponse::err(
-                        502,
-                        "Bad Gateway",
-                        "Verification email could not be sent right now. Use your Owner Pass to sign in.",
-                    )),
+                    Err(err) => {
+                        let code = err.split(':').next().unwrap_or("smtp_error");
+                        eprintln!("guardian smtp otp error (purpose={}): {code}", purpose.as_str());
+                        to_async_resp(HttpResponse::err(
+                            502,
+                            "Bad Gateway",
+                            "Verification email could not be sent right now. Use your Owner Pass to sign in.",
+                        ))
+                    }
                 };
             }
             if req.method == "GET" {

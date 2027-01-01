@@ -1436,6 +1436,121 @@ impl CivicClientRuntime {
         Ok(out)
     }
 
+    /// Rotates this device's own MLS leaf key inside an active Marmot room (`kind: 445` Commit),
+    /// advancing the epoch for forward secrecy & post-compromise healing.
+    pub fn rotate_marmot_epoch(
+        &mut self,
+        room_id: &str,
+        now_utc: i64,
+    ) -> Result<(u64, String, MarmotGroupFrame), CivicFfiError> {
+        use k256::elliptic_curve::sec1::ToSec1Point;
+        self.ensure_not_in_decoy_mode()?;
+        let room = self
+            .marmot_rooms
+            .get_mut(room_id)
+            .ok_or_else(|| CivicFfiError::invalid_arg(format!("unknown Marmot room '{room_id}'")))?;
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut new_leaf_sk = [0_u8; 32];
+        getrandom::fill(&mut new_leaf_sk)
+            .map_err(|e| CivicFfiError::invalid_arg(format!("CSPRNG failed: {e}")))?;
+        let sk_obj = k256::SecretKey::from_bytes((&new_leaf_sk).into())
+            .map_err(|_| CivicFfiError::invalid_arg("invalid generated leaf key"))?;
+        let new_pk_hex = hex::encode(sk_obj.public_key().to_sec1_point(true).as_bytes());
+        let leaf_index = room.local_leaf_index();
+        let (commit_frame, _) = room.commit_operations(
+            &mut rng,
+            vec![MarmotCommitOperation::UpdateSelfLeafKey {
+                leaf_index,
+                new_leaf_pubkey_sec1_hex: new_pk_hex,
+            }],
+            Some(new_leaf_sk),
+            now_utc,
+        )?;
+        zeroize::Zeroize::zeroize(&mut new_leaf_sk);
+        let h_tag = room.current_blinded_h_tag()?;
+        Ok((room.epoch(), h_tag, commit_frame))
+    }
+
+    /// Creates a deterministic 2-member forward-secret Marmot MLS room for 1:1 DMs (`dm-<a16>-<b16>`)
+    /// and invites the peer using their `kind: 443` public key package JSON.
+    pub fn create_marmot_dm_room(
+        &mut self,
+        peer_pubkey_hex: &str,
+        peer_key_package_public_json: &str,
+        now_utc: i64,
+    ) -> Result<(String, u64, String, MarmotGroupFrame, MarmotWelcomeEnvelope), CivicFfiError> {
+        self.ensure_not_in_decoy_mode()?;
+        let peer_pk = peer_pubkey_hex.trim().to_ascii_lowercase();
+        if peer_pk.len() != 64 || !peer_pk.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(CivicFfiError::invalid_arg("peer pubkey must be 64 lowercase hex chars"));
+        }
+        let my_sk = self.active_marmot_sk()?;
+        let sk_obj = k256::schnorr::SigningKey::from_bytes((&*my_sk).into())
+            .map_err(|_| CivicFfiError::invalid_arg("invalid local identity key"))?;
+        let my_pk = hex::encode(sk_obj.verifying_key().to_bytes());
+        let (first, second) = if my_pk <= peer_pk {
+            (&my_pk[..16], &peer_pk[..16])
+        } else {
+            (&peer_pk[..16], &my_pk[..16])
+        };
+        let room_id = format!("dm-{first}-{second}");
+        if !self.marmot_rooms.contains_key(&room_id) {
+            self.create_whistleblower_room(room_id.clone(), now_utc)?;
+        }
+        let (epoch, h_tag, commit_frame, welcome) =
+            self.invite_marmot_member(&room_id, peer_key_package_public_json, now_utc)?;
+        Ok((room_id, epoch, h_tag, commit_frame, welcome))
+    }
+
+    /// Encrypts a user's follow list into an opaque NIP-51 `kind: 30000` payload using NIP-44 v2
+    /// encrypted to self (zero plaintext `"p"` tags leaked to relays).
+    pub fn encrypt_private_follows(&self, pubkeys: Vec<String>) -> Result<(String, usize), CivicFfiError> {
+        self.ensure_not_in_decoy_mode()?;
+        if pubkeys.len() > 2_000 {
+            return Err(CivicFfiError::invalid_arg("follow list exceeds 2,000 entries"));
+        }
+        let mut clean: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for pk in pubkeys {
+            let low = pk.trim().to_ascii_lowercase();
+            if low.len() != 64 || !low.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(CivicFfiError::invalid_arg("follow pubkey must be 64 lowercase hex chars"));
+            }
+            clean.insert(low);
+        }
+        let tags: Vec<Vec<&str>> = clean.iter().map(|pk| vec!["p", pk.as_str()]).collect();
+        let count = tags.len();
+        let plaintext = serde_json::to_string(&tags)
+            .map_err(|e| CivicFfiError::invalid_arg(format!("serialize follows: {e}")))?;
+        let my_sk = self.active_marmot_sk()?;
+        let sk_obj = k256::schnorr::SigningKey::from_bytes((&*my_sk).into())
+            .map_err(|_| CivicFfiError::invalid_arg("invalid local identity key"))?;
+        let my_pk: [u8; 32] = sk_obj.verifying_key().to_bytes().into();
+        let ct = nip44_encrypt(&my_sk, &my_pk, &plaintext).map_err(CivicFfiError::invalid_arg)?;
+        Ok((ct, count))
+    }
+
+    /// Decrypts a self-encrypted NIP-51 `kind: 30000` private follow list payload.
+    pub fn decrypt_private_follows(&self, ciphertext: &str) -> Result<Vec<String>, CivicFfiError> {
+        self.ensure_not_in_decoy_mode()?;
+        let my_sk = self.active_marmot_sk()?;
+        let sk_obj = k256::schnorr::SigningKey::from_bytes((&*my_sk).into())
+            .map_err(|_| CivicFfiError::invalid_arg("invalid local identity key"))?;
+        let my_pk: [u8; 32] = sk_obj.verifying_key().to_bytes().into();
+        let plaintext = nip44_decrypt(&my_sk, &my_pk, ciphertext).map_err(CivicFfiError::invalid_arg)?;
+        let tags: Vec<Vec<String>> = serde_json::from_str(&plaintext)
+            .map_err(|e| CivicFfiError::invalid_arg(format!("invalid follow list JSON: {e}")))?;
+        let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for t in tags.into_iter().take(2_000) {
+            if t.len() >= 2 && t[0] == "p" {
+                let low = t[1].trim().to_ascii_lowercase();
+                if low.len() == 64 && low.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    out.insert(low);
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
     /// Provisions a 2-of-3 FROSTR identity where Share #2 is returned **once** for enrollment on a
     /// separate Guardian Co-Signer server and **never** cached in RAM or exported in snapshots.
     /// Upgrades the citizen's vault with remote Guardian Share #2 and returns a real
@@ -2246,6 +2361,17 @@ impl CivicClientRuntime {
         )
     }
 
+    /// Unwraps a NIP-17 `kind: 1059` gift wrap using the runtime's own vault/coldstart secret key
+    /// so caller runtimes (Kotlin/Swift/JS) never handle raw private keys.
+    pub fn nip17_unwrap_dm_self(
+        &self,
+        gift_wrap: &Nip01SignedEvent,
+    ) -> Result<(String, String, i64), CivicFfiError> {
+        let sk_bytes = self.active_marmot_sk()?;
+        let recip_sk_hex = zeroize::Zeroizing::new(hex::encode(*sk_bytes));
+        self.nip17_unwrap_dm(&recip_sk_hex, gift_wrap)
+    }
+
     /// Unwraps and authenticates a NIP-17 `kind: 1059` gift wrap -> `kind: 13` seal -> `kind: 14` rumor.
     /// Fails closed in `DecoyReadOnly` mode.
     pub fn nip17_unwrap_dm(
@@ -2851,6 +2977,72 @@ impl CivicClientRuntime {
         self.sign_event(now_utc, 1, tags, body.to_string())
     }
 
+    /// Signs privacy/E2EE protocol events (`kind: 443`, `444`, `445`, or NIP-51 `30000`).
+    /// Enforces strict bounds and blocks plaintext `"p"` tags on `kind: 30000` private follow lists.
+    pub fn sign_privacy_event(
+        &self,
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+        now_utc: i64,
+    ) -> Result<Nip01SignedEvent, CivicFfiError> {
+        self.ensure_not_in_decoy_mode()?;
+        if !matches!(kind, 443 | 444 | 445 | 30000) {
+            return Err(CivicFfiError::invalid_arg(format!(
+                "sign_privacy_event disallowed kind {kind}"
+            )));
+        }
+        if tags.len() > 16 {
+            return Err(CivicFfiError::invalid_arg("tags exceed max count 16"));
+        }
+        for t in &tags {
+            if t.len() > 4 {
+                return Err(CivicFfiError::invalid_arg("tag exceeds max length 4"));
+            }
+            for item in t {
+                if item.len() > 256 {
+                    return Err(CivicFfiError::invalid_arg("tag item exceeds 256 bytes"));
+                }
+            }
+        }
+        if content.len() > 65_536 {
+            return Err(CivicFfiError::invalid_arg("content exceeds 65536 bytes"));
+        }
+        if kind == 444 {
+            for t in &tags {
+                if t.first().map(|s| s.as_str()) == Some("p") {
+                    return Err(CivicFfiError::invalid_arg(
+                        "kind 444 Welcome must not leak recipient via plaintext 'p' tag; gift-wrap in kind 1059",
+                    ));
+                }
+                if t.len() >= 2 && t[0] == "room" && t[1].starts_with("dm-") {
+                    return Err(CivicFfiError::invalid_arg(
+                        "kind 444 DM Welcome must be gift-wrapped in kind 1059 (no plaintext dm- room tag)",
+                    ));
+                }
+            }
+        }
+        if kind == 30000 {
+            let mut has_private_d = false;
+            for t in &tags {
+                if t.first().map(|s| s.as_str()) == Some("p") {
+                    return Err(CivicFfiError::invalid_arg(
+                        "kind 30000 private follow list must not include plaintext 'p' tags",
+                    ));
+                }
+                if t.len() >= 2 && t[0] == "d" && t[1] == "sion-private-follows" {
+                    has_private_d = true;
+                }
+            }
+            if !has_private_d {
+                return Err(CivicFfiError::invalid_arg(
+                    "kind 30000 requires [\"d\", \"sion-private-follows\"] tag",
+                ));
+            }
+        }
+        self.sign_event(now_utc, kind, tags, content)
+    }
+
     pub fn record_router_health(
         &mut self,
         endpoint_id: &str,
@@ -3071,5 +3263,107 @@ impl CivicClientRuntime {
             });
         }
         sign_ephemeral_nip01_event(&self.ephemeral_coldstart_sk, created_at, kind, tags, content)
+    }
+}
+
+#[cfg(test)]
+mod v41_privacy_e2ee_tests {
+    use super::*;
+
+    #[test]
+    fn marmot_dm_room_epoch_rotation_and_private_follows_roundtrip() {
+        let mut alice = CivicClientRuntime::new_cold_start("W148".into(), "tdr1v9q".into(), 64).unwrap();
+        let mut bob = CivicClientRuntime::new_cold_start("W148".into(), "tdr1v9q".into(), 64).unwrap();
+        let now = 1_767_200_000_i64;
+
+        let (_kp_id, bob_kp_json) = bob.create_marmot_key_package(now).unwrap();
+        let bob_kp_val: serde_json::Value = serde_json::from_str(&bob_kp_json).unwrap();
+        let bob_pk = bob_kp_val["identity_xonly_pubkey_hex"].as_str().unwrap().to_string();
+
+        let (room_id, ep1, _h1, _c1, welcome) = alice.create_marmot_dm_room(&bob_pk, &bob_kp_json, now).unwrap();
+        assert!(room_id.starts_with("dm-"));
+        assert_eq!(ep1, 1);
+        let (bob_room_id, bob_ep1, _bh1, members) = bob.join_marmot_room_from_welcome(&welcome).unwrap();
+        assert_eq!(bob_room_id, room_id);
+        assert_eq!(bob_ep1, 1);
+        assert_eq!(members, 2);
+
+        let f1 = alice.encrypt_marmot_room_message(&room_id, "secret hello").unwrap();
+        assert_eq!(bob.decrypt_marmot_room_message(&room_id, &f1).unwrap().1, "secret hello");
+
+        // Rotate epoch for forward secrecy & post-compromise healing
+        let (ep2, _h2, rot_commit) = alice.rotate_marmot_epoch(&room_id, now + 10).unwrap();
+        assert_eq!(ep2, 2);
+        let (bob_ep2, _) = bob.apply_marmot_commit(&room_id, &rot_commit, now + 10).unwrap();
+        assert_eq!(bob_ep2, 2);
+
+        // New message at epoch 2 decrypts; old epoch 1 frame MUST be rejected
+        let f2 = alice.encrypt_marmot_room_message(&room_id, "post-rotation").unwrap();
+        assert_eq!(bob.decrypt_marmot_room_message(&room_id, &f2).unwrap().1, "post-rotation");
+        assert!(bob.decrypt_marmot_room_message(&room_id, &f1).is_err());
+
+        // NIP-51 private follow list encrypt/decrypt roundtrip + reject cross-key & invalid pubkey
+        let p1 = "a".repeat(64);
+        let p2 = "b".repeat(64);
+        let (ct, count) = alice.encrypt_private_follows(vec![p1.clone(), p2.clone(), p1.clone()]).unwrap();
+        assert_eq!(count, 2);
+        assert!(!ct.contains(&p1));
+        assert_eq!(alice.decrypt_private_follows(&ct).unwrap(), vec![p1, p2]);
+        assert!(bob.decrypt_private_follows(&ct).is_err());
+        assert!(alice.encrypt_private_follows(vec!["not-a-pubkey".into()]).is_err());
+
+        // Empty follow list roundtrip (unfollowing last account)
+        let (empty_ct, empty_count) = alice.encrypt_private_follows(vec![]).unwrap();
+        assert_eq!(empty_count, 0);
+        assert!(alice.decrypt_private_follows(&empty_ct).unwrap().is_empty());
+
+        // sign_privacy_event allowlist & zero plaintext 'p' tag guard for kind: 30000
+        let signed_pf = alice
+            .sign_privacy_event(
+                30000,
+                vec![vec!["d".into(), "sion-private-follows".into()]],
+                ct.clone(),
+                now,
+            )
+            .unwrap();
+        verify_nip01_event(&signed_pf).unwrap();
+        assert!(alice
+            .sign_privacy_event(
+                30000,
+                vec![
+                    vec!["d".into(), "sion-private-follows".into()],
+                    vec!["p".into(), bob_pk.clone()],
+                ],
+                ct.clone(),
+                now,
+            )
+            .is_err());
+        assert!(alice
+            .sign_privacy_event(30000, vec![], ct.clone(), now)
+            .is_err());
+        assert!(alice
+            .sign_privacy_event(1, vec![], "nope".into(), now)
+            .is_err());
+
+        // kind: 444 must reject plaintext 'p' tag and deterministic 'dm-' room tags
+        assert!(alice
+            .sign_privacy_event(444, vec![vec!["p".into(), bob_pk.clone()]], "{}".into(), now)
+            .is_err());
+        assert!(alice
+            .sign_privacy_event(444, vec![vec!["room".into(), room_id.clone()]], "{}".into(), now)
+            .is_err());
+
+        // Gift-wrapped 1:1 DM Welcome roundtrip via nip17_wrap_dm_self -> nip17_unwrap_dm_self
+        let payload = serde_json::json!({
+            "type": "sion_marmot_dm_welcome",
+            "room_id": room_id,
+            "welcome_frame": welcome,
+        })
+        .to_string();
+        let wrap = alice.nip17_wrap_dm_self(&bob_pk, &payload, now).unwrap();
+        assert_eq!(wrap.kind, 1059);
+        let (sender_pk, unwrapped, _ts) = bob.nip17_unwrap_dm_self(&wrap).unwrap();
+        assert_eq!(unwrapped, payload);
+        assert_eq!(sender_pk.len(), 64);
     }
 }

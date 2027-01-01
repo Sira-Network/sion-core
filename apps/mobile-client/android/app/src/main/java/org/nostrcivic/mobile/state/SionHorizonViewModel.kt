@@ -313,6 +313,21 @@ class SionHorizonController(
 
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<HorizonUiState> = _state.asStateFlow()
+    private data class MarmotDmSession(val roomId: String, val sentCount: Int, val hTag: String)
+    private val peerKeyPackages = LinkedHashMap<String, String>()
+    private val marmotDmRooms = LinkedHashMap<String, MarmotDmSession>()
+    private val handledWelcomeIds = LinkedHashSet<String>()
+    private var myPubkeyHex: String = (vault.getUnsealedSecret("guardian_npub_hex") ?: "").trim().lowercase()
+    private var privateFollowsUpdatedAt: Long = vault.getString("private_follows_updated_at")?.toLongOrNull() ?: 0L
+    private var ownMarmotKpPublished = false
+
+    private fun canonicalDmRoomId(pkA: String, pkB: String): String {
+        val a = pkA.trim().lowercase()
+        val b = pkB.trim().lowercase()
+        val hexRe = Regex("^[0-9a-f]{64}$")
+        if (!hexRe.matches(a) || !hexRe.matches(b)) return ""
+        return if (a <= b) "dm-${a.take(16)}-${b.take(16)}" else "dm-${b.take(16)}-${a.take(16)}"
+    }
 
     companion object {
         private const val MAX_UNLOCK_ATTEMPTS = 5
@@ -646,6 +661,47 @@ class SionHorizonController(
     fun setSearchQuery(q: String) {
         if (!isUnlocked()) return
         _state.update { it.copy(searchQuery = q.take(80)) }
+        val clean = q.trim()
+        if (clean.length >= 2) {
+            ioScope.launch(ioDispatcher) {
+                val client = networkClient ?: return@launch
+                val encoded = java.net.URLEncoder.encode(clean, "UTF-8")
+                client.fetchBoundedJson("https://sionhub.com/api/search?q=$encoded&limit=30").onSuccess { raw ->
+                    val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@onSuccess
+                    val arr = obj.optJSONArray("results") ?: return@onSuccess
+                    val tookMs = obj.optDouble("took_ms", 0.0)
+                    val totalIdx = obj.optInt("total_indexed", 0)
+                    val merged = mutableListOf<SocialPost>()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val id = item.optString("id")
+                        if (id.length != 64) continue
+                        merged.add(
+                            SocialPost(
+                                id = id,
+                                author = item.optString("authorName", "Member"),
+                                authorPubkey = item.optString("pubkey"),
+                                wardId = "",
+                                reporterRole = "resident",
+                                text = item.optString("content"),
+                                createdAtSec = item.optLong("created_at"),
+                                fromRelay = true
+                            )
+                        )
+                    }
+                    if (merged.isNotEmpty() && _state.value.searchQuery.trim().equals(clean, ignoreCase = true)) {
+                        _state.update { s ->
+                            val existingIds = s.posts.mapTo(mutableSetOf()) { it.id }
+                            val novel = merged.filter { it.id !in existingIds }
+                            s.copy(
+                                posts = s.posts + novel,
+                                statusToast = "Found ${merged.size} across $totalIdx posts (${tookMs} ms)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun clearToast() = _state.update { it.copy(statusToast = null) }
@@ -738,7 +794,10 @@ class SionHorizonController(
                             val dPub = decoded.optString("pubkeyHex", "")
                             if (dName.isNotBlank()) vault.putString("display_name", dName)
                             if (dHandle.isNotBlank()) vault.putString("handle", dHandle)
-                            if (dPub.length == 64) vault.putSealedSecret(GUARDIAN_NPUB_KEY, dPub)
+                            if (dPub.length == 64) {
+                                vault.putSealedSecret(GUARDIAN_NPUB_KEY, dPub)
+                                myPubkeyHex = dPub.lowercase()
+                            }
                             vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
                             _state.update {
                                 it.copy(
@@ -925,6 +984,7 @@ class SionHorizonController(
                     return@launch
                 }
                 vault.putSealedSecret(GUARDIAN_NPUB_KEY, npubHex)
+                myPubkeyHex = npubHex.lowercase()
                 _state.update {
                     it.copy(
                         errorBanner = null,
@@ -1074,10 +1134,167 @@ class SionHorizonController(
 
     fun setRelayConnected(connected: Boolean, url: String?) {
         _state.update { it.copy(relayLive = connected, relayEndpoint = url ?: it.relayEndpoint) }
+        if (connected && isSignedIn() && !ownMarmotKpPublished) {
+            publishOwnMarmotKeyPackage()
+        }
+    }
+
+    fun publishOwnMarmotKeyPackage() {
+        if (!isUnlocked() || !isSignedIn()) return
+        ownMarmotKpPublished = true
+        ioScope.launch(ioDispatcher) {
+            engineRepo.createMarmotKeyPackage().onSuccess { (kpId, kpJson) ->
+                engineRepo.signPrivacyEvent(
+                    kind = 443,
+                    tags = listOf(listOf("d", kpId.ifBlank { "default" })),
+                    content = kpJson
+                ).onSuccess { signedEv ->
+                    networkClient?.sendEventFrame(JSONArray().put("EVENT").put(signedEv).toString())
+                }.onFailure { ownMarmotKpPublished = false }
+            }.onFailure { ownMarmotKpPublished = false }
+        }
     }
 
     fun onIncomingRelayEvent(ev: RelayPostEvent) {
-        if (!isUnlocked() || ev.content.isBlank()) return
+        if (!isUnlocked()) return
+        when (ev.kind) {
+            443 -> {
+                val peerPk = ev.pubkey.trim().lowercase()
+                if (peerPk.length == 64 && ev.content.isNotBlank() && ev.content.length < 4096) {
+                    runCatching {
+                        val kp = JSONObject(ev.content)
+                        if (kp.optString("identity_xonly_pubkey_hex").equals(peerPk, ignoreCase = true)) {
+                            synchronized(peerKeyPackages) {
+                                if (peerKeyPackages.size >= 500) {
+                                    peerKeyPackages.entries.firstOrNull()?.key?.let { peerKeyPackages.remove(it) }
+                                }
+                                peerKeyPackages[peerPk] = ev.content
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            444 -> {
+                // Plaintext kind:444 DM Welcomes are rejected; 1:1 DM Welcomes must be gift-wrapped in kind:1059
+                return
+            }
+            1059 -> {
+                if (myPubkeyHex.isBlank() || !ev.pTag.equals(myPubkeyHex, ignoreCase = true)) return
+                if (ev.rawJson.isBlank()) return
+                val evId = ev.id.trim()
+                if (evId.isNotEmpty()) {
+                    synchronized(handledWelcomeIds) {
+                        if (evId in handledWelcomeIds) return
+                        if (handledWelcomeIds.size >= 500) {
+                            handledWelcomeIds.firstOrNull()?.let { handledWelcomeIds.remove(it) }
+                        }
+                        handledWelcomeIds.add(evId)
+                    }
+                }
+                ioScope.launch(ioDispatcher) {
+                    val giftWrap = runCatching { JSONObject(ev.rawJson) }.getOrNull() ?: return@launch
+                    engineRepo.nip17UnwrapDmSelf(giftWrap).onSuccess { (rawSender, content, rumorTs) ->
+                        val senderPk = rawSender.trim().lowercase()
+                        val nowSec = wallClockMs() / 1000L
+                        val trimmed = content.trim()
+                        if (trimmed.startsWith("{")) {
+                            val parsed = runCatching { JSONObject(trimmed) }.getOrNull()
+                            if (parsed != null && parsed.optString("type") == "sion_marmot_dm_welcome") {
+                                val welcomeFrame = parsed.optJSONObject("welcome_frame") ?: return@onSuccess
+                                val expectedRoom = canonicalDmRoomId(myPubkeyHex, senderPk)
+                                val fresh = kotlin.math.abs(nowSec - rumorTs) <= 7L * 86_400L
+                                if (expectedRoom.isBlank() || parsed.optString("room_id") != expectedRoom || !fresh) {
+                                    return@onSuccess
+                                }
+                                val alreadyActive = synchronized(marmotDmRooms) { senderPk in marmotDmRooms }
+                                if (alreadyActive) return@onSuccess
+                                if (senderPk in _state.value.followingPubkeys) {
+                                    engineRepo.joinMarmotRoomFromWelcome(welcomeFrame).onSuccess { joined ->
+                                        val roomId = joined.optString("room_id")
+                                        val hTag = joined.optString("blinded_h_tag")
+                                        if (roomId == expectedRoom) {
+                                            synchronized(marmotDmRooms) {
+                                                if (marmotDmRooms.size >= 100) {
+                                                    marmotDmRooms.entries.firstOrNull()?.key?.let { marmotDmRooms.remove(it) }
+                                                }
+                                                marmotDmRooms[senderPk] = MarmotDmSession(roomId, 0, hTag)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    _state.update { it.copy(statusToast = "Private message request from ${senderPk.take(8)}…") }
+                                }
+                                return@onSuccess
+                            }
+                        }
+                        if (trimmed.isNotEmpty()) {
+                            val msg = ChatMessage(
+                                evId.take(8).ifBlank { UUID.randomUUID().toString().take(8) },
+                                "Peer ${senderPk.take(8)}",
+                                trimmed.take(500),
+                                false
+                            )
+                            _state.update { it.copy(directMessages = it.directMessages + msg) }
+                        }
+                    }
+                }
+                return
+            }
+            445 -> {
+                if (ev.content.isBlank()) return
+                val sessions = synchronized(marmotDmRooms) { marmotDmRooms.entries.map { it.key to it.value } }
+                if (sessions.isEmpty()) return
+                ioScope.launch(ioDispatcher) {
+                    val frame = runCatching { JSONObject(ev.content) }.getOrNull() ?: return@launch
+                    for ((peerPk, session) in sessions) {
+                        val dec = engineRepo.decryptMarmotMessage(session.roomId, frame).getOrNull()
+                        if (dec != null) {
+                            val senderShort = dec.optString("sender_pubkey_hex").take(6).ifBlank { peerPk.take(6) }
+                            val plaintext = dec.optString("plaintext_utf8")
+                            if (plaintext.isNotEmpty()) {
+                                val msg = ChatMessage(
+                                    ev.id.take(8).ifBlank { UUID.randomUUID().toString().take(8) },
+                                    "Peer $senderShort (Forward-Secret)",
+                                    plaintext,
+                                    false
+                                )
+                                _state.update { it.copy(directMessages = it.directMessages + msg) }
+                            }
+                            return@launch
+                        }
+                        val upd = engineRepo.applyMarmotCommit(session.roomId, frame).getOrNull()
+                        if (upd != null) {
+                            val newHTag = upd.optString("blinded_h_tag").ifBlank { session.hTag }
+                            synchronized(marmotDmRooms) {
+                                marmotDmRooms[peerPk] = session.copy(hTag = newHTag)
+                            }
+                            return@launch
+                        }
+                    }
+                }
+                return
+            }
+            30000 -> {
+                if (ev.dTag == "sion-private-follows" &&
+                    myPubkeyHex.isNotBlank() &&
+                    ev.pubkey.equals(myPubkeyHex, ignoreCase = true) &&
+                    ev.createdAt > privateFollowsUpdatedAt &&
+                    ev.content.isNotBlank()
+                ) {
+                    ioScope.launch(ioDispatcher) {
+                        engineRepo.decryptPrivateFollows(ev.content).onSuccess { pks ->
+                            val valid = pks.filter { Regex("^[0-9a-f]{64}$").matches(it) }.toSet()
+                            privateFollowsUpdatedAt = ev.createdAt
+                            vault.putString("private_follows_updated_at", privateFollowsUpdatedAt.toString())
+                            _state.update { it.copy(followingPubkeys = valid) }
+                        }
+                    }
+                }
+                return
+            }
+        }
+        if (ev.content.isBlank()) return
         val existing = _state.value.posts
         if (existing.any { it.id == ev.id }) return
         val post = SocialPost(
@@ -1236,10 +1453,26 @@ class SionHorizonController(
     fun toggleFollow(pubkey: String) {
         if (!isUnlocked()) return
         if (!requireSignedIn("Sign in or create an account to follow neighbors.")) return
-        _state.update { s ->
-            val next = s.followingPubkeys.toMutableSet()
-            if (pubkey in next) next.remove(pubkey) else next.add(pubkey)
-            s.copy(followingPubkeys = next)
+        val updated = _state.value.followingPubkeys.toMutableSet().apply {
+            if (pubkey in this) remove(pubkey) else add(pubkey)
+        }
+        _state.update { it.copy(followingPubkeys = updated) }
+        // Publish encrypted NIP-51 private follow list (kind: 30000, ZERO plaintext 'p' tags)
+        val hexList = updated.filter { Regex("^[0-9a-fA-F]{64}$").matches(it) }.map { it.lowercase() }
+        val ts = maxOf(wallClockMs() / 1000L, privateFollowsUpdatedAt + 1L)
+        privateFollowsUpdatedAt = ts
+        vault.putString("private_follows_updated_at", ts.toString())
+        ioScope.launch(ioDispatcher) {
+            engineRepo.encryptPrivateFollows(hexList).onSuccess { ct ->
+                engineRepo.signPrivacyEvent(
+                    kind = 30000,
+                    tags = listOf(listOf("d", "sion-private-follows")),
+                    content = ct,
+                    nowUtc = ts
+                ).onSuccess { signedEv ->
+                    networkClient?.sendEventFrame(JSONArray().put("EVENT").put(signedEv).toString())
+                }
+            }
         }
     }
 
@@ -1540,6 +1773,79 @@ class SionHorizonController(
         val clean = text.trim().take(500)
         if (clean.isEmpty()) return
         ioScope.launch(ioDispatcher) {
+            // Prefer forward-secret 2-member Marmot MLS room with auto epoch rotation every 10 msgs
+            val existingRoom = synchronized(marmotDmRooms) { marmotDmRooms[pk] }
+            val peerKp = synchronized(peerKeyPackages) { peerKeyPackages[pk] }
+            if (existingRoom == null && peerKp != null) {
+                engineRepo.createMarmotDmRoom(pk, peerKp).onSuccess { created ->
+                    val roomId = created.optString("room_id")
+                    val hTag = created.optString("blinded_h_tag")
+                    if (roomId.isNotBlank()) {
+                        synchronized(marmotDmRooms) {
+                            if (marmotDmRooms.size >= 100) {
+                                marmotDmRooms.entries.firstOrNull()?.key?.let { marmotDmRooms.remove(it) }
+                            }
+                            marmotDmRooms[pk] = MarmotDmSession(roomId, 0, hTag)
+                        }
+                        created.optJSONObject("welcome_frame")?.let { w ->
+                            val welcomePayload = JSONObject()
+                                .put("type", "sion_marmot_dm_welcome")
+                                .put("room_id", roomId)
+                                .put("welcome_frame", w)
+                                .toString()
+                            engineRepo.nip17WrapDm(pk, welcomePayload).onSuccess { giftWrap ->
+                                networkClient?.sendEventFrame(JSONArray().put("EVENT").put(giftWrap).toString())
+                            }
+                        }
+                        if (hTag.isNotBlank()) {
+                            created.optJSONObject("commit_frame")?.let { c ->
+                                engineRepo.signPrivacyEvent(
+                                    kind = 445,
+                                    tags = listOf(listOf("h", hTag)),
+                                    content = c.toString()
+                                ).onSuccess { signedC ->
+                                    networkClient?.sendEventFrame(JSONArray().put("EVENT").put(signedC).toString())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val activeDm = synchronized(marmotDmRooms) { marmotDmRooms[pk] }
+            if (activeDm != null) {
+                val frame = engineRepo.encryptMarmotMessage(activeDm.roomId, clean).getOrNull()
+                if (frame != null) {
+                    val signedMsg = engineRepo.signPrivacyEvent(
+                        kind = 445,
+                        tags = listOf(listOf("h", activeDm.hTag)),
+                        content = frame
+                    ).getOrNull()
+                    if (signedMsg != null) {
+                        networkClient?.sendEventFrame(JSONArray().put("EVENT").put(signedMsg).toString())
+                    }
+                    val nextCnt = activeDm.sentCount + 1
+                    var currentHTag = activeDm.hTag
+                    if (nextCnt % 10 == 0) {
+                        engineRepo.rotateMarmotEpoch(activeDm.roomId).onSuccess { rot ->
+                            val rotHTag = rot.optString("blinded_h_tag").ifBlank { currentHTag }
+                            currentHTag = rotHTag
+                            rot.optJSONObject("commit_frame")?.let { cf ->
+                                engineRepo.signPrivacyEvent(
+                                    kind = 445,
+                                    tags = listOf(listOf("h", rotHTag)),
+                                    content = cf.toString()
+                                ).onSuccess { signedRot ->
+                                    networkClient?.sendEventFrame(JSONArray().put("EVENT").put(signedRot).toString())
+                                }
+                            }
+                        }
+                    }
+                    synchronized(marmotDmRooms) { marmotDmRooms[pk] = MarmotDmSession(activeDm.roomId, nextCnt, currentHTag) }
+                    val msg = ChatMessage(UUID.randomUUID().toString().take(8), "You → ${pk.take(8)}… (Forward-Secret E2EE)", clean, true)
+                    _state.update { it.copy(directMessages = it.directMessages + msg, errorBanner = null, statusToast = "Forward-secret message sent") }
+                    return@launch
+                }
+            }
             val wrapped = engineRepo.nip17WrapDm(pk, clean).getOrElse { err ->
                 _state.update { it.copy(errorBanner = "Could not encrypt message: ${err.message}") }
                 return@launch

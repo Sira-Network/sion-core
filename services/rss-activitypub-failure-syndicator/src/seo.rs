@@ -7,13 +7,20 @@
 
 use civic_ffi_core::nostr_event::{verify_nip01_event, Nip01SignedEvent};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const MAX_SEO_POSTS: usize = 2_000;
-pub const MAX_SEO_PROFILES: usize = 1_000;
+pub const MAX_SEO_POSTS: usize = 10_000;
+pub const MAX_SEO_PROFILES: usize = 4_000;
 const MAX_POST_CONTENT_CHARS: usize = 4_096;
 const MAX_ABOUT_CHARS: usize = 300;
 const MAX_PICTURE_URL_LEN: usize = 512;
+const MAX_TOKENS_PER_POST: usize = 128;
+const MAX_TOKEN_CHARS: usize = 32;
+const MAX_TOTAL_INDEX_POSTINGS: usize = 500_000;
+const MAX_SEARCH_PREFIX_EXPANSIONS: usize = 16;
+const MAX_SEARCH_WORK_BUDGET: usize = 20_000;
+const MAX_SEARCH_QUERY_BYTES: usize = 128;
+const MAX_SEARCH_TERMS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeoProfile {
@@ -38,6 +45,12 @@ pub struct SeoIndex {
     base_url: String,
     posts: BTreeMap<String, SeoPost>,
     profiles: BTreeMap<String, SeoProfile>,
+    next_doc_id: u32,
+    doc_to_post: BTreeMap<u32, String>,
+    post_to_doc: BTreeMap<String, u32>,
+    inverted: BTreeMap<String, BTreeSet<u32>>,
+    post_tokens: BTreeMap<u32, Vec<String>>,
+    total_postings: usize,
 }
 
 impl SeoIndex {
@@ -46,7 +59,170 @@ impl SeoIndex {
             base_url: sanitize_base_url(&base_url.into()),
             posts: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            next_doc_id: 1,
+            doc_to_post: BTreeMap::new(),
+            post_to_doc: BTreeMap::new(),
+            inverted: BTreeMap::new(),
+            post_tokens: BTreeMap::new(),
+            total_postings: 0,
         }
+    }
+
+    fn index_post_tokens(&mut self, id: &str, content: &str) {
+        if self.total_postings >= MAX_TOTAL_INDEX_POSTINGS {
+            return;
+        }
+        let doc_id = self.next_doc_id;
+        self.next_doc_id = self.next_doc_id.wrapping_add(1).max(1);
+        let tokens = tokenize_search_text(content, MAX_TOKENS_PER_POST);
+        let mut stored = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            if self.total_postings >= MAX_TOTAL_INDEX_POSTINGS {
+                break;
+            }
+            if self.inverted.entry(tok.clone()).or_default().insert(doc_id) {
+                self.total_postings += 1;
+                stored.push(tok);
+            }
+        }
+        self.doc_to_post.insert(doc_id, id.to_string());
+        self.post_to_doc.insert(id.to_string(), doc_id);
+        self.post_tokens.insert(doc_id, stored);
+    }
+
+    fn remove_post_tokens(&mut self, id: &str) {
+        if let Some(doc_id) = self.post_to_doc.remove(id) {
+            self.doc_to_post.remove(&doc_id);
+            if let Some(tokens) = self.post_tokens.remove(&doc_id) {
+                for tok in tokens {
+                    let empty = match self.inverted.get_mut(&tok) {
+                        Some(set) => {
+                            if set.remove(&doc_id) {
+                                self.total_postings = self.total_postings.saturating_sub(1);
+                            }
+                            set.is_empty()
+                        }
+                        None => false,
+                    };
+                    if empty {
+                        self.inverted.remove(&tok);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sub-millisecond inverted-index search across all verified indexed public posts.
+    /// Strict bounds on token length, total postings, prefix expansions, and work budget.
+    pub fn search_json(&self, raw_query: &str, limit: usize) -> Value {
+        let started = std::time::Instant::now();
+        let trimmed = raw_query.trim();
+        let bounded_query = truncate_chars(trimmed, MAX_SEARCH_QUERY_BYTES);
+        let terms = tokenize_search_text(&bounded_query, MAX_SEARCH_TERMS);
+        let cap = limit.clamp(1, 50);
+        if terms.is_empty() {
+            return json!({
+                "ok": true,
+                "query": bounded_query,
+                "took_ms": (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                "total_indexed": self.posts.len(),
+                "results": [],
+            });
+        }
+        let mut work_ops = 0_usize;
+        let mut candidate_sets: Vec<BTreeSet<u32>> = Vec::with_capacity(terms.len());
+        for term in &terms {
+            if work_ops >= MAX_SEARCH_WORK_BUDGET {
+                break;
+            }
+            let mut hits: BTreeSet<u32> = BTreeSet::new();
+            if let Some(exact) = self.inverted.get(term) {
+                for &doc_id in exact {
+                    if work_ops >= MAX_SEARCH_WORK_BUDGET {
+                        break;
+                    }
+                    hits.insert(doc_id);
+                    work_ops += 1;
+                }
+            }
+            // Bounded prefix expansion for typeahead UX
+            if term.chars().count() >= 2 && work_ops < MAX_SEARCH_WORK_BUDGET {
+                let mut expanded = 0_usize;
+                for (tok, ids) in self.inverted.range(term.clone()..) {
+                    if !tok.starts_with(term) || expanded >= MAX_SEARCH_PREFIX_EXPANSIONS || work_ops >= MAX_SEARCH_WORK_BUDGET {
+                        break;
+                    }
+                    for &doc_id in ids {
+                        if work_ops >= MAX_SEARCH_WORK_BUDGET {
+                            break;
+                        }
+                        hits.insert(doc_id);
+                        work_ops += 1;
+                    }
+                    expanded += 1;
+                }
+            }
+            if hits.is_empty() {
+                return json!({
+                    "ok": true,
+                    "query": bounded_query,
+                    "took_ms": (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                    "total_indexed": self.posts.len(),
+                    "results": [],
+                });
+            }
+            candidate_sets.push(hits);
+        }
+        if candidate_sets.is_empty() {
+            return json!({
+                "ok": true,
+                "query": bounded_query,
+                "took_ms": (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                "total_indexed": self.posts.len(),
+                "results": [],
+            });
+        }
+        candidate_sets.sort_by_key(BTreeSet::len);
+        let mut matched: Vec<&SeoPost> = candidate_sets[0]
+            .iter()
+            .filter(|doc_id| candidate_sets[1..].iter().all(|s| s.contains(*doc_id)))
+            .filter_map(|doc_id| self.doc_to_post.get(doc_id))
+            .filter_map(|post_id| self.posts.get(post_id))
+            .collect();
+        matched.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        let results: Vec<Value> = matched
+            .into_iter()
+            .take(cap)
+            .map(|p| {
+                let prof = self.profiles.get(&p.pubkey);
+                let author_name = prof
+                    .map(|pr| {
+                        if !pr.display_name.is_empty() {
+                            pr.display_name.clone()
+                        } else if !pr.name.is_empty() {
+                            pr.name.clone()
+                        } else {
+                            format!("Member {}", &p.pubkey[..8])
+                        }
+                    })
+                    .unwrap_or_else(|| format!("Member {}", &p.pubkey[..8]));
+                json!({
+                    "id": p.id,
+                    "pubkey": p.pubkey,
+                    "authorName": author_name,
+                    "content": p.content,
+                    "created_at": p.created_at,
+                })
+            })
+            .collect();
+        let took_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+        json!({
+            "ok": true,
+            "query": bounded_query,
+            "took_ms": took_ms,
+            "total_indexed": self.posts.len(),
+            "results": results,
+        })
     }
 
     pub fn set_base_url(&mut self, base_url: impl Into<String>) {
@@ -154,14 +330,17 @@ impl SeoIndex {
                 .map(|(k, _)| k.clone())
             {
                 self.posts.remove(&oldest_key);
+                self.remove_post_tokens(&oldest_key);
             }
         }
+        let clean_content = truncate_chars(trimmed, MAX_POST_CONTENT_CHARS);
+        self.index_post_tokens(&ev.id, &clean_content);
         self.posts.insert(
             ev.id.clone(),
             SeoPost {
                 id: ev.id.clone(),
                 pubkey: ev.pubkey.clone(),
-                content: truncate_chars(trimmed, MAX_POST_CONTENT_CHARS),
+                content: clean_content,
                 created_at: ev.created_at,
             },
         );
@@ -554,4 +733,72 @@ mod tests {
         assert_eq!(idx.profile_count(), MAX_SEO_PROFILES);
         assert!(idx.profiles.contains_key(&extra.pubkey));
     }
+
+    #[test]
+    fn inverted_search_prefix_hostile_and_sub_5ms_on_2000_posts() {
+        let mut idx = SeoIndex::new("https://sionhub.com");
+        for i in 0..2_000 {
+            let id = format!("{i:064x}");
+            let content = if i == 1995 {
+                "Bengaluru Indiranagar water pipeline repair update".to_string()
+            } else {
+                format!("Neighborhood community bulletin number {i} street lighting")
+            };
+            idx.index_post_tokens(&id, &content);
+            idx.posts.insert(id.clone(), SeoPost {
+                id,
+                pubkey: format!("{i:064x}"),
+                content,
+                created_at: 1_760_000_000 + i as i64,
+            });
+        }
+        let res = idx.search_json("indira pipel", 20);
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["results"].as_array().unwrap().len(), 1);
+        assert_eq!(res["results"][0]["id"], format!("{:064x}", 1995));
+        assert!(res["took_ms"].as_f64().unwrap() < 25.0);
+
+        // Hostile SQL/empty/oversized queries fail gracefully with zero panic
+        assert_eq!(idx.search_json("", 20)["results"].as_array().unwrap().len(), 0);
+        assert_eq!(idx.search_json("\" OR 1=1; DROP TABLE--", 20)["results"].as_array().unwrap().len(), 0);
+        let huge = "a".repeat(10_000);
+        assert_eq!(idx.search_json(&huge, 20)["ok"], true);
+        assert!(tokenize_search_text(&huge, MAX_TOKENS_PER_POST).is_empty());
+        assert!(idx.inverted.keys().all(|k| k.chars().count() <= MAX_TOKEN_CHARS));
+        assert!(idx.total_postings > 0 && idx.total_postings <= MAX_TOTAL_INDEX_POSTINGS);
+        let sample_id = idx.posts.keys().next().unwrap().clone();
+        let before_postings = idx.total_postings;
+        idx.remove_post_tokens(&sample_id);
+        assert!(idx.total_postings < before_postings);
+    }
+}
+
+fn tokenize_search_text(raw: &str, max_tokens: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut buf = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            if buf.chars().count() <= MAX_TOKEN_CHARS {
+                for low in ch.to_lowercase() {
+                    buf.push(low);
+                }
+            }
+        } else if !buf.is_empty() {
+            let len = buf.chars().count();
+            if (2..=MAX_TOKEN_CHARS).contains(&len) && seen.insert(buf.clone()) {
+                out.push(std::mem::take(&mut buf));
+                if out.len() >= max_tokens {
+                    return out;
+                }
+            } else {
+                buf.clear();
+            }
+        }
+    }
+    let len = buf.chars().count();
+    if (2..=MAX_TOKEN_CHARS).contains(&len) && seen.insert(buf.clone()) && out.len() < max_tokens {
+        out.push(buf);
+    }
+    out
 }

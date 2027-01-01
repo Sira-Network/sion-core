@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Sira Network — SiON Core Updates</title>
+  <link>https://siranetwork.org</link>
+  <description>Open-core releases, privacy notes, and community updates.</description>
+  <item><title>SiON Core v41: Forward-Secret 1:1 Chat, Private Follows &amp; Global Search</title><link>https://siranetwork.org/#post-2027-01-01-sion-core-v41</link><guid isPermaLink="false">2027-01-01-sion-core-v41</guid><pubDate>Fri, 01 Jan 2027 00:00:00 GMT</pubDate><description>1:1 private messages now rotate encryption keys automatically, follow lists stay encrypted, relays strip client IPs, and Explore searches thousands of posts in milliseconds.</description></item>
+  <item><title>How Forward-Secret Group Chats Protect Local Reporters</title><link>https://siranetwork.org/#post-2026-12-29-forward-secret-groups</link><guid isPermaLink="false">2026-12-29-forward-secret-groups</guid><pubDate>Tue, 29 Dec 2026 00:00:00 GMT</pubDate><description>Group rooms rotate encryption keys automatically and hide group identifiers so relays cannot map who talks to whom.</description></item>
+  <item><title>Running a Volunteer Relay on a Spare Mini-PC</title><link>https://siranetwork.org/#post-2026-12-22-volunteer-relay</link><guid isPermaLink="false">2026-12-22-volunteer-relay</guid><pubDate>Tue, 22 Dec 2026 00:00:00 GMT</pubDate><description>Notes from community pilots keeping local updates reachable with minimal power and bandwidth.</description></item>
+</channel></rss>

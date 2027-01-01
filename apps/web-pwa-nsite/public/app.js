@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=40";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=40";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=41";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=41";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   buildGroundIssueContent,
@@ -636,7 +636,7 @@ class LiveRelayClient {
   _attachSocketHandlers(ws, isPrimary) {
     ws.addEventListener("open", () => {
       if (isPrimary) this.onStatus(true);
-      ws.send(JSON.stringify(["REQ", "sion-live", { kinds: [0, 1, 3, 6, 7, 14, 443, 444, 445, 1018, 1059, 1068, 10002, 29211, 30311, 30405, 30443, 30880, 30882], limit: 200 }]));
+      ws.send(JSON.stringify(["REQ", "sion-live", { kinds: [0, 1, 3, 6, 7, 14, 443, 444, 445, 1018, 1059, 1068, 10002, 29211, 30000, 30311, 30405, 30443, 30880, 30882], limit: 200 }]));
       if (this.focusedPostId && (isPrimary || this._isAdultConfirmed())) {
         this._sendFocusedPostReq(ws);
       }
@@ -1021,6 +1021,13 @@ function mountBrowserUi() {
 
   const pinVault = loadJsonStorage("pins", { primaryHash: "", duressHash: "" });
   const following = new Set(loadJsonStorage("following", ["demo-ananya", "demo-kabir"]));
+  let privateFollowsUpdatedAt = Number(loadJsonStorage("private_follows_updated_at", 0)) || 0;
+  function canonicalDmRoomId(pkA, pkB) {
+    const a = String(pkA || "").trim().toLowerCase();
+    const b = String(pkB || "").trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(a) || !/^[0-9a-f]{64}$/.test(b)) return "";
+    return a <= b ? `dm-${a.slice(0, 16)}-${b.slice(0, 16)}` : `dm-${b.slice(0, 16)}-${a.slice(0, 16)}`;
+  }
   const CIVIC_REACTIONS = [
     { code: "support", emoji: "❤️", nip25: "+", labelKey: "reactSupport" },
     { code: "helpful", emoji: "💡", nip25: "💡", labelKey: "reactHelpful" },
@@ -1952,7 +1959,7 @@ function mountBrowserUi() {
     const isFollowed = following.has(post.pubkey);
     followBtn.className = "follow-pill-btn" + (isFollowed ? " following" : "");
     followBtn.textContent = isFollowed ? t(lang, "followingBtn") : t(lang, "followBtn");
-    followBtn.addEventListener("click", () => {
+    followBtn.addEventListener("click", async () => {
       if (!requireSignedIn("Sign in or create an account to follow neighbors.")) return;
       if (following.has(post.pubkey)) following.delete(post.pubkey);
       else following.add(post.pubkey);
@@ -1960,6 +1967,7 @@ function mountBrowserUi() {
       renderFocusedPost();
       renderSocialFeed();
       renderExploreFeed();
+      publishEncryptedPrivateFollows().catch(() => null);
     });
 
     head.append(authorRow, followBtn);
@@ -2376,16 +2384,66 @@ function mountBrowserUi() {
     });
   }
 
+  const serverSearchCache = new Map(); // query -> { tookMs, results, totalIndexed }
+  let serverSearchTimer = null;
+  function triggerServerSearch(rawQ) {
+    const q = String(rawQ || "").trim();
+    if (!q || q.length < 2) return;
+    if (serverSearchTimer) clearTimeout(serverSearchTimer);
+    serverSearchTimer = setTimeout(async () => {
+      try {
+        const resp = await fetch(`/api/search?q=${encodeURIComponent(q)}&limit=30`, { cache: "no-store" });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (data && data.ok && Array.isArray(data.results)) {
+          if (serverSearchCache.size >= 40) serverSearchCache.delete(serverSearchCache.keys().next().value);
+          serverSearchCache.set(q.toLowerCase(), {
+            tookMs: Number(data.took_ms) || 0,
+            totalIndexed: Number(data.total_indexed) || 0,
+            results: data.results,
+          });
+          if (activeSearch.trim().toLowerCase() === q.toLowerCase()) renderExploreFeed();
+        }
+      } catch {}
+    }, 150);
+  }
+
   function renderExploreFeed() {
     const lang = prefs.lang || "en-IN";
     const listEl = $("explore-feed-list");
     if (!listEl) return;
     listEl.textContent = "";
     const q = activeSearch.trim().toLowerCase();
-    const matched = socialPosts.filter((p) => {
+    if (q.length >= 2 && !serverSearchCache.has(q)) triggerServerSearch(q);
+    const localMatches = socialPosts.filter((p) => {
       if (!q) return true;
       return (p.text + " " + p.authorName + " " + p.wardLabel).toLowerCase().includes(q);
     });
+    const seen = new Set(localMatches.map((p) => p.id));
+    const matched = [...localMatches];
+    const cached = q ? serverSearchCache.get(q) : null;
+    if (cached) {
+      for (const r of cached.results) {
+        if (!r || !r.id || seen.has(r.id)) continue;
+        seen.add(r.id);
+        matched.push({
+          id: r.id,
+          pubkey: r.pubkey || "",
+          authorName: r.authorName || "Member",
+          handle: "@" + String(r.pubkey || "anon").slice(0, 8),
+          wardId: "",
+          wardLabel: "",
+          text: String(r.content || "").slice(0, 4000),
+          createdAt: Number(r.created_at) || 0,
+          likes: 0,
+          reposts: 0,
+        });
+      }
+      const meta = document.createElement("div");
+      meta.className = "micro-muted";
+      meta.textContent = `Global index: ${matched.length} result(s) across ${cached.totalIndexed} posts (${cached.tookMs} ms)`;
+      listEl.appendChild(meta);
+    }
     if (matched.length === 0) {
       const empty = document.createElement("div");
       empty.className = "horizon-card micro-muted";
@@ -3306,6 +3364,7 @@ function mountBrowserUi() {
     }
 
     if (ev.kind === 3 && ev.pubkey === profile.pubkeyHex) {
+      if (privateFollowsUpdatedAt > 0) return;
       for (const tg of ev.tags || []) {
         if (tg[0] === "p" && /^[0-9a-f]{64}$/i.test(tg[1] || "")) {
           following.add(tg[1].toLowerCase());
@@ -3313,6 +3372,38 @@ function mountBrowserUi() {
       }
       saveJsonStorage("following", Array.from(following));
       renderSocialFeed();
+      return;
+    }
+
+    if (ev.kind === 30000 && ev.pubkey === profile.pubkeyHex && parseTagValue(ev.tags, "d") === "sion-private-follows") {
+      const evTs = Number(ev.created_at || 0);
+      if (engine && ev.content && evTs > privateFollowsUpdatedAt) {
+        try {
+          const dec = engineCall({ op: "decrypt_private_follows", ciphertext: ev.content });
+          if (Array.isArray(dec?.pubkeys)) {
+            following.clear();
+            for (const pk of dec.pubkeys) {
+              if (/^[0-9a-f]{64}$/.test(pk)) following.add(pk);
+            }
+            privateFollowsUpdatedAt = evTs;
+            saveJsonStorage("private_follows_updated_at", privateFollowsUpdatedAt);
+            saveJsonStorage("following", Array.from(following));
+            renderSocialFeed();
+          }
+        } catch {}
+      }
+      return;
+    }
+
+    if (ev.kind === 443 && /^[0-9a-f]{64}$/i.test(ev.pubkey || "") && ev.pubkey !== profile.pubkeyHex) {
+      try {
+        const kp = JSON.parse(ev.content || "{}");
+        const evPk = ev.pubkey.toLowerCase();
+        if (kp && String(kp.identity_xonly_pubkey_hex || "").toLowerCase() === evPk) {
+          if (peerKeyPackages.size >= 500) peerKeyPackages.delete(peerKeyPackages.keys().next().value);
+          peerKeyPackages.set(evPk, ev.content);
+        }
+      } catch {}
       return;
     }
 
@@ -3325,7 +3416,49 @@ function mountBrowserUi() {
             recipient_sk_hex: profile.secretKeyHex,
             gift_wrap: ev,
           });
-          appendDmMessage(String(dec.sender_pubkey_hex || "").slice(0, 8), dec.content || "");
+          const senderPk = String(dec.sender_pubkey_hex || "").toLowerCase();
+          const rawContent = String(dec.content || "");
+          if (rawContent.startsWith("{")) {
+            let parsed = null;
+            try { parsed = JSON.parse(rawContent); } catch {}
+            if (parsed && parsed.type === "sion_marmot_dm_welcome" && parsed.welcome_frame) {
+              const evId = String(ev.id || "");
+              const rumorTs = Number(dec.created_at || 0);
+              const expectedRoom = canonicalDmRoomId(profile.pubkeyHex, senderPk);
+              if (
+                !/^[0-9a-f]{64}$/.test(senderPk) ||
+                !expectedRoom ||
+                parsed.room_id !== expectedRoom ||
+                Math.abs(nowSec() - rumorTs) > WELCOME_MAX_AGE_SECS ||
+                (evId && handledWelcomes.has(evId)) ||
+                marmotDmRooms.has(senderPk)
+              ) {
+                return;
+              }
+              if (following.has(senderPk)) {
+                const joined = engineCall({ op: "join_marmot_room_from_welcome", welcome_frame: parsed.welcome_frame });
+                if (joined && joined.room_id === expectedRoom) {
+                  if (marmotDmRooms.size >= 100) marmotDmRooms.delete(marmotDmRooms.keys().next().value);
+                  if (chatRooms.size >= 100) chatRooms.delete(chatRooms.keys().next().value);
+                  marmotDmRooms.set(senderPk, { roomId: joined.room_id, sentCount: 0, hTag: joined.blinded_h_tag });
+                  chatRooms.set(joined.room_id, joined);
+                  if (evId) markWelcomeHandled(evId);
+                }
+              } else if (pendingWelcomes.length < 20 && !pendingWelcomes.some((p) => p.id === evId)) {
+                pendingWelcomes.push({
+                  id: evId,
+                  pubkey: senderPk,
+                  created_at: rumorTs,
+                  content: JSON.stringify(parsed.welcome_frame),
+                  isDmWelcome: true,
+                  expectedRoomId: expectedRoom,
+                });
+                renderPendingChatInvites();
+              }
+              return;
+            }
+          }
+          appendDmMessage(senderPk.slice(0, 8), rawContent);
         } catch {}
       }
       return;
@@ -3352,6 +3485,14 @@ function mountBrowserUi() {
       const shortCode = parseTagValue(ev.tags, "code") || ev.pubkey.slice(0, 6).toUpperCase();
       if (ev.content && ev.content.length < 4096) {
         onlineChatPeers.set(ev.pubkey, { pubkey: ev.pubkey, author, shortCode, kpJson: ev.content });
+        try {
+          const kp = JSON.parse(ev.content);
+          const evPk = String(ev.pubkey || "").toLowerCase();
+          if (kp && /^[0-9a-f]{64}$/.test(evPk) && String(kp.identity_xonly_pubkey_hex || "").toLowerCase() === evPk) {
+            if (peerKeyPackages.size >= 500) peerKeyPackages.delete(peerKeyPackages.keys().next().value);
+            peerKeyPackages.set(evPk, ev.content);
+          }
+        } catch {}
         renderChatPeers();
       }
       return;
@@ -3405,6 +3546,10 @@ function mountBrowserUi() {
       }
       if (online) {
         advertiseChatKeyPackage();
+        if (isSignedIn() && !myMarmotDmKpPublished) {
+          myMarmotDmKpPublished = true;
+          publishOwnMarmotKeyPackage().catch(() => { myMarmotDmKpPublished = false; });
+        }
       }
     },
   });
@@ -3415,6 +3560,7 @@ function mountBrowserUi() {
   let guardianEnrolled = Boolean(loadJsonStorage("guardian_enrolled", false));
   let myKeyPackageJson = "";
   let myKeyPackagePublished = false;
+  let myMarmotDmKpPublished = false;
   let activeChatRoom = "";
   const onlineChatPeers = new Map();
   const chatRooms = new Map();
@@ -3507,6 +3653,10 @@ function mountBrowserUi() {
       ensureChatKeyPackage();
       renderPendingChatInvites();
       advertiseChatKeyPackage();
+      if (relayOnline && isSignedIn() && !myMarmotDmKpPublished) {
+        myMarmotDmKpPublished = true;
+        publishOwnMarmotKeyPackage().catch(() => { myMarmotDmKpPublished = false; });
+      }
       window.__sionSetSiraConsent = (cfg) => engineCall({ op: "set_sira_consent", config: cfg });
       window.dispatchEvent(new CustomEvent("sion:wasm-ready"));
       collectRealDeviceTelemetry().catch(() => null);
@@ -3737,11 +3887,25 @@ function mountBrowserUi() {
         try {
           const welcome = JSON.parse(ev.content || "{}");
           const joined = engineCall({ op: "join_marmot_room_from_welcome", welcome_frame: welcome });
+          if (ev.isDmWelcome && ev.expectedRoomId && joined.room_id !== ev.expectedRoomId) {
+            showToast("Private invite could not be verified.");
+            return;
+          }
+          if (chatRooms.size >= 100) chatRooms.delete(chatRooms.keys().next().value);
           chatRooms.set(joined.room_id, joined);
-          if (!activeChatRoom) activeChatRoom = joined.room_id;
-          renderChatRooms();
-          renderChatMessages();
-          showToast("Joined encrypted group: " + joined.room_id);
+          if (ev.isDmWelcome && /^[0-9a-f]{64}$/.test(String(ev.pubkey || "").toLowerCase())) {
+            const pPk = String(ev.pubkey).toLowerCase();
+            if (marmotDmRooms.size >= 100) marmotDmRooms.delete(marmotDmRooms.keys().next().value);
+            if (!marmotDmRooms.has(pPk)) {
+              marmotDmRooms.set(pPk, { roomId: joined.room_id, sentCount: 0, hTag: joined.blinded_h_tag });
+            }
+            showToast("Accepted private message request");
+          } else {
+            if (!activeChatRoom) activeChatRoom = joined.room_id;
+            renderChatRooms();
+            renderChatMessages();
+            showToast("Joined encrypted group: " + joined.room_id);
+          }
         } catch {
           showToast("Invite could not be verified or has expired.");
         }
@@ -3780,6 +3944,12 @@ function mountBrowserUi() {
       if (evId) markWelcomeHandled(evId);
       return;
     }
+    const roomTag = String(parseTagValue(ev.tags, "room") || "");
+    if (roomTag.startsWith("dm-")) {
+      // Plaintext kind:444 DM Welcomes are forbidden; 1:1 DM Welcomes must arrive gift-wrapped in kind:1059
+      if (evId) markWelcomeHandled(evId);
+      return;
+    }
     if (pendingWelcomes.length >= 20) return;
     pendingWelcomes.push(ev);
     renderPendingChatInvites();
@@ -3798,10 +3968,29 @@ function mountBrowserUi() {
     } catch {
       return;
     }
+    for (const dmState of marmotDmRooms.values()) {
+      try {
+        const res = engineCall({ op: "decrypt_marmot_message", room_id: dmState.roomId, frame });
+        appendDmMessage("Peer " + String(res.sender_pubkey_hex || "").slice(0, 6) + " (Forward-Secret)", res.plaintext_utf8);
+        return;
+      } catch {
+        try {
+          const upd = engineCall({ op: "apply_marmot_commit", room_id: dmState.roomId, commit_frame: frame, now_utc: nowSec() });
+          dmState.hTag = upd.blinded_h_tag;
+          const cr = chatRooms.get(dmState.roomId);
+          if (cr) { cr.epoch = upd.epoch; cr.blinded_h_tag = upd.blinded_h_tag; }
+          return;
+        } catch {}
+      }
+    }
     for (const r of chatRooms.values()) {
       try {
         const res = engineCall({ op: "decrypt_marmot_message", room_id: r.room_id, frame });
-        pushChatMessage(r.room_id, "Peer " + String(res.sender_pubkey_hex || "").slice(0, 6), res.plaintext_utf8, false);
+        if (String(r.room_id || "").startsWith("dm-")) {
+          appendDmMessage("Peer " + String(res.sender_pubkey_hex || "").slice(0, 6) + " (Forward-Secret)", res.plaintext_utf8);
+        } else {
+          pushChatMessage(r.room_id, "Peer " + String(res.sender_pubkey_hex || "").slice(0, 6), res.plaintext_utf8, false);
+        }
         return;
       } catch {
         try {
@@ -4796,6 +4985,42 @@ function mountBrowserUi() {
 
   const dynamicPolls = [];
   const dmMessages = [];
+  const peerKeyPackages = new Map();
+  const marmotDmRooms = new Map(); // peerPk -> { roomId, sentCount }
+
+  async function publishEncryptedPrivateFollows() {
+    if (!engine || !profile?.secretKeyHex || !isSignedIn()) return;
+    const validHex = Array.from(following).filter((pk) => /^[0-9a-f]{64}$/i.test(pk)).map((pk) => pk.toLowerCase());
+    const enc = engineCall({ op: "encrypt_private_follows", pubkeys: validHex });
+    if (!enc?.ciphertext) return;
+    const ts = Math.max(nowSec(), privateFollowsUpdatedAt + 1);
+    privateFollowsUpdatedAt = ts;
+    saveJsonStorage("private_follows_updated_at", ts);
+    const ev = signNip01Event(profile.secretKeyHex, {
+      kind: 30000,
+      created_at: ts,
+      tags: [["d", "sion-private-follows"]],
+      content: enc.ciphertext,
+    });
+    seenEventIds.add(ev.id);
+    await relay.publish(ev);
+  }
+
+  async function publishOwnMarmotKeyPackage() {
+    if (!engine || !profile?.secretKeyHex || !isSignedIn()) return;
+    try {
+      const kp = engineCall({ op: "create_marmot_key_package", now_utc: nowSec() });
+      if (!kp?.key_package_public_json) return;
+      const ev = signNip01Event(profile.secretKeyHex, {
+        kind: 443,
+        created_at: nowSec(),
+        tags: [["d", String(kp.key_package_id || "default")]],
+        content: kp.key_package_public_json,
+      });
+      seenEventIds.add(ev.id);
+      await relay.publish(ev);
+    } catch {}
+  }
 
   function appendDmMessage(fromLabel, text) {
     dmMessages.push({ from: fromLabel, text: String(text || "").slice(0, 500) });
@@ -4879,6 +5104,74 @@ function mountBrowserUi() {
       return;
     }
     try {
+      // Prefer forward-secret 2-member Marmot MLS room with auto epoch rotation every 10 msgs
+      let dmState = marmotDmRooms.get(toPk);
+      if (!dmState && peerKeyPackages.has(toPk)) {
+        const created = engineCall({
+          op: "create_marmot_dm_room",
+          peer_pubkey_hex: toPk,
+          peer_key_package_public_json: peerKeyPackages.get(toPk),
+          now_utc: nowSec(),
+        });
+        const welcomePayload = JSON.stringify({
+          type: "sion_marmot_dm_welcome",
+          room_id: created.room_id,
+          welcome_frame: created.welcome_frame,
+        });
+        const wrappedWelcome = engineCall({
+          op: "nip17_wrap_dm",
+          sender_sk_hex: profile.secretKeyHex,
+          recipient_xonly_pk_hex: toPk,
+          plaintext: welcomePayload,
+          now_utc: nowSec(),
+        });
+        const commitEv = signNip01Event(profile.secretKeyHex, {
+          kind: 445,
+          created_at: nowSec(),
+          tags: [["h", created.blinded_h_tag]],
+          content: JSON.stringify(created.commit_frame),
+        });
+        if (wrappedWelcome?.gift_wrap) {
+          seenEventIds.add(wrappedWelcome.gift_wrap.id);
+          await relay.publish(wrappedWelcome.gift_wrap);
+        }
+        seenEventIds.add(commitEv.id);
+        await relay.publish(commitEv);
+        if (marmotDmRooms.size >= 100) marmotDmRooms.delete(marmotDmRooms.keys().next().value);
+        dmState = { roomId: created.room_id, sentCount: 0, hTag: created.blinded_h_tag };
+        marmotDmRooms.set(toPk, dmState);
+      }
+      if (dmState) {
+        const frame = engineCall({
+          op: "encrypt_marmot_message",
+          room_id: dmState.roomId,
+          plaintext_utf8: txt,
+        });
+        const msgEv = signNip01Event(profile.secretKeyHex, {
+          kind: 445,
+          created_at: nowSec(),
+          tags: [["h", dmState.hTag]],
+          content: JSON.stringify(frame),
+        });
+        seenEventIds.add(msgEv.id);
+        await relay.publish(msgEv);
+        dmState.sentCount += 1;
+        if (dmState.sentCount % 10 === 0) {
+          const rot = engineCall({ op: "rotate_marmot_epoch", room_id: dmState.roomId, now_utc: nowSec() });
+          dmState.hTag = rot.blinded_h_tag;
+          const rotEv = signNip01Event(profile.secretKeyHex, {
+            kind: 445,
+            created_at: nowSec(),
+            tags: [["h", rot.blinded_h_tag]],
+            content: JSON.stringify(rot.commit_frame),
+          });
+          seenEventIds.add(rotEv.id);
+          await relay.publish(rotEv);
+        }
+        appendDmMessage("You (Forward-Secret E2EE)", txt);
+        $("dm-msg-input").value = "";
+        return;
+      }
       const wrapped = engineCall({
         op: "nip17_wrap_dm",
         sender_sk_hex: profile.secretKeyHex,
