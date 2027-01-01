@@ -230,7 +230,7 @@ export async function ensureLanguagePack(code) {
   const meta = getLangMeta(code);
   if (meta.code === "en-IN" || loadedPacks[meta.code]) return loadedPacks[meta.code] || EN_TRANSLATIONS;
   if (!fullPackPromise) {
-    fullPackPromise = import("./i18n.js?v=35")
+    fullPackPromise = import("./i18n.js?v=36")
       .then((mod) => {
         if (mod && mod.TRANSLATIONS && typeof mod.TRANSLATIONS === "object") {
           Object.assign(loadedPacks, mod.TRANSLATIONS);

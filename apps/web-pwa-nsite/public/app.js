@@ -5,7 +5,7 @@
  */
 
 import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=34";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=35";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=36";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   buildGroundIssueContent,
@@ -936,7 +936,16 @@ function mountBrowserUi() {
   if (typeof document === "undefined") return;
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").then((reg) => {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let swReloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (hadController && !swReloaded) {
+        swReloaded = true;
+        window.location.reload();
+      }
+    });
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).then((reg) => {
+      reg?.update?.().catch(() => null);
       if (reg && reg.periodicSync && typeof reg.periodicSync.register === "function") {
         reg.periodicSync.register("sion-periodic-sync", { minInterval: 60 * 60 * 1000 }).catch(() => null);
       }

@@ -1,7 +1,7 @@
 // Service Worker for SION Horizon Neighborhood Network
 // Enforces offline resilience while keeping /relay traffic direct.
 
-const CACHE_NAME = "sion-web-v35";
+const CACHE_NAME = "sion-web-v36";
 const PRECACHE_ROUTES = [
   "/",
   "/index.html",
