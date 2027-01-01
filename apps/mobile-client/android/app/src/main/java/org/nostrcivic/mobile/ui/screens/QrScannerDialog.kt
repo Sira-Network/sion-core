@@ -210,7 +210,7 @@ fun QrScannerDialog(
                             onScanned(parsed)
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Use Pasted Link", color = Color.White) }
             }

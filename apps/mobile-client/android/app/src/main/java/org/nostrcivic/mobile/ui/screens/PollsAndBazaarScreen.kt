@@ -85,7 +85,7 @@ fun PollsScreen(
                         onCreatePoll(q, opt1, opt2)
                         q = ""; opt1 = ""; opt2 = ""
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                     shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                 ) { Text("Publish Poll", color = Color.White) }
             }
@@ -131,7 +131,7 @@ fun BazaarScreen(
                     if (item.rewardPts > 0) {
                         Button(
                             onClick = { onSupportAd(item.id) },
-                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                             shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                         ) { Text("+${item.rewardPts} pts", color = Color.White) }
                     }

@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=34";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=37";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=39";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=39";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   buildGroundIssueContent,
@@ -1299,6 +1299,7 @@ function mountBrowserUi() {
     }
     return false;
   }
+  window.__sionRequireSignedIn = (reason) => requireSignedIn(reason);
 
   function setDialogFeedback(id, msg, kind = "ok") {
     const el = $(id);
@@ -1366,13 +1367,26 @@ function mountBrowserUi() {
 
   function applyThemeAndSenior() {
     const isDark = prefs.dark !== false;
+    const isSenior = Boolean(prefs.senior);
+    const isAir = Boolean(prefs.air);
     document.body.classList.toggle("theme-dark", isDark);
     document.body.classList.toggle("theme-light", !isDark);
-    document.body.classList.toggle("senior-mode", Boolean(prefs.senior));
-    $("btn-easy-view")?.setAttribute("aria-pressed", String(Boolean(prefs.senior)));
+    document.body.classList.toggle("senior-mode", isSenior);
+    document.body.classList.toggle("air-mode-active", isAir);
+    $("btn-easy-view")?.setAttribute("aria-pressed", String(isSenior));
     $("btn-theme")?.setAttribute("aria-pressed", String(isDark));
+    $("btn-air-mode")?.setAttribute("aria-pressed", String(isAir));
+    const syncStatePill = (id, on) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = on ? "ON" : "OFF";
+      el.classList.toggle("is-on", on);
+    };
+    syncStatePill("pill-theme-state", isDark);
+    syncStatePill("pill-easy-state", isSenior);
+    syncStatePill("pill-air-state", isAir);
     const metaTheme = document.querySelector("meta[name=\"theme-color\"]");
-    if (metaTheme) metaTheme.setAttribute("content", isDark ? "#0b0f17" : "#f4f7fb");
+    if (metaTheme) metaTheme.setAttribute("content", isDark ? "#0f1115" : "#ffffff");
   }
 
   function setupSiblingAndHttpsLinks() {
@@ -1507,11 +1521,16 @@ function mountBrowserUi() {
       acctBtn.classList.toggle("is-guest", !signedIn);
       acctBtn.setAttribute("aria-label", signedIn ? "Account & Safety Lock" : "Sign In or Create Account");
     }
-    if ($("header-avatar-initials")) {
-      $("header-avatar-initials").textContent = signedIn ? ini : "S";
+    const chip = signedIn ? ini : "?";
+    for (const id of ["header-avatar-initials", "rail-avatar-initials", "popover-avatar-chip", "inline-composer-avatar"]) {
+      if ($(id)) $(id).textContent = chip;
     }
+    if ($("rail-account-name")) $("rail-account-name").textContent = signedIn ? (profile.name || "Member") : "Sign In / Menu";
+    if ($("rail-account-sub")) $("rail-account-sub").textContent = signedIn ? (profile.handle || "@neighbor") : "Theme · Aa+ · Air";
+    if ($("popover-identity-name")) $("popover-identity-name").textContent = signedIn ? (profile.name || "Member") : "Browsing as Guest";
+    if ($("popover-identity-sub")) $("popover-identity-sub").textContent = signedIn ? ((profile.handle || "@neighbor") + " · Online") : "Sign in to post & react";
     if ($("menu-account-label")) {
-      $("menu-account-label").textContent = signedIn ? (profile.name || "Account & Safety Lock") : "Sign In / Create Account";
+      $("menu-account-label").textContent = signedIn ? "Account & Safety Lock" : "Sign In / Join SiON";
     }
     if ($("social-avatar")) $("social-avatar").textContent = signedIn ? ini : "S";
     if ($("profile-name")) $("profile-name").value = profile.name || "";
@@ -1669,16 +1688,16 @@ function mountBrowserUi() {
 
   function switchView(nextView) {
     const allowed = ["feed", "explore", "apps", "civic-fix", "polls", "bazaar", "node", "chat", "official-desk"];
-    if (!allowed.includes(nextView)) return;
+    if (!allowed.includes(nextView)) return false;
     const flagId = VIEW_TO_FLAG[nextView];
     if (flagId && !isFeatureEnabled(flagId)) {
       showToast("This feature is currently turned off or in beta.");
-      return;
+      return false;
     }
     const authRequired = new Set(["chat", "apps", "civic-fix", "polls", "bazaar", "node", "official-desk"]);
     if (authRequired.has(nextView) && !isSignedIn()) {
       requireSignedIn("Sign in or create an account to use Messages, Civic Fix, and Apps.");
-      return;
+      return false;
     }
     if (nextView !== "bazaar") clearAdObservers();
     if (nextView !== "node") {
@@ -1693,13 +1712,28 @@ function mountBrowserUi() {
     for (const btn of document.querySelectorAll(".pill-tab, .dock-btn, .x-rail-btn")) {
       btn.classList.toggle("active", btn.dataset.view === nextView);
     }
+    const VIEW_TITLES = {
+      feed: "Home",
+      explore: "Explore",
+      apps: "Apps",
+      "civic-fix": "Civic Fix",
+      polls: "Polls",
+      bazaar: "Local Bazaar",
+      node: "Phone Node",
+      chat: "Messages",
+      "official-desk": "Official Desk",
+    };
+    if ($("mobile-view-title")) $("mobile-view-title").textContent = VIEW_TITLES[nextView] || "SiON";
+    if ($("btn-mobile-fab")) $("btn-mobile-fab").hidden = nextView !== "feed";
     if (nextView === "bazaar") {
       renderBazaarAds();
       recordCookielessView("ad_view");
       scheduleMrcAdImpression(liveBazaarAds[0]?.campaignId || "local-bazaar-slot-1");
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
+    return true;
   }
+  window.__sionSwitchView = (viewName) => switchView(viewName);
 
   function updateAttachmentRow(ctx) {
     const lang = prefs.lang || "en-IN";
@@ -2033,9 +2067,36 @@ function mountBrowserUi() {
       }
     }
 
+    let activeReactionAnchor = null;
+    let reactionWasOpenForAnchor = false;
+    function positionReactionPopover(anchorEl) {
+      const pop = $("reaction-popover");
+      if (!pop || !anchorEl) return;
+      const rect = anchorEl.getBoundingClientRect();
+      const popW = Math.min(pop.offsetWidth || 340, window.innerWidth - 16);
+      const popH = pop.offsetHeight || 56;
+      const top = Math.max(8, rect.top - popH - 8);
+      const left = Math.min(window.innerWidth - popW - 8, Math.max(8, rect.left));
+      pop.style.top = top + "px";
+      pop.style.left = left + "px";
+    }
+    function closeReactionPopover(restoreFocus = false) {
+      const pop = $("reaction-popover");
+      if (!pop) return;
+      try {
+        if (typeof pop.hidePopover === "function") pop.hidePopover();
+        else pop.hidden = true;
+      } catch {}
+      const prev = activeReactionAnchor;
+      activeReactionAnchor = null;
+      if (restoreFocus && prev && typeof prev.focus === "function") {
+        try { prev.focus(); } catch {}
+      }
+    }
     function openReactionPopover(post, anchorEl) {
       const pop = $("reaction-popover");
       if (!pop) return;
+      activeReactionAnchor = anchorEl;
       pop.textContent = "";
       for (const r of CIVIC_REACTIONS) {
         const rKey = post.id + ":" + r.code;
@@ -2056,12 +2117,11 @@ function mountBrowserUi() {
         lblSpan.textContent = label.split(" ")[0];
         btn.append(emoSpan, lblSpan);
         btn.addEventListener("click", async () => {
-          try { pop.hidePopover?.(); } catch {}
+          closeReactionPopover(true);
           await togglePostReaction(post, r);
         });
         pop.appendChild(btn);
       }
-      const rect = anchorEl.getBoundingClientRect();
       try {
         if (typeof pop.showPopover === "function") {
           pop.showPopover();
@@ -2069,27 +2129,15 @@ function mountBrowserUi() {
           pop.hidden = false;
         }
       } catch {}
-      const popW = pop.offsetWidth || 340;
-      const popH = pop.offsetHeight || 56;
-      const top = Math.max(8, rect.top - popH - 8);
-      const left = Math.min(window.innerWidth - popW - 8, Math.max(8, rect.left));
-      pop.style.top = top + "px";
-      pop.style.left = left + "px";
+      positionReactionPopover(anchorEl);
+      pop.querySelector(".reaction-popover-item")?.focus?.();
     }
 
-    const reactionBar = document.createElement("div");
-    reactionBar.className = "civic-reaction-bar reaction-summary-row";
-    reactionBar.setAttribute("role", "group");
-    reactionBar.setAttribute("aria-label", "Reactions");
     const counts = ensurePostReactionCounts(post);
-
     let totalReactions = 0;
     let myActiveReaction = null;
-    const usedEmojis = [];
     for (const r of CIVIC_REACTIONS) {
-      const c = Number(counts[r.code]) || 0;
-      totalReactions += c;
-      if (c > 0 && usedEmojis.length < 3) usedEmojis.push(r.emoji);
+      totalReactions += Number(counts[r.code]) || 0;
       const rKey = post.id + ":" + r.code;
       const isActive = r.code === "support"
         ? (likedIds.has(post.id) || Object.hasOwn(myReactionEventIds, rKey))
@@ -2097,35 +2145,28 @@ function mountBrowserUi() {
       if (isActive && !myActiveReaction) myActiveReaction = r;
     }
 
-    const reactTrigger = document.createElement("button");
-    reactTrigger.type = "button";
-    reactTrigger.className = "reaction-trigger-btn" + (myActiveReaction ? " active" : "");
-    reactTrigger.setAttribute("aria-haspopup", "menu");
-    reactTrigger.setAttribute("aria-controls", "reaction-popover");
-    const triggerEmoji = myActiveReaction ? myActiveReaction.emoji : (usedEmojis[0] || "❤️");
-    const triggerText = myActiveReaction ? t(lang, myActiveReaction.labelKey) : "React";
-    reactTrigger.textContent = totalReactions > 0
-      ? `${usedEmojis.join("") || triggerEmoji} ${triggerText} · ${totalReactions}`
-      : `${triggerEmoji} ${triggerText}`;
-    reactTrigger.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      openReactionPopover(post, reactTrigger);
-    });
-    reactionBar.appendChild(reactTrigger);
-    if (options.deferred) card.classList.add("feed-deferred");
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "post-actions-row civic-reaction-bar";
+    actionsRow.setAttribute("role", "group");
+    actionsRow.setAttribute("aria-label", "Post actions");
 
-    const footer = document.createElement("div");
-    footer.className = "post-footer-bar";
+    const replies = Array.isArray(replyStore[post.id]) ? replyStore[post.id] : [];
+    const replyToggle = document.createElement("button");
+    replyToggle.type = "button";
+    replyToggle.className = "post-act-btn";
+    replyToggle.setAttribute("aria-label", t(lang, "replyBtn"));
+    replyToggle.appendChild(createIconSvg("comment"));
+    replyToggle.appendChild(document.createTextNode(String(replies.length)));
 
     const isReposted = repostedIds.has(post.id);
     const repostBtn = document.createElement("button");
     repostBtn.type = "button";
-    repostBtn.className = "engage-btn" + (isReposted ? " active" : "");
+    repostBtn.className = "post-act-btn" + (isReposted ? " is-reposted" : "");
     repostBtn.setAttribute("aria-pressed", isReposted ? "true" : "false");
+    repostBtn.setAttribute("aria-label", t(lang, isReposted ? "undoRepostBtn" : "repostBtn"));
+    repostBtn.title = t(lang, isReposted ? "undoRepostBtn" : "repostBtn");
     repostBtn.appendChild(createIconSvg("repost"));
-    repostBtn.appendChild(document.createTextNode(
-      " " + t(lang, isReposted ? "undoRepostBtn" : "repostBtn") + " (" + post.reposts + ")"
-    ));
+    repostBtn.appendChild(document.createTextNode(String(post.reposts)));
     repostBtn.addEventListener("click", async () => {
       if (!requireSignedIn("Sign in or create an account to repost.")) return;
       if (repostedIds.has(post.id)) {
@@ -2170,19 +2211,69 @@ function mountBrowserUi() {
       }
     });
 
-    const replies = Array.isArray(replyStore[post.id]) ? replyStore[post.id] : [];
-    const replyToggle = document.createElement("button");
-    replyToggle.type = "button";
-    replyToggle.className = "engage-btn";
-    replyToggle.appendChild(createIconSvg("comment"));
-    replyToggle.appendChild(document.createTextNode(" " + t(lang, "replyBtn") + " (" + replies.length + ")"));
+    const reactTrigger = document.createElement("button");
+    reactTrigger.type = "button";
+    reactTrigger.className = "post-act-btn reaction-trigger-btn" + (myActiveReaction ? " is-reacted active" : "");
+    reactTrigger.setAttribute("aria-haspopup", "menu");
+    reactTrigger.setAttribute("aria-controls", "reaction-popover");
+    reactTrigger.setAttribute("aria-label", myActiveReaction ? `Reacted: ${t(lang, myActiveReaction.labelKey)}` : "React");
+    reactTrigger.title = "Choose reaction";
+    if (myActiveReaction) {
+      reactTrigger.appendChild(document.createTextNode(`${myActiveReaction.emoji} ${totalReactions}`));
+    } else {
+      const heartSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      heartSvg.setAttribute("width", "17");
+      heartSvg.setAttribute("height", "17");
+      heartSvg.setAttribute("viewBox", "0 0 24 24");
+      heartSvg.setAttribute("fill", "none");
+      heartSvg.setAttribute("stroke", "currentColor");
+      heartSvg.setAttribute("stroke-width", "2");
+      heartSvg.setAttribute("stroke-linecap", "round");
+      heartSvg.setAttribute("stroke-linejoin", "round");
+      heartSvg.setAttribute("aria-hidden", "true");
+      const hp = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      hp.setAttribute("d", "M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z");
+      heartSvg.appendChild(hp);
+      reactTrigger.append(heartSvg, document.createTextNode(String(totalReactions)));
+    }
+    reactTrigger.addEventListener("pointerdown", () => {
+      const pop = $("reaction-popover");
+      let isOpen = false;
+      try { isOpen = Boolean(pop && typeof pop.matches === "function" && pop.matches(":popover-open")); } catch {}
+      reactionWasOpenForAnchor = isOpen && activeReactionAnchor === reactTrigger;
+    });
+    reactTrigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (reactionWasOpenForAnchor) {
+        reactionWasOpenForAnchor = false;
+        closeReactionPopover(true);
+        return;
+      }
+      openReactionPopover(post, reactTrigger);
+    });
 
-    footer.append(replyToggle, repostBtn);
+    actionsRow.append(replyToggle, repostBtn, reactTrigger);
     if (isValidNostrEventId(post.id)) {
       const shareBtn = document.createElement("button");
       shareBtn.type = "button";
-      shareBtn.className = "engage-btn";
-      shareBtn.textContent = "Share";
+      shareBtn.className = "post-act-btn";
+      shareBtn.setAttribute("aria-label", "Share post link");
+      const shSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      shSvg.setAttribute("width", "17");
+      shSvg.setAttribute("height", "17");
+      shSvg.setAttribute("viewBox", "0 0 24 24");
+      shSvg.setAttribute("fill", "none");
+      shSvg.setAttribute("stroke", "currentColor");
+      shSvg.setAttribute("stroke-width", "2");
+      shSvg.setAttribute("stroke-linecap", "round");
+      shSvg.setAttribute("stroke-linejoin", "round");
+      shSvg.setAttribute("aria-hidden", "true");
+      for (const d of ["M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8", "m16 6-4-4-4 4", "M12 2v13"]) {
+        const sp = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        sp.setAttribute("d", d);
+        shSvg.appendChild(sp);
+      }
+      shareBtn.appendChild(shSvg);
       shareBtn.addEventListener("click", async () => {
         const url = `${location.origin}/?post=${post.id}`;
         try {
@@ -2196,9 +2287,10 @@ function mountBrowserUi() {
           showToast(url);
         }
       });
-      footer.appendChild(shareBtn);
+      actionsRow.appendChild(shareBtn);
     }
-    card.append(reactionBar, footer);
+    if (options.deferred) card.classList.add("feed-deferred");
+    card.appendChild(actionsRow);
 
     const replyArea = document.createElement("div");
     replyArea.hidden = !options.expandReplies;
@@ -2535,8 +2627,8 @@ function mountBrowserUi() {
     if ($("nav-feed")) $("nav-feed").textContent = t(meta.code, "navFeed");
     if ($("nav-explore")) $("nav-explore").textContent = t(meta.code, "navExplore");
     if ($("nav-apps")) $("nav-apps").textContent = t(meta.code, "navApps");
-    if ($("btn-easy-view")) $("btn-easy-view").textContent = t(meta.code, "easyView");
-    if ($("btn-theme")) $("btn-theme").textContent = t(meta.code, "darkTheme");
+    // Keep toggle row ON/OFF state pills intact inside #header-menu-popover
+    applyThemeAndSenior();
     if ($("https-banner-text")) $("https-banner-text").textContent = t(meta.code, "httpsTip");
     if ($("https-open-btn")) $("https-open-btn").textContent = t(meta.code, "openHttps");
 
@@ -3306,10 +3398,14 @@ function mountBrowserUi() {
     },
     onStatus: (online) => {
       relayOnline = online;
-      const el = $("relay-status");
-      if (!el) return;
-      el.textContent = t(prefs.lang || "en-IN", online ? "liveOnline" : "liveOffline");
-      el.className = "status-pill " + (online ? "status-online" : "status-offline");
+      const statusLabel = t(prefs.lang || "en-IN", online ? "liveOnline" : "liveOffline");
+      const statusCls = "status-pill " + (online ? "status-online" : "status-offline");
+      for (const sid of ["relay-status", "rail-relay-status"]) {
+        const el = $(sid);
+        if (!el) continue;
+        el.textContent = statusLabel;
+        el.className = statusCls;
+      }
       if (online) {
         advertiseChatKeyPackage();
       }
@@ -3604,6 +3700,11 @@ function mountBrowserUi() {
       const base = dockChat.getAttribute("data-base-label") || target.textContent.replace(/\s*\(\d+\)$/, "");
       dockChat.setAttribute("data-base-label", base);
       target.textContent = pendingWelcomes.length > 0 ? `${base} (${pendingWelcomes.length})` : base;
+    }
+    const railBadge = $("rail-chat-badge");
+    if (railBadge) {
+      railBadge.textContent = String(pendingWelcomes.length);
+      railBadge.hidden = pendingWelcomes.length === 0;
     }
   }
 
@@ -3969,8 +4070,7 @@ function mountBrowserUi() {
   });
 
   $("btn-add-story")?.addEventListener("click", () => {
-    $("social-text")?.focus();
-    showToast("Write a note, snap a photo, or record a 15s voice story");
+    openSocialComposer();
   });
 
   $("btn-close-story")?.addEventListener("click", () => $("story-dialog")?.close());
@@ -4103,6 +4203,7 @@ function mountBrowserUi() {
     if ($("social-ai-flag")) $("social-ai-flag").checked = false;
     draftMedia.social = { imageDataUrl: "", imageSha: "", audioDataUrl: "" };
     updateAttachmentRow("social");
+    if ($("social-composer-form")) $("social-composer-form").hidden = true;
     await relay.publish(ev);
     showToast("Published to Feed");
   });
@@ -4300,6 +4401,7 @@ function mountBrowserUi() {
   }
 
   $("btn-sponsor-cta")?.addEventListener("click", () => {
+    if (!requireSignedIn("Sign in or create an account to support local sponsors.")) return;
     try {
       if (localStorage.getItem("sion_age_tier_v1") === "minor_under18") {
         showToast("Rewards and payouts are locked for under-18 accounts.");
@@ -4337,19 +4439,147 @@ function mountBrowserUi() {
     });
   }
 
-  $("btn-rail-post")?.addEventListener("click", () => {
-    switchView("feed");
-    $("social-text")?.focus();
+  $("btn-air-mode")?.addEventListener("click", () => {
+    prefs.air = !prefs.air;
+    saveJsonStorage("prefs", prefs);
+    applyThemeAndSenior();
+    showToast(prefs.air ? "SiON Air low-data mode ON" : "SiON Air mode OFF");
   });
+
+  let activeMenuAnchor = null;
+  let activeMenuPreferAbove = false;
+  let menuWasOpenOnDown = false;
+  function positionAccountMenuPopover() {
+    const pop = $("header-menu-popover");
+    if (!pop || !activeMenuAnchor) return;
+    const rect = activeMenuAnchor.getBoundingClientRect();
+    const pw = pop.offsetWidth || 272;
+    const ph = pop.offsetHeight || 360;
+    let top = activeMenuPreferAbove ? rect.top - ph - 8 : rect.bottom + 8;
+    if (top < 8) top = Math.min(window.innerHeight - ph - 8, rect.bottom + 8);
+    if (top + ph > window.innerHeight - 8) top = Math.max(8, rect.top - ph - 8);
+    let left = activeMenuPreferAbove ? rect.left : rect.right - pw;
+    left = Math.min(window.innerWidth - pw - 8, Math.max(8, left));
+    pop.style.top = Math.round(top) + "px";
+    pop.style.left = Math.round(left) + "px";
+    pop.style.right = "auto";
+    pop.style.bottom = "auto";
+  }
+  function openAccountMenuPopover(anchorBtn, preferAbove) {
+    const pop = $("header-menu-popover");
+    if (!pop || !anchorBtn) return;
+    activeMenuAnchor = anchorBtn;
+    activeMenuPreferAbove = Boolean(preferAbove);
+    try {
+      if (typeof pop.showPopover === "function") pop.showPopover();
+      else pop.hidden = false;
+    } catch {}
+    positionAccountMenuPopover();
+    pop.querySelector("button")?.focus?.();
+  }
+  function bindAccountMenuTrigger(btn, preferAbove) {
+    if (!btn) return;
+    btn.addEventListener("pointerdown", () => {
+      const pop = $("header-menu-popover");
+      let isOpen = false;
+      try { isOpen = Boolean(pop && typeof pop.matches === "function" && pop.matches(":popover-open")); } catch {}
+      menuWasOpenOnDown = isOpen;
+    });
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (menuWasOpenOnDown) {
+        menuWasOpenOnDown = false;
+        try { $("header-menu-popover")?.hidePopover?.(); } catch {}
+        return;
+      }
+      openAccountMenuPopover(ev.currentTarget, preferAbove);
+    });
+  }
+  bindAccountMenuTrigger($("btn-header-menu"), false);
+  bindAccountMenuTrigger($("btn-rail-account-menu"), true);
+  window.addEventListener("resize", () => {
+    const pop = $("header-menu-popover");
+    try { if (pop?.matches?.(":popover-open")) positionAccountMenuPopover(); } catch {}
+    const rpop = $("reaction-popover");
+    try { if (rpop?.matches?.(":popover-open")) rpop.hidePopover?.(); } catch {}
+  });
+  window.addEventListener("scroll", () => {
+    const pop = $("header-menu-popover");
+    try { if (pop?.matches?.(":popover-open")) positionAccountMenuPopover(); } catch {}
+    const rpop = $("reaction-popover");
+    try { if (rpop?.matches?.(":popover-open")) rpop.hidePopover?.(); } catch {}
+  }, { passive: true });
+
+  function openSocialComposer() {
+    if (!requireSignedIn("Sign in or create an account to share a post.")) return;
+    if (activeView !== "feed") switchView("feed");
+    const form = $("social-composer-form");
+    if (form) form.hidden = false;
+    $("social-text")?.focus();
+  }
+
+  $("btn-inline-composer-trigger")?.addEventListener("click", openSocialComposer);
+  $("btn-inline-composer-post")?.addEventListener("click", openSocialComposer);
+  $("btn-mobile-fab")?.addEventListener("click", openSocialComposer);
+  $("btn-social-cancel")?.addEventListener("click", () => {
+    if ($("social-composer-form")) $("social-composer-form").hidden = true;
+  });
+
+  $("rail-search-input")?.addEventListener("input", (e) => {
+    const val = e.target.value || "";
+    activeSearch = val;
+    if ($("feed-search")) $("feed-search").value = val;
+    if (activeView !== "explore") switchView("explore");
+    renderExploreFeed();
+  });
+  $("btn-rail-civic-fix")?.addEventListener("click", () => {
+    switchView("civic-fix");
+    document.querySelector('[data-seg-group="civic"] [data-seg-target="civic-report-form"]')?.click();
+  });
+
+  $("btn-rail-post")?.addEventListener("click", openSocialComposer);
 
   $("btn-open-new-chat")?.addEventListener("click", () => {
     if (!requireSignedIn("Sign in or create an account to start a private chat.")) return;
     $("new-chat-dialog")?.showModal?.();
   });
   $("btn-close-new-chat")?.addEventListener("click", () => $("new-chat-dialog")?.close?.());
-  $("btn-nc-start-dm")?.addEventListener("click", () => {
+  async function resolveRecipientPubkeyHex(rawInput) {
+    const raw = String(rawInput || "").trim();
+    if (!raw) return null;
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) return raw.toLowerCase();
+    // Trust boundary: NEVER resolve untrusted kind:0 display names or bare NIP-05 local parts.
+    // Only accept authoritative same-origin /.well-known/nostr.json lookup for @handle or local@<this-host>.
+    const clean = raw.replace(/^@/, "").toLowerCase();
+    let localName = clean;
+    if (clean.includes("@")) {
+      const parts = clean.split("@");
+      if (parts.length !== 2) return null;
+      const [namePart, domainPart] = parts;
+      if (domainPart !== String(window.location.hostname || "").toLowerCase()) return null;
+      localName = namePart;
+    }
+    if (!/^[a-z0-9._-]{1,64}$/.test(localName)) return null;
+    try {
+      const resp = await fetch(`/.well-known/nostr.json?name=${encodeURIComponent(localName)}`, { cache: "no-store" });
+      if (resp.ok) {
+        const data = await resp.json();
+        const pk = String(data?.names?.[localName] || "").trim().toLowerCase();
+        if (/^[0-9a-f]{64}$/.test(pk)) return pk;
+      }
+    } catch {}
+    return null;
+  }
+
+  $("btn-nc-start-dm")?.addEventListener("click", async () => {
     const v = $("dm-recipient-input")?.value.trim();
-    if (!v) { showToast("Enter a @handle or public ID"); return; }
+    if (!v) { showToast("Enter a @handle or 64-character public ID"); return; }
+    const resolved = await resolveRecipientPubkeyHex(v);
+    if (!resolved) {
+      showToast("Handle not found — enter their 64-character public ID.");
+      return;
+    }
+    if ($("dm-recipient-input")) $("dm-recipient-input").value = resolved;
     $("new-chat-dialog")?.close?.();
     const dmTab = document.querySelector('[data-seg-group="chat"] [data-seg-target="chat-pane-direct"]');
     dmTab?.click();
@@ -4439,6 +4669,7 @@ function mountBrowserUi() {
   });
 
   $("btn-invite-member")?.addEventListener("click", async () => {
+    if (!requireSignedIn("Sign in or create an account to invite members.")) return;
     if (!engine || !activeChatRoom) { showToast("Create or select a group first"); return; }
     const kpJson = $("chat-invite-input")?.value.trim() || "";
     if (!kpJson) return;
@@ -4507,6 +4738,7 @@ function mountBrowserUi() {
   });
 
   $("btn-p2p-connect")?.addEventListener("click", async () => {
+    if (!requireSignedIn("Sign in or create an account to connect directly.")) return;
     const peerCode = ($("p2p-peer-input")?.value.trim() || "").toUpperCase();
     if (!peerCode) return;
     try {
@@ -4524,6 +4756,7 @@ function mountBrowserUi() {
   });
 
   $("btn-p2p-share-posts")?.addEventListener("click", () => {
+    if (!requireSignedIn("Sign in or create an account to share posts directly.")) return;
     if (!p2pChannel || p2pChannel.readyState !== "open") {
       showToast("Connect directly to another phone first");
       return;
@@ -4635,12 +4868,14 @@ function mountBrowserUi() {
   $("dm-send-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!requireSignedIn("Sign in or create an account to send direct messages.")) return;
-    const toPk = ($("dm-recipient-input")?.value || "").trim().toLowerCase();
+    const rawRecipient = ($("dm-recipient-input")?.value || "").trim();
     const txt = ($("dm-msg-input")?.value || "").trim();
-    if (!/^[0-9a-f]{64}$/.test(toPk) || !txt) {
-      showToast("Enter a valid 64-character recipient ID and message");
+    const toPk = await resolveRecipientPubkeyHex(rawRecipient);
+    if (!toPk || !txt) {
+      showToast("Enter a valid @handle or 64-character recipient ID and message");
       return;
     }
+    if ($("dm-recipient-input")) $("dm-recipient-input").value = toPk;
     if (!engine) {
       showToast("Privacy engine still loading");
       return;
@@ -6009,6 +6244,11 @@ function mountBrowserUi() {
       if (dom?.dock && $(dom.dock)) $(dom.dock).hidden = !on;
       if (dom?.card && $(dom.card)) $(dom.card).hidden = !on;
     }
+    const civicOn = enabledModules.has("civic_fix") && isFeatureEnabled("civic_fix");
+    const chatOn = enabledModules.has("private_chat") && isFeatureEnabled("private_chat");
+    if ($("rail-civic")) $("rail-civic").hidden = !civicOn;
+    if ($("btn-rail-civic-fix")) $("btn-rail-civic-fix").hidden = !civicOn;
+    if ($("rail-chat")) $("rail-chat").hidden = !chatOn;
     if ($("card-app-official")) $("card-app-official").hidden = !isFeatureEnabled("official_desk");
     if ($("live-audio-card")) $("live-audio-card").hidden = !isFeatureEnabled("live_audio");
   }

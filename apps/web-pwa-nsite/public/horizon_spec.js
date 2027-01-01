@@ -4,32 +4,32 @@ export const HORIZON_TOKENS = {
   "name": "SiON Horizon",
   "themes": {
     "light": {
-      "bg": "#f4f7fb",
-      "surface": "#ffffff",
-      "surface2": "#edf2f9",
+      "bg": "#ffffff",
+      "surface": "#f8fafc",
+      "surface2": "#f1f5f9",
       "text": "#0f172a",
       "muted": "#475569",
-      "border": "#cbd5e1",
-      "accent": "#4f46e5",
-      "accent2": "#7c3aed",
-      "accentSoft": "#e0e7ff",
-      "green": "#16a34a",
-      "amber": "#d97706",
-      "danger": "#dc2626"
+      "border": "#e2e8f0",
+      "accent": "#1d4ed8",
+      "accent2": "#1e40af",
+      "accentSoft": "#dbeafe",
+      "green": "#15803d",
+      "amber": "#b45309",
+      "danger": "#b91c1c"
     },
     "dark": {
-      "bg": "#0b0f17",
-      "surface": "#121826",
-      "surface2": "#1a2234",
-      "text": "#f1f5f9",
-      "muted": "#94a3b8",
-      "border": "#2a3448",
-      "accent": "#6366f1",
-      "accent2": "#a855f7",
-      "accentSoft": "#1e2144",
+      "bg": "#0f1115",
+      "surface": "#16181d",
+      "surface2": "#1e2128",
+      "text": "#f3f4f6",
+      "muted": "#9ca3af",
+      "border": "#272b33",
+      "accent": "#60a5fa",
+      "accent2": "#2563eb",
+      "accentSoft": "#172554",
       "green": "#22c55e",
-      "amber": "#fbbf24",
-      "danger": "#f87171"
+      "amber": "#f59e0b",
+      "danger": "#ef4444"
     }
   },
   "typography": {

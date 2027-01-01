@@ -61,7 +61,7 @@ fun HighContrastFingerprintBadge(modifier: Modifier = Modifier) {
         modifier = modifier
             .size(48.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(hc.accent),
+            .background(hc.accent2),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.size(28.dp)) {
@@ -155,7 +155,7 @@ fun OnboardingWizardScreen(
                                 modifier = Modifier
                                     .size(36.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(hc.accent),
+                                    .background(hc.accent2),
                                 contentAlignment = Alignment.Center
                             ) { Text("S", color = Color.White, fontWeight = FontWeight.ExtraBold) }
                             Text("Welcome to SiON", style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
@@ -184,7 +184,7 @@ fun OnboardingWizardScreen(
                     Button(
                         onClick = { step = 2 },
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                     ) { Text("Create Account (10 Seconds)", color = Color.White) }
 
@@ -281,7 +281,7 @@ fun OnboardingWizardScreen(
                                 )
                                 Button(
                                     onClick = { onVerifyEmailOtp(emailInput, emailCodeInput) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent)
+                                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
                                 ) { Text("Verify", color = Color.White) }
                             }
                         }
@@ -298,7 +298,7 @@ fun OnboardingWizardScreen(
                                 }
                             },
                             modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent)
+                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
                         ) { Text("Looks Good →", color = Color.White) }
                     }
                 }
@@ -339,7 +339,7 @@ fun OnboardingWizardScreen(
                                 }
                             },
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent)
+                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
                         ) { Text("Save PIN & Turn On Fingerprint", color = Color.White) }
                         OutlinedButton(
                             onClick = { onSaveSinglePin(pinInput) { step = 4 } },
@@ -349,7 +349,7 @@ fun OnboardingWizardScreen(
                         Button(
                             onClick = { onSaveSinglePin(pinInput) { step = 4 } },
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent)
+                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
                         ) { Text("Save PIN & Continue →", color = Color.White) }
                     }
                     TextButton(onClick = onOpenHelp, modifier = Modifier.align(Alignment.CenterHorizontally)) {
@@ -385,7 +385,7 @@ fun OnboardingWizardScreen(
                     Button(
                         onClick = onFinish,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent)
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
                     ) { Text("Open SiON →", color = Color.White) }
                 }
 
@@ -403,7 +403,7 @@ fun OnboardingWizardScreen(
                         Button(
                             onClick = { onRestoreWords(wordsInput) { step = 3 } },
                             modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent)
+                            colors = ButtonDefaults.buttonColors(containerColor = hc.accent2)
                         ) { Text("Restore Account", color = Color.White) }
                     }
                 }
@@ -487,7 +487,7 @@ fun AdvancedSyncDialog(
                     Text("Valid for 5 minutes. Encrypted end-to-end before leaving this phone.", style = MaterialTheme.typography.bodySmall, color = hc.muted)
                     Button(
                         onClick = onCreatePairQr,
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("Create Link QR Code", color = Color.White) }
                     OutlinedButton(onClick = onOpenQrScanner, modifier = Modifier.fillMaxWidth()) {

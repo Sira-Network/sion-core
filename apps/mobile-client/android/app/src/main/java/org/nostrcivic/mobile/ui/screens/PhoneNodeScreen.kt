@@ -124,7 +124,7 @@ fun PhoneNodeScreen(
                     Text(if (state.relayLive) "Relay Live" else "Offline Ready", style = MaterialTheme.typography.titleMedium, color = if (state.relayLive) hc.green else hc.amber)
                     Button(
                         onClick = onRunDiagnostics,
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                     ) { Text("Test Rust Engines", color = Color.White) }
                 }
@@ -152,7 +152,7 @@ fun PhoneNodeScreen(
                 Text(state.payoutStatusLabel, style = MaterialTheme.typography.bodySmall, color = hc.amber)
                 Button(
                     onClick = onRunContributionCheck,
-                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                     shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                 ) { Text(spec.t(state.language, "contribRunCheck", "Run Contribution Check"), color = Color.White) }
             }
@@ -174,7 +174,7 @@ fun PhoneNodeScreen(
                 )
                 Button(
                     onClick = onOpenOrGetEdgeGallery,
-                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                     shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                 ) {
                     Text(
@@ -261,7 +261,7 @@ fun PhoneNodeScreen(
                 }
                 Button(
                     onClick = onApplyGovernor,
-                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                     shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                 ) { Text("Apply Governor", color = Color.White) }
                 if (state.governorSummary.isNotBlank()) {
@@ -321,7 +321,7 @@ fun PhoneNodeScreen(
                             oemGuideSteps = res.guideSteps
                             batteryIgnored = OemReliabilityWizard.isBatteryOptimizationIgnored(context)
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                     ) { Text("Fix Phone Battery & Autostart", color = Color.White) }
                     if (oemWizardMsg.isNotBlank()) {
@@ -425,7 +425,7 @@ fun PhoneNodeScreen(
                             alertStatusMsg = "Breaking alerts active with Quiet Hours (22:30–06:30 IST)."
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                     shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                 ) { Text("Notify me about my area", color = Color.White) }
                 Text(alertStatusMsg, style = MaterialTheme.typography.bodySmall, color = hc.muted)
@@ -441,7 +441,7 @@ fun PhoneNodeScreen(
                     OutlinedTextField(value = birthYear, onValueChange = { birthYear = it.filter(Char::isDigit).take(4) }, modifier = Modifier.weight(1f), placeholder = { Text("Birth year (e.g. 1998)") }, singleLine = true)
                     Button(
                         onClick = { onVerifyBirthYear(birthYear) },
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                     ) { Text("Check", color = Color.White) }
                 }
@@ -457,7 +457,7 @@ fun PhoneNodeScreen(
                     OutlinedTextField(value = relayUrl, onValueChange = { relayUrl = it }, modifier = Modifier.weight(1f), placeholder = { Text("wss://relay.example") }, singleLine = true)
                     Button(
                         onClick = { onAddRelay(relayUrl); relayUrl = "" },
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                     ) { Text("Add", color = Color.White) }
                 }
@@ -478,7 +478,7 @@ fun PhoneNodeScreen(
                     OutlinedTextField(value = gazetteQuery, onValueChange = { gazetteQuery = it }, modifier = Modifier.weight(1f), placeholder = { Text("Search RTI, DPDP, Municipal...") }, singleLine = true)
                     Button(
                         onClick = { onSearchGazette(gazetteQuery) },
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                     ) { Text("Search", color = Color.White) }
                 }

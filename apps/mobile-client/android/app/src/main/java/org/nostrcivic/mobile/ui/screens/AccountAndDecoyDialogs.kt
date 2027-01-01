@@ -124,7 +124,7 @@ fun AccountSafetyDialog(
                     ) { Text("Save Lock") }
                     Button(
                         onClick = onLockNow,
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         modifier = Modifier.weight(1f)
                     ) { Text("Lock Now", color = Color.White) }
                 }
@@ -183,7 +183,7 @@ fun PinLockScreen(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(hc.accent),
+                        .background(hc.accent2),
                     contentAlignment = Alignment.Center
                 ) { Text("S", color = Color.White, fontWeight = FontWeight.ExtraBold) }
                 Column {
@@ -195,7 +195,7 @@ fun PinLockScreen(
                 Button(
                     onClick = onBiometricUnlock,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                     shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -219,7 +219,7 @@ fun PinLockScreen(
             Button(
                 onClick = { onUnlock(pin); pin = "" },
                 modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                 shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
             ) { Text("Unlock", color = Color.White) }
             TextButton(onClick = onOpenHelp, modifier = Modifier.align(Alignment.CenterHorizontally)) {

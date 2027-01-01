@@ -176,7 +176,7 @@ fun CivicFixScreen(
                             description = ""
                             attachment = null
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                     ) {
                         Text(t("btnSubmitIssue", "Send Report"), color = Color.White, fontWeight = FontWeight.Bold)

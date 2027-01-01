@@ -110,6 +110,7 @@ class SionHorizonViewModelTest {
     @Test
     fun enforcesCoreModuleMinorDefaultsAndOneTimeAdReward() {
         val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
         val ctrl = SionHorizonController(
             spec = minimalSpec(),
             vault = vault,
@@ -142,6 +143,7 @@ class SionHorizonViewModelTest {
     @Test
     fun signFailureDoesNotFabricatePostOrAwardPoints() {
         val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
         val ctrl = SionHorizonController(
             spec = minimalSpec(),
             vault = vault,
@@ -241,6 +243,7 @@ class SionHorizonViewModelTest {
     @Test
     fun duplicatePhotoPromptBlocksDuplicateIssueCreation() {
         val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
         val backend = StubVaultBackend(
             photoAction = "PROMPT_ONE_TAP_COSIGN",
             matchedIssueId = "issue-dup-99"
@@ -317,6 +320,7 @@ class SionHorizonViewModelTest {
     @Test
     fun contributionCountersPersistAcrossReloadAndWipeOnDuress() {
         val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
         val backend = StubVaultBackend()
         val ctrl = SionHorizonController(
             spec = minimalSpec(),
@@ -525,6 +529,7 @@ class SionHorizonViewModelTest {
     @Test
     fun undoRepostAndFiveCivicReactionsToggleIdempotently() {
         val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
         val backend = StubVaultBackend()
         backend.provisionCitizenVault("4829", "9173")
         val ctrl = SionHorizonController(
@@ -548,8 +553,8 @@ class SionHorizonViewModelTest {
         assertFalse(afterOff.repostedByMe)
         assertEquals(initialReposts, afterOff.reposts)
 
-        // All 5 constructive civic reactions toggle ON and OFF cleanly
-        assertEquals(5, CivicReactionType.entries.size)
+        // All 7 civic reactions (incl. Disagree & Dissent) toggle ON and OFF cleanly
+        assertEquals(7, CivicReactionType.entries.size)
         for (r in CivicReactionType.entries) {
             val before = ctrl.state.value.posts.first { it.id == postId }
             val startCount = before.reactionCounts[r] ?: if (r == CivicReactionType.SUPPORT) before.likes else 0
@@ -615,5 +620,44 @@ class SionHorizonViewModelTest {
         ctrl.updateNodeEarningsInputs(dailyGb = 10, activeHours = 10, storageGb = 20, rechargeInr = 349)
         assertTrue(ctrl.state.value.earningsEstimate.cellularCdnAllowed)
         assertTrue(ctrl.state.value.earningsEstimate.rechargeCoveragePct >= 150)
+    }
+
+    @Test
+    fun guestMutatorsAndRestrictedViewsFailClosedAndTogglesWork() {
+        val vault = InMemoryVaultPreferencesStore()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(StubVaultBackend(), enableMicroRelay = true),
+            ioDispatcher = Dispatchers.Unconfined,
+            ioScope = testScope()
+        )
+        assertFalse(ctrl.isSignedIn())
+
+        val initialPosts = ctrl.state.value.posts.size
+        ctrl.setView(org.nostrcivic.mobile.state.HorizonView.PRIVATE_CHAT)
+        assertEquals(org.nostrcivic.mobile.state.HorizonView.FEED, ctrl.state.value.activeView)
+        assertTrue(ctrl.state.value.showOnboardingSheet)
+
+        ctrl.dismissOnboardingSheet()
+        ctrl.setView(org.nostrcivic.mobile.state.HorizonView.APPS)
+        assertEquals(org.nostrcivic.mobile.state.HorizonView.FEED, ctrl.state.value.activeView)
+        assertTrue(ctrl.state.value.showOnboardingSheet)
+
+        ctrl.publishPost("guest post blocked")
+        assertEquals(initialPosts, ctrl.state.value.posts.size)
+        ctrl.toggleReaction(ctrl.state.value.posts.first().id, CivicReactionType.DISAGREE)
+        assertTrue(ctrl.state.value.posts.first().myReactions.isEmpty())
+        ctrl.createChatRoom("Guest Room")
+        assertTrue(ctrl.state.value.chatRooms.isEmpty())
+        ctrl.sendDirectMessage("a".repeat(64), "hi")
+        assertTrue(ctrl.state.value.directMessages.isEmpty())
+
+        assertFalse(ctrl.state.value.betaOptIn)
+        ctrl.toggleBetaOptIn()
+        assertTrue(ctrl.state.value.betaOptIn)
+        assertFalse(ctrl.state.value.airMode)
+        ctrl.toggleAirMode()
+        assertTrue(ctrl.state.value.airMode)
     }
 }

@@ -87,8 +87,8 @@ fun HorizonTheme(
 
     val m3Colors = if (darkTheme) {
         darkColorScheme(
-            primary = hc.accent,
-            secondary = hc.accent2,
+            primary = hc.accent2,
+            secondary = hc.accent,
             background = hc.bg,
             surface = hc.surface,
             surfaceVariant = hc.surface2,

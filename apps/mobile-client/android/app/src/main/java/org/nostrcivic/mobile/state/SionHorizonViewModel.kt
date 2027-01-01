@@ -121,7 +121,9 @@ enum class CivicReactionType(
     IMPACT("impact", "📍", "📍", "reactImpact", "Happening Here"),
     URGENT("urgent", "🚨", "🚨", "reactUrgent", "Urgent"),
     HELPFUL("helpful", "💡", "💡", "reactHelpful", "Helpful"),
-    CARE("care", "🤝", "🤝", "reactCare", "Care");
+    CARE("care", "🤝", "🤝", "reactCare", "Care"),
+    DISAGREE("disagree", "👎", "👎", "reactDisagree", "Disagree"),
+    DISSENT("dissent", "😠", "😠", "reactDissent", "Dissent");
 
     companion object {
         fun fromCode(code: String?): CivicReactionType? = entries.firstOrNull { it.code == code }
@@ -255,6 +257,9 @@ data class HorizonUiState(
     val onboardingComplete: Boolean = false,
     val showOnboardingSheet: Boolean = false,
     val onboardingPromptReason: String? = null,
+    val betaOptIn: Boolean = false,
+    val airMode: Boolean = false,
+    val remoteFlags: Map<String, Boolean> = emptyMap(),
     val externalBunkerConnected: Boolean = false,
     val emailOtpStatus: String = "",
     val emailVerified: Boolean = false,
@@ -402,6 +407,8 @@ class SionHorizonController(
         val savedLang = vault.getString("lang", "en-IN") ?: "en-IN"
         val savedDark = vault.getBoolean("dark_theme", true)
         val savedEasy = vault.getBoolean("easy_view", false)
+        val savedBeta = vault.getBoolean("beta_opt_in", false)
+        val savedAir = vault.getBoolean("air_mode", false)
         val savedName = vault.getString("display_name", "Citizen") ?: "Citizen"
         val savedHandle = vault.getString("handle", "@neighbor") ?: "@neighbor"
         val savedMods = vault.getStringSet("enabled_modules")?.let { raw ->
@@ -440,6 +447,8 @@ class SionHorizonController(
             activeView = HorizonView.FEED,
             darkTheme = savedDark,
             easyView = savedEasy,
+            betaOptIn = savedBeta,
+            airMode = savedAir,
             language = savedLang,
             vaultMode = startMode,
             displayName = savedName,
@@ -555,7 +564,32 @@ class SionHorizonController(
 
     fun setView(view: HorizonView) {
         if (!isUnlocked()) return
+        val authRequired = view != HorizonView.FEED && view != HorizonView.EXPLORE
+        if (authRequired && !requireSignedIn("Sign in or create an account to use Messages, Civic Fix, and Apps.")) return
         _state.update { it.copy(activeView = view, errorBanner = null) }
+    }
+
+    fun toggleBetaOptIn() {
+        if (!isUnlocked()) return
+        val next = !_state.value.betaOptIn
+        vault.putBoolean("beta_opt_in", next)
+        _state.update { it.copy(betaOptIn = next) }
+    }
+
+    fun toggleAirMode() {
+        if (!isUnlocked()) return
+        val next = !_state.value.airMode
+        vault.putBoolean("air_mode", next)
+        _state.update {
+            it.copy(
+                airMode = next,
+                statusToast = if (next) "SiON Air low-data mode ON" else "SiON Air mode OFF"
+            )
+        }
+    }
+
+    fun showStatusToast(msg: String) {
+        _state.update { it.copy(statusToast = msg) }
     }
 
     fun toggleTheme() {
@@ -1074,6 +1108,7 @@ class SionHorizonController(
 
     fun publishPost(text: String, aiEdited: Boolean = false, attachmentNote: String? = null) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to share a post.")) return
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
         val s = _state.value
@@ -1126,6 +1161,7 @@ class SionHorizonController(
 
     fun toggleReaction(postId: String, reaction: CivicReactionType) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to react to posts.")) return
         _state.update { s ->
             s.copy(
                 posts = s.posts.map { p ->
@@ -1154,6 +1190,7 @@ class SionHorizonController(
 
     fun toggleRepost(postId: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to repost.")) return
         _state.update { s ->
             s.copy(
                 posts = s.posts.map { p ->
@@ -1170,6 +1207,7 @@ class SionHorizonController(
 
     fun addReply(postId: String, text: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to comment or reply.")) return
         val clean = text.trim().take(280)
         if (clean.isEmpty()) return
         val author = _state.value.displayName
@@ -1185,6 +1223,7 @@ class SionHorizonController(
 
     fun toggleFollow(pubkey: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to follow neighbors.")) return
         _state.update { s ->
             val next = s.followingPubkeys.toMutableSet()
             if (pubkey in next) next.remove(pubkey) else next.add(pubkey)
@@ -1230,6 +1269,7 @@ class SionHorizonController(
         attachment: PhotoAttachment? = null
     ) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to submit a civic report.")) return
         val cleanTitle = title.trim().take(100)
         val cleanSummary = summary.trim().take(500)
         if (cleanTitle.isEmpty()) {
@@ -1321,6 +1361,8 @@ class SionHorizonController(
     }
 
     fun cosignIssue(issueId: String) {
+        if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to co-sign a civic report.")) return
         synchronized(stateMutationLock) {
             val s = _state.value
             if (s.vaultMode != VaultMode.UNLOCKED) return
@@ -1337,6 +1379,7 @@ class SionHorizonController(
 
     fun votePoll(pollId: String, optionIndex: Int) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to vote in polls.")) return
         _state.update { s ->
             s.copy(
                 polls = s.polls.map { p ->
@@ -1355,6 +1398,7 @@ class SionHorizonController(
 
     fun createPoll(question: String, opt1: String, opt2: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to create a poll.")) return
         val q = question.trim().take(120)
         val o1 = opt1.trim().take(50)
         val o2 = opt2.trim().take(50)
@@ -1365,6 +1409,7 @@ class SionHorizonController(
 
     fun supportLocalAd(noticeId: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to support local sponsors.")) return
         val s = _state.value
         if (s.ageTier != AgeTier.ADULT_18_PLUS) {
             _state.update { it.copy(errorBanner = "Verify age (18+) under Phone Node to earn sponsored Bazaar credits.") }
@@ -1420,6 +1465,7 @@ class SionHorizonController(
 
     fun createChatRoom(name: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to create a private group.")) return
         val clean = name.trim().take(40)
         if (clean.isEmpty()) return
         val roomId = "room-${UUID.randomUUID().toString().take(8)}"
@@ -1435,6 +1481,7 @@ class SionHorizonController(
 
     fun inviteMemberToRoom(roomId: String, code: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to invite members.")) return
         val clean = code.trim().take(64)
         if (clean.isEmpty()) return
         _state.update { s ->
@@ -1449,6 +1496,7 @@ class SionHorizonController(
 
     fun sendGroupMessage(roomId: String, text: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to send private messages.")) return
         val clean = text.trim().take(500)
         if (clean.isEmpty()) return
         ioScope.launch(ioDispatcher) {
@@ -1470,9 +1518,11 @@ class SionHorizonController(
 
     fun sendDirectMessage(recipientHex: String, text: String) {
         if (!isUnlocked()) return
+        if (!requireSignedIn("Sign in or create an account to send direct messages.")) return
         val pk = recipientHex.trim().lowercase()
+        // Trust boundary: never auto-resolve untrusted display names from feed posts (prevents DM spoofing).
         if (!Regex("^[0-9a-f]{64}$").matches(pk)) {
-            _state.update { it.copy(errorBanner = "Enter a valid 64-character hex public ID.") }
+            _state.update { it.copy(errorBanner = "Enter the recipient's verified 64-character hex public ID.") }
             return
         }
         val clean = text.trim().take(500)

@@ -2,33 +2,33 @@
 package org.nostrcivic.mobile.generated
 
 object HorizonPaletteLight {
-    const val bg: Long = 0xFFF4F7FBL
-    const val surface: Long = 0xFFFFFFFFL
-    const val surface2: Long = 0xFFEDF2F9L
+    const val bg: Long = 0xFFFFFFFFL
+    const val surface: Long = 0xFFF8FAFCL
+    const val surface2: Long = 0xFFF1F5F9L
     const val text: Long = 0xFF0F172AL
     const val muted: Long = 0xFF475569L
-    const val border: Long = 0xFFCBD5E1L
-    const val accent: Long = 0xFF4F46E5L
-    const val accent2: Long = 0xFF7C3AEDL
-    const val accentSoft: Long = 0xFFE0E7FFL
-    const val green: Long = 0xFF16A34AL
-    const val amber: Long = 0xFFD97706L
-    const val danger: Long = 0xFFDC2626L
+    const val border: Long = 0xFFE2E8F0L
+    const val accent: Long = 0xFF1D4ED8L
+    const val accent2: Long = 0xFF1E40AFL
+    const val accentSoft: Long = 0xFFDBEAFEL
+    const val green: Long = 0xFF15803DL
+    const val amber: Long = 0xFFB45309L
+    const val danger: Long = 0xFFB91C1CL
 }
 
 object HorizonPaletteDark {
-    const val bg: Long = 0xFF0B0F17L
-    const val surface: Long = 0xFF121826L
-    const val surface2: Long = 0xFF1A2234L
-    const val text: Long = 0xFFF1F5F9L
-    const val muted: Long = 0xFF94A3B8L
-    const val border: Long = 0xFF2A3448L
-    const val accent: Long = 0xFF6366F1L
-    const val accent2: Long = 0xFFA855F7L
-    const val accentSoft: Long = 0xFF1E2144L
+    const val bg: Long = 0xFF0F1115L
+    const val surface: Long = 0xFF16181DL
+    const val surface2: Long = 0xFF1E2128L
+    const val text: Long = 0xFFF3F4F6L
+    const val muted: Long = 0xFF9CA3AFL
+    const val border: Long = 0xFF272B33L
+    const val accent: Long = 0xFF60A5FAL
+    const val accent2: Long = 0xFF2563EBL
+    const val accentSoft: Long = 0xFF172554L
     const val green: Long = 0xFF22C55EL
-    const val amber: Long = 0xFFFBBF24L
-    const val danger: Long = 0xFFF87171L
+    const val amber: Long = 0xFFF59E0BL
+    const val danger: Long = 0xFFEF4444L
 }
 
 object HorizonTypographyTokens {

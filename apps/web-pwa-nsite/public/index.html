@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b0f17" />
+  <meta name="theme-color" content="#0f1115" />
   <title>SION</title>
   <link rel="manifest" href="manifest.webmanifest" />
-  <link rel="stylesheet" href="styles.css?v=37" />
+  <link rel="stylesheet" href="styles.css?v=39" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -68,47 +68,69 @@
       <a id="https-open-btn" href="#" class="https-open-btn">Open HTTPS</a>
     </div>
 
-    <!-- Slim Sticky Top Header (Combined Account + Menu Icon) -->
+    <!-- Mobile-Only Slim Sticky Header (Hidden on Desktop >=960px — ZERO top-right menu on desktop!) -->
     <header class="horizon-header">
       <div class="header-inner">
         <div class="brand-group">
           <button type="button" id="btn-brand-home" class="brand-btn" data-view="feed" aria-label="SION Home">
             <span class="brand-tile" aria-hidden="true">S</span>
             <span class="brand-text-wrap">
-              <strong id="brand-title">SION</strong>
+              <strong id="mobile-view-title">Home</strong>
               <span id="relay-status" class="status-pill status-offline">Offline</span>
             </span>
           </button>
         </div>
 
-        <nav class="horizon-pill-nav" aria-label="Primary Views">
+        <nav class="horizon-pill-nav" aria-label="Primary Views" hidden>
           <button type="button" class="pill-tab active" data-view="feed" id="nav-feed">Feed</button>
           <button type="button" class="pill-tab" data-view="explore" id="nav-explore">Explore</button>
           <button type="button" class="pill-tab" data-view="apps" id="nav-apps">Apps</button>
         </nav>
 
         <div class="header-controls">
-          <button type="button" id="btn-header-menu" class="icon-pill-btn menu-avatar-btn" popovertarget="header-menu-popover" aria-label="Account, Theme &amp; Menu" title="Account, Theme &amp; Menu">
-            <span id="header-avatar-initials" class="menu-avatar-chip">S</span>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+          <button type="button" id="btn-header-menu" class="icon-pill-btn menu-avatar-btn" aria-haspopup="dialog" aria-controls="header-menu-popover" aria-label="Account, Theme &amp; Menu" title="Account, Theme &amp; Menu">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+            <span id="header-avatar-initials" class="menu-avatar-chip">?</span>
           </button>
         </div>
       </div>
     </header>
 
-    <div id="header-menu-popover" popover="auto" class="horizon-popover-menu" role="menu" aria-label="Account, Settings &amp; Links">
-      <button type="button" id="btn-open-account" class="popover-menu-item popover-account-item" role="menuitem" aria-label="Account &amp; Safety Lock">
-        <span class="menu-item-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>
-        <span id="menu-account-label">Sign In / Account</span>
+    <div id="header-menu-popover" popover="auto" class="horizon-popover-menu" role="dialog" aria-label="Account and Settings">
+      <div class="popover-identity-head">
+        <span id="popover-avatar-chip" class="menu-avatar-chip menu-avatar-lg">?</span>
+        <div class="popover-identity-meta">
+          <strong id="popover-identity-name">Browsing as Guest</strong>
+          <small id="popover-identity-sub" class="micro-muted">Sign in to post &amp; react</small>
+        </div>
+      </div>
+      <button type="button" id="btn-open-account" class="popover-menu-item popover-account-cta" aria-label="Account &amp; Safety Lock">
+        <span id="menu-account-label">Sign In / Join SiON</span>
       </button>
       <div class="popover-divider" role="separator"></div>
-      <div class="popover-quick-row">
-        <button type="button" id="btn-theme" class="icon-pill-btn" aria-pressed="true" title="Switch Light / Dark Theme">Theme</button>
-        <button type="button" id="btn-easy-view" class="icon-pill-btn" aria-pressed="false" title="Larger Text &amp; Buttons">Aa+</button>
-        <button type="button" id="btn-air-mode" class="icon-pill-btn" aria-pressed="false" title="SiON Air Text-Only Low-Data Mode">Air</button>
-      </div>
+      <button type="button" id="btn-theme" class="popover-toggle-item" aria-pressed="true" title="Switch Light / Dark Theme">
+        <span class="popover-toggle-text">
+          <strong>Dark Theme</strong>
+          <small class="micro-muted">Switch dark or light look</small>
+        </span>
+        <span id="pill-theme-state" class="popover-state-pill is-on">ON</span>
+      </button>
+      <button type="button" id="btn-easy-view" class="popover-toggle-item" aria-pressed="false" title="Larger Text &amp; Buttons">
+        <span class="popover-toggle-text">
+          <strong>Aa+ Big Text</strong>
+          <small class="micro-muted">Easier reading for seniors</small>
+        </span>
+        <span id="pill-easy-state" class="popover-state-pill">OFF</span>
+      </button>
+      <button type="button" id="btn-air-mode" class="popover-toggle-item" aria-pressed="false" title="SiON Air Text-Only Low-Data Mode">
+        <span class="popover-toggle-text">
+          <strong>SiON Air Mode</strong>
+          <small class="micro-muted">Text-only low-data feed</small>
+        </span>
+        <span id="pill-air-state" class="popover-state-pill">OFF</span>
+      </button>
       <label class="popover-lang-row">
-        <span class="micro-muted">Language</span>
+        <span>Language</span>
         <select id="sel-language" class="lang-select" aria-label="Language"></select>
       </label>
       <label class="popover-toggle-row">
@@ -116,46 +138,81 @@
         <input id="toggle-beta-optin" type="checkbox" />
       </label>
       <div class="popover-divider" role="separator"></div>
-      <button type="button" id="btn-menu-store-picker" class="popover-menu-item" role="menuitem">Get Android App</button>
+      <button type="button" id="btn-menu-store-picker" class="popover-menu-item">Get Android App</button>
       <div class="popover-links-row">
-        <a href="/about.html" class="popover-inline-link" role="menuitem">About</a>
+        <a href="/about.html" class="popover-inline-link">About</a>
         <span aria-hidden="true">·</span>
-        <a href="/blog.html" class="popover-inline-link" role="menuitem">Blog</a>
+        <a href="/blog.html" class="popover-inline-link">Blog</a>
         <span aria-hidden="true">·</span>
-        <a href="/help.html" class="popover-inline-link" role="menuitem">Help</a>
+        <a href="/help.html" class="popover-inline-link">Help</a>
       </div>
     </div>
 
     <!-- X.com-style 3-Column Desktop Layout (Collapses cleanly to 1-col + 5-icon dock on mobile) -->
     <div class="x-layout">
       <aside class="x-left-rail" aria-label="Sidebar Navigation">
-        <button type="button" class="x-rail-btn active" data-view="feed" id="rail-feed">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
-          <span>Home</span>
+        <div class="x-rail-top">
+          <div class="x-rail-brand">
+            <span class="brand-tile" aria-hidden="true">S</span>
+            <div class="brand-text-wrap">
+              <strong id="brand-title">SiON</strong>
+              <span id="rail-relay-status" class="status-pill status-offline">Offline</span>
+            </div>
+          </div>
+          <nav class="x-rail-nav" aria-label="Primary Navigation">
+            <button type="button" class="x-rail-btn active" data-view="feed" id="rail-feed">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+              <span class="x-rail-label">Home</span>
+            </button>
+            <button type="button" class="x-rail-btn" data-view="explore" id="rail-explore">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <span class="x-rail-label">Explore</span>
+            </button>
+            <button type="button" class="x-rail-btn" data-view="civic-fix" id="rail-civic">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span class="x-rail-label">Civic</span>
+            </button>
+            <button type="button" class="x-rail-btn" data-view="chat" id="rail-chat">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span class="x-rail-label">Messages</span>
+              <span id="rail-chat-badge" class="rail-unread-badge" hidden>0</span>
+            </button>
+            <button type="button" class="x-rail-btn" data-view="apps" id="rail-apps">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              <span class="x-rail-label">Apps</span>
+            </button>
+          </nav>
+          <button type="button" id="btn-rail-post" class="btn-horizon-primary x-rail-post-btn">+ Post</button>
+        </div>
+
+        <button type="button" id="btn-rail-account-menu" class="x-rail-account-btn" aria-haspopup="dialog" aria-controls="header-menu-popover" aria-label="Sign in and Menu">
+          <span id="rail-avatar-initials" class="menu-avatar-chip">?</span>
+          <span class="x-rail-account-meta">
+            <strong id="rail-account-name">Sign In / Menu</strong>
+            <small id="rail-account-sub" class="micro-muted">Theme · Aa+ · Air</small>
+          </span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
         </button>
-        <button type="button" class="x-rail-btn" data-view="explore" id="rail-explore">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <span>Explore</span>
-        </button>
-        <button type="button" class="x-rail-btn" data-view="civic-fix" id="rail-civic">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span>Civic Fix</span>
-        </button>
-        <button type="button" class="x-rail-btn" data-view="chat" id="rail-chat">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          <span>Messages</span>
-        </button>
-        <button type="button" class="x-rail-btn" data-view="apps" id="rail-apps">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-          <span>Apps</span>
-        </button>
-        <button type="button" id="btn-rail-post" class="btn-horizon-primary x-rail-post-btn">Post</button>
       </aside>
 
       <!-- Center Content Stream -->
       <main class="horizon-main">
       <!-- VIEW 1: SOCIAL FEED -->
-      <section id="view-feed" class="view-section">
+      <section id="view-feed" class="view-section feed-section-flat">
+        <!-- Sticky X.com Underline Sub-Filter Tabs (Flush at top so posts start immediately!) -->
+        <div class="feed-subtabs" role="tablist" aria-label="Stream Filter">
+          <button type="button" class="subtab-btn active" data-feed-filter="all" id="subtab-foryou">For You</button>
+          <button type="button" class="subtab-btn" data-feed-filter="following" id="subtab-following">Following</button>
+          <button type="button" class="subtab-btn" data-feed-filter="area" id="subtab-nearby">Nearby</button>
+        </div>
+
+        <!-- Compact 1-line inline composer trigger on desktop (keeps posts above the fold) -->
+        <div id="desktop-inline-composer" class="desktop-inline-composer">
+          <div id="inline-composer-avatar" class="menu-avatar-chip menu-avatar-lg" aria-hidden="true">?</div>
+          <button type="button" id="btn-inline-composer-trigger" class="inline-composer-pill">What's happening nearby?</button>
+          <button type="button" id="btn-inline-composer-post" class="btn-horizon-primary btn-compact">Post</button>
+        </div>
+
         <!-- Non-blocking Guest Banner (shown on shared post links when signed out) -->
         <aside id="guest-post-banner" class="horizon-card guest-post-banner" aria-label="Join SiON" hidden>
           <p class="guest-post-banner-text">You're viewing a shared post on SiON. Sign in to like, comment, or post.</p>
@@ -179,29 +236,14 @@
           <div id="post-spotlight-card" class="post-spotlight-card"></div>
         </section>
 
-        <!-- 15s Voice & Photo Story Rings -->
-        <section id="story-strip" class="horizon-card story-card" aria-label="Voice and Photo Stories">
-          <div class="card-head-row">
-            <span id="stories-heading" class="eyebrow-label">Voice &amp; Photo Stories</span>
-            <span class="micro-muted">15s Voice · Photos</span>
-          </div>
-          <div id="story-rings" class="story-rings-row">
-            <button type="button" id="btn-add-story" class="story-ring-btn">
-              <span class="ring-outer ring-add">
-                <span class="ring-inner">+</span>
-              </span>
-              <span id="add-story-label" class="story-name">Add Story</span>
-            </button>
-          </div>
-        </section>
-
-        <!-- Quick Floating Pill Social Composer (Zero Location Dropdowns) -->
-        <form id="social-composer-form" class="horizon-card composer-card">
+        <!-- Expandable Social Composer (Zero Location Dropdowns; opens on + Post / FAB / inline bar) -->
+        <form id="social-composer-form" class="horizon-card composer-card" hidden>
           <div class="composer-top">
-            <div id="social-avatar" class="user-avatar-sm" aria-hidden="true">GD</div>
+            <div id="social-avatar" class="user-avatar-sm" aria-hidden="true">S</div>
             <div class="composer-input-wrap">
-              <textarea id="social-text" class="composer-textarea" rows="2" maxlength="500" placeholder="What's happening nearby?"></textarea>
+              <textarea id="social-text" class="composer-textarea" rows="3" maxlength="500" placeholder="What's happening nearby?"></textarea>
             </div>
+            <button type="button" id="btn-social-cancel" class="btn-back-pill btn-compact" aria-label="Close composer">×</button>
           </div>
           <div id="social-attach-row" class="attach-preview-row" hidden>
             <span id="social-attach-pill" class="attach-chip"></span>
@@ -222,15 +264,26 @@
           </div>
         </form>
 
-        <!-- Feed Sub-Filter Tabs -->
-        <div class="feed-subtabs" role="tablist" aria-label="Stream Filter">
-          <button type="button" class="subtab-btn active" data-feed-filter="all" id="subtab-foryou">For You</button>
-          <button type="button" class="subtab-btn" data-feed-filter="following" id="subtab-following">Following</button>
-          <button type="button" class="subtab-btn" data-feed-filter="area" id="subtab-nearby">Nearby</button>
-        </div>
+        <!-- Stream Cards (Start Immediately Above the Fold!) -->
+        <div id="social-feed-list" class="feed-stack feed-stack-flat" aria-live="polite"></div>
 
-        <!-- Stream Cards -->
-        <div id="social-feed-list" class="feed-stack" aria-live="polite"></div>
+        <!-- Collapsed Voice & Photo Stories (keeps posts above the fold while preserving all IDs) -->
+        <details id="story-collapse" class="story-collapse">
+          <summary class="story-collapse-summary">
+            <span id="stories-heading" class="eyebrow-label">Voice &amp; Photo Stories</span>
+            <span class="micro-muted">15s Voice · Photos</span>
+          </summary>
+          <section id="story-strip" class="horizon-card story-card" aria-label="Voice and Photo Stories">
+            <div id="story-rings" class="story-rings-row">
+              <button type="button" id="btn-add-story" class="story-ring-btn">
+                <span class="ring-outer ring-add">
+                  <span class="ring-inner">+</span>
+                </span>
+                <span id="add-story-label" class="story-name">Add Story</span>
+              </button>
+            </div>
+          </section>
+        </details>
       </section>
 
       <!-- VIEW 2: EXPLORE -->
@@ -862,7 +915,7 @@
             </label>
             <div class="dialog-actions">
               <button type="button" id="w15-btn-export-enc" class="btn-horizon-primary">Download Encrypted Backup (.sion.enc)</button>
-              <label class="btn-secondary-sm" style="cursor:pointer;">Restore .sion.enc<input id="w15-import-enc" type="file" accept=".enc,.json" hidden /></label>
+              <label class="btn-secondary-sm cursor-pointer">Restore .sion.enc<input id="w15-import-enc" type="file" accept=".enc,.json" hidden /></label>
             </div>
             <div class="dialog-actions">
               <button type="button" id="w15-btn-pair-create" class="btn-secondary-sm">Create Device-Link Code</button>
@@ -976,18 +1029,27 @@
       </section>
     </main>
 
-    <!-- Desktop Right Rail (Clean Search + App Link + Quiet Info Links) -->
-    <aside class="x-right-rail" aria-label="Discover &amp; Links">
-      <div class="horizon-card rail-card">
-        <button type="button" id="btn-rail-search" class="rail-search-trigger" data-view="explore">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <span>Search SiON...</span>
-        </button>
+    <!-- Desktop Right Rail (Search + Local Pulse + Android App Card) -->
+    <aside class="x-right-rail" aria-label="Discover &amp; Local Pulse">
+      <div class="rail-search-wrap">
+        <input id="rail-search-input" type="search" class="rail-search-input" placeholder="Search SiON..." aria-label="Search SiON" />
       </div>
       <div class="horizon-card rail-card">
-        <strong class="eyebrow-label">SiON on Android</strong>
-        <p class="micro-muted">Get faster offline reading, push alerts, and background node support.</p>
-        <button type="button" id="btn-open-store-picker" class="btn-horizon-primary btn-compact">Get Android App</button>
+        <strong class="rail-card-title">Local Pulse</strong>
+        <div class="rail-pulse-row">
+          <span class="micro-muted">Area Score</span>
+          <strong id="rail-area-score" class="rail-score-ok">91 / 100</strong>
+        </div>
+        <div class="rail-pulse-row">
+          <span class="micro-muted">Active Reports</span>
+          <strong id="rail-active-reports">Live</strong>
+        </div>
+        <button type="button" id="btn-rail-civic-fix" class="btn-back-pill rail-full-btn">File Civic Fix</button>
+      </div>
+      <div class="horizon-card rail-card">
+        <strong class="rail-card-title">Get SiON on Android</strong>
+        <p class="micro-muted">Offline mode, Fingerprint unlock, and instant local alerts.</p>
+        <button type="button" id="btn-open-store-picker" class="btn-back-pill rail-full-btn">Choose Store</button>
       </div>
       <footer class="horizon-footer" aria-label="SiON Links">
         <a href="/about.html">About</a>
@@ -996,6 +1058,11 @@
       </footer>
     </aside>
     </div><!-- /x-layout -->
+
+    <!-- Floating '+' Compose FAB (Mobile Feed only) -->
+    <button type="button" id="btn-mobile-fab" class="mobile-fab" aria-label="New Post">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
 
     <!-- Clean 5-Icon Mobile Bottom Bar -->
     <nav class="horizon-dock" aria-label="App Dock">
@@ -1411,7 +1478,7 @@
 
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="app.js?v=37"></script>
+  <script type="module" src="app.js?v=39"></script>
   <script src="trust_config.js" defer></script>
   <script src="pwa_frontier.js" defer></script>
   <script src="unified_wave15.js" defer></script>

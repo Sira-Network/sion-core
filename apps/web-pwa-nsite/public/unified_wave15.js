@@ -126,38 +126,27 @@
   }
 
   function switchToView(viewName) {
-    const sections = document.querySelectorAll(".view-section");
-    sections.forEach((sec) => { sec.hidden = sec.id !== `view-${viewName}`; });
-    document.querySelectorAll(".pill-tab, .dock-btn").forEach((b) => {
-      b.classList.toggle("active", b.getAttribute("data-view") === viewName);
-    });
+    if (typeof window.__sionSwitchView === "function") {
+      return window.__sionSwitchView(viewName);
+    }
+    return false;
   }
 
   function handleDeepLinks() {
     const h = location.hash;
     if (h === "#bazaar-promote") {
-      switchToView("bazaar");
+      if (!switchToView("bazaar")) return;
+      const seg = document.querySelector('[data-seg-group="bazaar"] [data-seg-target="bazaar-promote"]');
+      if (seg) seg.click();
       const target = $("bazaar-promote");
-      if (target) target.scrollIntoView({ behavior: "smooth" });
+      if (target && !target.hidden) target.scrollIntoView({ behavior: "smooth" });
     } else if (h === "#official-desk") {
       switchToView("official-desk");
     }
   }
 
   function init() {
-    // 1. SiON Air low-data text-only toggle
-    const airBtn = $("btn-air-mode");
-    if (airBtn) {
-      airBtn.addEventListener("click", () => {
-        const on = document.body.classList.toggle("sion-air-mode");
-        airBtn.setAttribute("aria-pressed", String(on));
-        airBtn.textContent = on ? "Air ON" : "Air";
-      });
-    }
-
-    // 2. Wire Official Desk navigation & sub-tabs
-    const offCard = $("card-app-official");
-    if (offCard) offCard.addEventListener("click", () => switchToView("official-desk"));
+    // Air Mode & Official Desk navigation are owned solely by app.js (switchView / applyThemeAndSenior).
     document.querySelectorAll("[data-w15-off]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const key = btn.getAttribute("data-w15-off");
@@ -213,6 +202,7 @@
     if (verForm) {
       verForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (typeof window.__sionRequireSignedIn === "function" && !window.__sionRequireSignedIn("Sign in or create an account to submit to Official Desk.")) return;
         const st = $("w15-ver-status");
         try {
           const res = await fetch("/api/ops/v1/verified/apply", {
@@ -238,6 +228,7 @@
     if (propForm) {
       propForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (typeof window.__sionRequireSignedIn === "function" && !window.__sionRequireSignedIn("Sign in or create an account to submit to Official Desk.")) return;
         const st = $("w15-prop-status");
         try {
           const res = await fetch("/api/ops/v1/wards/proposals", {

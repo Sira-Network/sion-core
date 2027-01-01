@@ -1,5 +1,9 @@
 package org.nostrcivic.mobile.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,6 +82,7 @@ fun HorizonApp(
     val state by controller.state.collectAsState()
     val spec = controller.spec
     val isRtl = spec.isRtl(state.language)
+    val context = LocalContext.current
 
     HorizonTheme(
         darkTheme = state.darkTheme,
@@ -167,7 +173,18 @@ fun HorizonApp(
                     }
                     return@HorizonTheme
                 }
+                var menuOpen by remember { mutableStateOf(false) }
                 var langMenuOpen by remember { mutableStateOf(false) }
+                val viewTitle = when (state.activeView) {
+                    HorizonView.FEED -> controller.t("navFeed", "Home")
+                    HorizonView.EXPLORE -> controller.t("navExplore", "Explore")
+                    HorizonView.CIVIC_FIX -> "Civic"
+                    HorizonView.PRIVATE_CHAT -> "Messages"
+                    HorizonView.APPS -> controller.t("navApps", "Apps")
+                    HorizonView.POLLS -> "Polls"
+                    HorizonView.BAZAAR -> "Bazaar"
+                    HorizonView.PHONE_NODE -> "Phone Node"
+                }
 
                 Column(
                     modifier = Modifier
@@ -176,12 +193,12 @@ fun HorizonApp(
                         .statusBarsPadding()
                         .navigationBarsPadding()
                 ) {
-                    // SiON Horizon Top Pill Header
+                    // Slim Mobile Top Bar (matches Web PWA v38 / X.com mockup 1:1)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(hc.surface)
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -192,15 +209,15 @@ fun HorizonApp(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .size(32.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Brush.linearGradient(listOf(hc.accent, hc.accent2))),
+                                    .background(hc.accent2),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("S", color = Color.White, fontWeight = FontWeight.ExtraBold)
                             }
                             Column {
-                                Text("SION", style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
+                                Text(viewTitle, style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
                                 Text(
                                     if (state.relayLive) controller.t("liveOnline", "Live") else controller.t("liveOffline", "Offline Ready"),
                                     style = MaterialTheme.typography.bodySmall,
@@ -209,80 +226,98 @@ fun HorizonApp(
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            HeaderPill("Aa+", active = state.easyView, onClick = controller::toggleEasyView)
-                            HeaderPill(if (state.darkTheme) "Light" else "Dark", active = false, onClick = controller::toggleTheme)
-                            Box {
-                                val langMeta = spec.languageMeta(state.language)
-                                val langLabel = if (langMeta.nativeName.length <= 7) langMeta.nativeName else langMeta.code.substringBefore("-").uppercase()
-                                HeaderPill(
-                                    langLabel,
-                                    active = false,
-                                    onClick = { langMenuOpen = true }
-                                )
-                                DropdownMenu(expanded = langMenuOpen, onDismissRequest = { langMenuOpen = false }) {
-                                    spec.languages.forEach { lang ->
-                                        DropdownMenuItem(
-                                            text = { Text("${lang.nativeName} (${lang.englishName})") },
-                                            onClick = {
-                                                controller.setLanguage(lang.code)
-                                                langMenuOpen = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                            if (controller.isSignedIn()) {
+                        // SINGLE Combined Account + Menu pill (Theme, Aa+, Language, Beta, Sign In/Account)
+                        Box {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(hc.surface2)
+                                    .border(1.dp, hc.border, CircleShape)
+                                    .clickable { menuOpen = true }
+                                    .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text("☰", style = MaterialTheme.typography.bodyMedium, color = hc.text)
                                 Box(
                                     modifier = Modifier
-                                        .size(34.dp)
+                                        .size(28.dp)
                                         .clip(CircleShape)
-                                        .background(hc.accentSoft)
-                                        .border(1.dp, hc.border, CircleShape)
-                                        .clickable { controller.setAccountDialogVisible(true) },
+                                        .background(hc.accent2),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
-                                        state.displayName.take(2).uppercase(),
+                                        if (controller.isSignedIn()) state.displayName.take(2).uppercase() else "?",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = hc.accent,
+                                        color = Color.White,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
-                            } else {
-                                HeaderPill("Sign In", active = true) {
-                                    controller.openOnboardingSheet("Sign in or create an account to post, comment, and chat.")
+                            }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (controller.isSignedIn()) "Account & Safety Lock" else "Sign In / Join SiON",
+                                            color = hc.accent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    },
+                                    onClick = {
+                                        menuOpen = false
+                                        if (controller.isSignedIn()) {
+                                            controller.setAccountDialogVisible(true)
+                                        } else {
+                                            controller.openOnboardingSheet("Sign in or create an account to post, comment, and chat.")
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Dark Theme: ${if (state.darkTheme) "ON" else "OFF"}") },
+                                    onClick = { controller.toggleTheme() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Aa+ Big Text: ${if (state.easyView) "ON" else "OFF"}") },
+                                    onClick = { controller.toggleEasyView() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Join Beta: ${if (state.betaOptIn) "ON" else "OFF"}") },
+                                    onClick = { controller.toggleBetaOptIn() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("SiON Air Mode: ${if (state.airMode) "ON" else "OFF"}") },
+                                    onClick = { controller.toggleAirMode() }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        val langMeta = spec.languageMeta(state.language)
+                                        Text("Language: ${langMeta.nativeName}")
+                                    },
+                                    onClick = {
+                                        menuOpen = false
+                                        langMenuOpen = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("About & Help") },
+                                    onClick = {
+                                        menuOpen = false
+                                        controller.setHelpDialogVisible(true)
+                                    }
+                                )
+                            }
+                            DropdownMenu(expanded = langMenuOpen, onDismissRequest = { langMenuOpen = false }) {
+                                spec.languages.forEach { lang ->
+                                    DropdownMenuItem(
+                                        text = { Text("${lang.nativeName} (${lang.englishName})") },
+                                        onClick = {
+                                            controller.setLanguage(lang.code)
+                                            langMenuOpen = false
+                                        }
+                                    )
                                 }
                             }
                         }
-                    }
-
-                    // Primary 3-Pill Sub-Header (Feed | Explore | Apps)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(hc.surface)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        NavPill(
-                            label = controller.t("navFeed", "Feed"),
-                            active = state.activeView == HorizonView.FEED,
-                            modifier = Modifier.weight(1f),
-                            onClick = { controller.setView(HorizonView.FEED) }
-                        )
-                        NavPill(
-                            label = controller.t("navExplore", "Explore"),
-                            active = state.activeView == HorizonView.EXPLORE,
-                            modifier = Modifier.weight(1f),
-                            onClick = { controller.setView(HorizonView.EXPLORE) }
-                        )
-                        NavPill(
-                            label = controller.t("navApps", "Apps"),
-                            active = state.activeView == HorizonView.APPS,
-                            modifier = Modifier.weight(1f),
-                            onClick = { controller.setView(HorizonView.APPS) }
-                        )
                     }
 
                     // Active View Body (toast/error float as overlay so lists never shift vertically!)
@@ -323,6 +358,21 @@ fun HorizonApp(
                                     if (controller.requireSignedIn("Sign in or create an account to follow neighbors.")) {
                                         controller.toggleFollow(pk)
                                     }
+                                },
+                                onShare = { post ->
+                                    val shareText = if (Regex("^[0-9a-fA-F]{64}$").matches(post.id)) {
+                                        "https://sionhub.com/?post=${post.id.lowercase()}"
+                                    } else {
+                                        "${post.author}: ${post.text.take(180)} — https://sionhub.com/"
+                                    }
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("SiON Post", shareText))
+                                    controller.showStatusToast("Link copied to share")
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, shareText)
+                                    }
+                                    runCatching { context.startActivity(Intent.createChooser(sendIntent, "Share SiON post")) }
                                 },
                                 onTakeCameraPhoto = onTakeCameraPhoto,
                                 onPickGalleryPhoto = onPickGalleryPhoto,
@@ -445,39 +495,46 @@ fun HorizonApp(
                         }
                     }
 
-                    // Floating Bottom App Dock (Apps is in top nav pill; scrollable single-line chips protect 360dp / Aa+)
+                    // Clean 5-Icon Bottom Bar (matches Web PWA v38 / X.com mockup 1:1)
                     Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         color = hc.surface,
-                        tonalElevation = 4.dp,
-                        shadowElevation = 6.dp
+                        tonalElevation = 2.dp
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 6.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                .border(width = 1.dp, color = hc.border, shape = RoundedCornerShape(0.dp))
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            DockChip(controller.t("navFeed", "Feed"), state.activeView == HorizonView.FEED) { controller.setView(HorizonView.FEED) }
-                            if ("private_chat" in state.enabledModules) {
-                                DockChip("Chat", state.activeView == HorizonView.PRIVATE_CHAT) { controller.setView(HorizonView.PRIVATE_CHAT) }
-                            }
-                            if ("civic_fix" in state.enabledModules) {
-                                DockChip("Civic", state.activeView == HorizonView.CIVIC_FIX) { controller.setView(HorizonView.CIVIC_FIX) }
-                            }
-                            if ("polls" in state.enabledModules) {
-                                DockChip("Polls", state.activeView == HorizonView.POLLS) { controller.setView(HorizonView.POLLS) }
-                            }
-                            if ("bazaar" in state.enabledModules) {
-                                DockChip("Bazaar", state.activeView == HorizonView.BAZAAR) { controller.setView(HorizonView.BAZAAR) }
-                            }
-                            if ("phone_node" in state.enabledModules) {
-                                DockChip("Node", state.activeView == HorizonView.PHONE_NODE) { controller.setView(HorizonView.PHONE_NODE) }
+                            listOf(
+                                Triple(HorizonView.FEED, "Home", "⌂"),
+                                Triple(HorizonView.EXPLORE, "Explore", "⌕"),
+                                Triple(HorizonView.CIVIC_FIX, "Civic", "⛨"),
+                                Triple(HorizonView.PRIVATE_CHAT, "Messages", "💬"),
+                                Triple(HorizonView.APPS, "Apps", "⊞")
+                            ).forEach { (dest, label, glyph) ->
+                                val active = state.activeView == dest
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { controller.setView(dest) }
+                                        .padding(vertical = 6.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(glyph, color = if (active) hc.accent else hc.muted, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (active) hc.accent else hc.muted,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
