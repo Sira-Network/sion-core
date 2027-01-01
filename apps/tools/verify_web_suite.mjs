@@ -1085,9 +1085,9 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=36'), "index.html must bump app.js?v=36");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=36'), "index.html must bump styles.css?v=36");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v36";'), "sw.js must bump CACHE_NAME to sion-web-v36");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=37'), "index.html must bump app.js?v=37");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=37'), "index.html must bump styles.css?v=37");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v37";'), "sw.js must bump CACHE_NAME to sion-web-v37");
   assert.ok(pwaHtmlSrc.includes('id="reaction-popover"'), "index.html must include shared #reaction-popover");
   assert.ok(pwaHtmlSrc.includes('id="new-chat-dialog"'), "index.html must include #new-chat-dialog");
   assert.ok(pwaHtmlSrc.includes('id="toggle-beta-optin"'), "index.html must include Wave B beta opt-in toggle");

@@ -1,7 +1,7 @@
 // Service Worker for SION Horizon Neighborhood Network
 // Enforces offline resilience while keeping /relay traffic direct.
 
-const CACHE_NAME = "sion-web-v36";
+const CACHE_NAME = "sion-web-v37";
 const PRECACHE_ROUTES = [
   "/",
   "/index.html",
@@ -257,7 +257,7 @@ self.addEventListener("fetch", (event) => {
 
   // Network-first for HTML & unversioned app bundles so updates deploy rapidly on LAN/Tailscale.
   event.respondWith(
-    fetch(request)
+    fetch(request, { cache: "no-cache" })
       .then((networkResp) => {
         if (networkResp && networkResp.ok && networkResp.type === "basic") {
           const clone = networkResp.clone();

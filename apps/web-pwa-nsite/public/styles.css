@@ -1527,7 +1527,8 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
   flex: 1;
 }
 .x-left-rail,
-.x-right-rail {
+.x-right-rail,
+.horizon-pill-nav {
   display: none;
 }
 

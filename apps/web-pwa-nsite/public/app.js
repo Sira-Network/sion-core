@@ -5,7 +5,7 @@
  */
 
 import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=34";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=36";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=37";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   buildGroundIssueContent,
