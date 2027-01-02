@@ -25,6 +25,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Create
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -33,6 +45,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -140,6 +153,7 @@ fun FeedScreen(
     var editingComposerGate by remember { mutableStateOf(false) }
     var pendingDeletePostId by remember { mutableStateOf<String?>(null) }
     var pendingChatSharePost by remember { mutableStateOf<SocialPost?>(null) }
+    var activeReplyModalPost by remember { mutableStateOf<Pair<SocialPost, org.nostrcivic.mobile.state.SocialReply?>?>(null) }
     val replyTargets = remember { mutableStateMapOf<String, Pair<String, String>>() } // postId -> (parentId, author)
 
     LaunchedEffect(state.composerQuotePost) {
@@ -172,7 +186,9 @@ fun FeedScreen(
                             label,
                             style = MaterialTheme.typography.bodySmall,
                             color = if (selected) hc.text else hc.muted,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                         Spacer(Modifier.height(10.dp))
                         Box(
@@ -285,6 +301,7 @@ fun FeedScreen(
                             replyDraft = replyDraft,
                             t = t,
                             onToggleReplies = { expandedReplies[post.id] = !repliesOpen },
+                            onOpenReplyModal = { parentReply -> activeReplyModalPost = post to parentReply },
                             onReplyDraftChange = { if (it.length <= MAX_REPLY_CHARS) replyDrafts[post.id] = it },
                             onSelectReplyTarget = { pid, author ->
                                 replyTargets[post.id] = pid to author
@@ -556,6 +573,38 @@ fun FeedScreen(
         )
     }
 
+    activeReplyModalPost?.let { (post, parentReply) ->
+        val gate = state.postGates[post.id.lowercase()]
+        val isFollowing = post.authorPubkey in state.followingPubkeys
+        val gateEval = PostInteractionEvaluator.evaluate(
+            post = post,
+            gate = gate,
+            viewerPubkey = myPubkeyHex,
+            signedIn = signedIn,
+            viewerFollowsAuthor = isFollowing,
+            isPublicFollower = post.authorPubkey.lowercase() in state.myPublicFollows,
+            hasScopedFollowAttestation = post.authorPubkey.lowercase() in state.myScopedFollowAttestations
+        )
+        val pName = parentReply?.author?.ifBlank { "Neighbor" } ?: post.author
+        val pHandle = if (parentReply != null) "@${parentReply.pubkey.take(8)}" else post.authorHandle.ifBlank { "@${post.authorPubkey.take(8)}" }
+        val pText = parentReply?.text ?: post.text
+        ReplyComposerModal(
+            parentName = pName,
+            parentHandle = pHandle,
+            parentText = pText,
+            myInitials = state.displayName.take(2).ifBlank { "S" },
+            canReply = gateEval.canReply,
+            replyReason = gateEval.replyReason,
+            needsFollowProof = gateEval.needsFollowProof,
+            onConfirmFollowToReply = { onConfirmFollowToReply(post.authorPubkey) },
+            onSubmitReply = { txt ->
+                onReply(post.id, txt, parentReply?.id)
+                expandedReplies[post.id] = true
+            },
+            onDismiss = { activeReplyModalPost = null }
+        )
+    }
+
     pendingChatSharePost?.let { target ->
         SendViaChatDialog(
             post = target,
@@ -592,6 +641,7 @@ private fun PostCard(
     replyDraft: String,
     t: (String, String?) -> String,
     onToggleReplies: () -> Unit,
+    onOpenReplyModal: (org.nostrcivic.mobile.state.SocialReply?) -> Unit,
     onReplyDraftChange: (String) -> Unit,
     onSelectReplyTarget: (String, String) -> Unit,
     onClearReplyTarget: () -> Unit,
@@ -765,7 +815,7 @@ private fun PostCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onToggleReplies) {
+            TextButton(onClick = { onOpenReplyModal(null) }) {
                 Text("💬 ${orderedReplies.size}", color = hc.muted, style = MaterialTheme.typography.bodySmall)
             }
             Box {
@@ -778,10 +828,12 @@ private fun PostCard(
                 }
                 DropdownMenu(expanded = repostMenuOpen, onDismissRequest = { repostMenuOpen = false }) {
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text(if (post.repostedByMe) t("undoRepostBtn", "Undo Repost") else t("repostBtn", "Repost")) },
                         onClick = { repostMenuOpen = false; onRepost() }
                     )
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Create, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text(if (gateEval.canQuote) "Quote post" else "Quote posts disabled") },
                         enabled = gateEval.canQuote,
                         onClick = { repostMenuOpen = false; onQuotePost() }
@@ -829,20 +881,24 @@ private fun PostCard(
                 }
                 DropdownMenu(expanded = shareMenuOpen, onDismissRequest = { shareMenuOpen = false }) {
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Email, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text("Send via chat") },
                         onClick = { shareMenuOpen = false; onSendViaChat() }
                     )
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text("Share via...") },
                         onClick = { shareMenuOpen = false; onShareSystem() }
                     )
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text("Copy link to post") },
                         onClick = { shareMenuOpen = false; onCopyLink() }
                     )
                     if (gate?.loggedInOnly == true) {
                         HorizontalDivider(color = hc.border)
                         DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null, modifier = Modifier.size(16.dp), tint = hc.muted) },
                             text = { Text("Note: This post is only visible to logged-in users.", style = MaterialTheme.typography.labelSmall, color = hc.muted) },
                             enabled = false,
                             onClick = {}
@@ -856,36 +912,43 @@ private fun PostCard(
                 }
                 DropdownMenu(expanded = moreMenuOpen, onDismissRequest = { moreMenuOpen = false }) {
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text(if (translationState != null && !translationState.showOriginal) "Show original" else "Translate") },
                         onClick = { moreMenuOpen = false; onTranslate() }
                     )
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text("Copy post text") },
                         onClick = { moreMenuOpen = false; onCopyText() }
                     )
                     if (isOwnPost) {
                         HorizontalDivider(color = hc.border)
                         DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Outlined.Star, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                             text = { Text(if (isPinned) "Unpin from your profile" else "Pin to your profile") },
                             onClick = { moreMenuOpen = false; onTogglePin() }
                         )
                         DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Outlined.Settings, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                             text = { Text("Edit interaction settings") },
                             onClick = { moreMenuOpen = false; onEditInteraction() }
                         )
                     }
                     HorizontalDivider(color = hc.border)
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Notifications, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text(if (isThreadMuted) "Unmute thread" else "Mute thread") },
                         onClick = { moreMenuOpen = false; onToggleMuteThread() }
                     )
                     DropdownMenuItem(
+                        leadingIcon = { Icon(Icons.Outlined.Settings, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.muted) },
                         text = { Text("Mute words & tags") },
                         onClick = { moreMenuOpen = false; onOpenMutedWords() }
                     )
                     if (isOwnPost) {
                         HorizontalDivider(color = hc.border)
                         DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null, modifier = Modifier.size(18.dp), tint = hc.danger) },
                             text = { Text("Delete post", color = hc.danger) },
                             onClick = { moreMenuOpen = false; onRequestDelete() }
                         )
@@ -907,9 +970,21 @@ private fun PostCard(
             )
         }
 
-        if (repliesOpen) {
+        if (orderedReplies.isNotEmpty() && !repliesOpen) {
+            TextButton(onClick = onToggleReplies) {
+                Text(
+                    "View ${orderedReplies.size} ${if (orderedReplies.size == 1) "reply" else "replies"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = hc.accent
+                )
+            }
+        }
+        if (repliesOpen && orderedReplies.isNotEmpty()) {
             // Issue #120: NIP-10 Chained Thread Rail + 1-level Branch Indent
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = onToggleReplies) {
+                    Text("Hide replies", style = MaterialTheme.typography.labelSmall, color = hc.muted)
+                }
                 orderedReplies.forEach { node ->
                     val r = node.reply
                     Row(
@@ -946,7 +1021,7 @@ private fun PostCard(
                             ) {
                                 Text(r.author, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = hc.text)
                                 TextButton(
-                                    onClick = { onSelectReplyTarget(r.id, r.author) },
+                                    onClick = { onOpenReplyModal(r) },
                                     enabled = gateEval.canReply || gateEval.needsFollowProof
                                 ) {
                                     Text("Reply", style = MaterialTheme.typography.labelSmall, color = hc.accent)
@@ -954,61 +1029,6 @@ private fun PostCard(
                             }
                             Text(r.text, style = MaterialTheme.typography.bodySmall, color = hc.text)
                         }
-                    }
-                }
-            }
-            if (replyTarget != null) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(hc.surface2)
-                        .border(1.dp, hc.border, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 10.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text("Replying to ${replyTarget.second}", style = MaterialTheme.typography.labelSmall, color = hc.text)
-                    Text("×", color = hc.muted, modifier = Modifier.clickable { onClearReplyTarget() })
-                }
-            }
-            if (!gateEval.canReply) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(hc.surface2)
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(gateEval.replyReason, style = MaterialTheme.typography.bodySmall, color = hc.muted)
-                    if (gateEval.needsFollowProof) {
-                        OutlinedButton(onClick = onConfirmFollowToReply) {
-                            Text("Confirm you follow to reply", color = hc.accent)
-                        }
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = replyDraft,
-                        onValueChange = { if (it.length <= MAX_REPLY_CHARS) onReplyDraftChange(it) },
-                        modifier = Modifier.weight(1f),
-                        placeholder = {
-                            Text(if (replyTarget != null) "Reply to ${replyTarget.second}..." else t("replyPlaceholder", "Write a reply..."))
-                        },
-                        maxLines = 4,
-                        shape = RoundedCornerShape(16.dp)
-                    )
-                    Button(
-                        onClick = onSendReply,
-                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Text(t("sendReply", "Send"), color = Color.White)
                     }
                 }
             }

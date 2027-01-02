@@ -1,5 +1,6 @@
 package org.nostrcivic.mobile.ui.theme
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -19,6 +20,8 @@ import androidx.compose.ui.unit.sp
 import org.nostrcivic.mobile.generated.HorizonPaletteDark
 import org.nostrcivic.mobile.generated.HorizonPaletteLight
 import org.nostrcivic.mobile.generated.HorizonTypographyTokens
+import org.nostrcivic.mobile.state.HorizonColorSchemeMode
+import org.nostrcivic.mobile.state.HorizonThemePalette
 
 @Immutable
 data class HorizonColors(
@@ -69,6 +72,72 @@ private val LightHorizonColors = HorizonColors(
     minTapDp = HorizonTypographyTokens.normalMinTapDp.dp
 )
 
+// Skyline palette (matches Web CSS 1:1)
+private val SkylineLightColors = HorizonColors(
+    bg = Color(0xFFFFFFFF),
+    surface = Color(0xFFFFFFFF),
+    surface2 = Color(0xFFF1F3F5),
+    text = Color(0xFF0B0F14),
+    muted = Color(0xFF42576C),
+    border = Color(0xFFD4DBE2),
+    accent = Color(0xFF0085FF),
+    accent2 = Color(0xFF0070D9),
+    accentSoft = Color(0xFFE8F4FF),
+    green = Color(0xFF15803D),
+    amber = Color(0xFFB45309),
+    danger = Color(0xFFB91C1C),
+    minTapDp = HorizonTypographyTokens.normalMinTapDp.dp
+)
+
+private val SkylineDarkColors = HorizonColors(
+    bg = Color(0xFF161E27),
+    surface = Color(0xFF1E2936),
+    surface2 = Color(0xFF253342),
+    text = Color(0xFFF1F3F5),
+    muted = Color(0xFF8C9EB2),
+    border = Color(0xFF2E4052),
+    accent = Color(0xFF208BFE),
+    accent2 = Color(0xFF0085FF),
+    accentSoft = Color(0xFF152E47),
+    green = Color(0xFF22C55E),
+    amber = Color(0xFFF59E0B),
+    danger = Color(0xFFEF4444),
+    minTapDp = HorizonTypographyTokens.normalMinTapDp.dp
+)
+
+// Amethyst palette (matches Web CSS 1:1)
+private val AmethystLightColors = HorizonColors(
+    bg = Color(0xFFFFFFFF),
+    surface = Color(0xFFF4F5F9),
+    surface2 = Color(0xFFE6E8F2),
+    text = Color(0xFF171923),
+    muted = Color(0xFF5B617A),
+    border = Color(0xFFD9DCEB),
+    accent = Color(0xFF563ACC),
+    accent2 = Color(0xFF6364FF),
+    accentSoft = Color(0xFFECEBFF),
+    green = Color(0xFF15803D),
+    amber = Color(0xFFB45309),
+    danger = Color(0xFFB91C1C),
+    minTapDp = HorizonTypographyTokens.normalMinTapDp.dp
+)
+
+private val AmethystDarkColors = HorizonColors(
+    bg = Color(0xFF191B22),
+    surface = Color(0xFF282C37),
+    surface2 = Color(0xFF313543),
+    text = Color(0xFFFFFFFF),
+    muted = Color(0xFF9BAEC8),
+    border = Color(0xFF393F4F),
+    accent = Color(0xFF6364FF),
+    accent2 = Color(0xFF858AFA),
+    accentSoft = Color(0xFF2B2A4C),
+    green = Color(0xFF22C55E),
+    amber = Color(0xFFF59E0B),
+    danger = Color(0xFFEF4444),
+    minTapDp = HorizonTypographyTokens.normalMinTapDp.dp
+)
+
 val LocalHorizonColors = staticCompositionLocalOf { DarkHorizonColors }
 
 @Composable
@@ -76,16 +145,28 @@ fun HorizonTheme(
     darkTheme: Boolean,
     easyView: Boolean,
     isRtl: Boolean,
+    palette: HorizonThemePalette = HorizonThemePalette.HORIZON,
+    colorSchemeMode: HorizonColorSchemeMode = if (darkTheme) HorizonColorSchemeMode.DARK else HorizonColorSchemeMode.LIGHT,
     content: @Composable () -> Unit
 ) {
+    val resolvedDark = when (colorSchemeMode) {
+        HorizonColorSchemeMode.SYSTEM -> isSystemInDarkTheme()
+        HorizonColorSchemeMode.LIGHT -> false
+        HorizonColorSchemeMode.DARK -> true
+    }
     val minTap = if (easyView) HorizonTypographyTokens.easyMinTapDp.dp else HorizonTypographyTokens.normalMinTapDp.dp
-    val hc = (if (darkTheme) DarkHorizonColors else LightHorizonColors).copy(minTapDp = minTap)
+    val base = when (palette) {
+        HorizonThemePalette.HORIZON -> if (resolvedDark) DarkHorizonColors else LightHorizonColors
+        HorizonThemePalette.SKYLINE -> if (resolvedDark) SkylineDarkColors else SkylineLightColors
+        HorizonThemePalette.AMETHYST -> if (resolvedDark) AmethystDarkColors else AmethystLightColors
+    }
+    val hc = base.copy(minTapDp = minTap)
 
     val bodySp = (if (easyView) HorizonTypographyTokens.easyBodySp else HorizonTypographyTokens.normalBodySp).sp
     val titleSp = (if (easyView) HorizonTypographyTokens.easyTitleSp else HorizonTypographyTokens.normalTitleSp).sp
     val capSp = (if (easyView) HorizonTypographyTokens.easyCaptionSp else HorizonTypographyTokens.normalCaptionSp).sp
 
-    val m3Colors = if (darkTheme) {
+    val m3Colors = if (resolvedDark) {
         darkColorScheme(
             primary = hc.accent2,
             secondary = hc.accent,

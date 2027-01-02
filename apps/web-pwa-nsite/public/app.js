@@ -4,8 +4,21 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=55";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=55";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=56";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=56";
+import {
+  DEFAULT_IDLE_TIMEOUT_MS,
+  MAX_ABSOLUTE_SESSION_AGE_MS,
+  MAX_CLOCK_ROLLBACK_SKEW_MS,
+  clearTabSession,
+  isSessionStillValid,
+  normalizeColorScheme,
+  normalizeIdleTimeoutMs,
+  normalizeThemePalette,
+  sealTabSession,
+  touchTabSessionActivity,
+  unsealTabSession,
+} from "./session_lock.js?v=56";
 import {
   MAX_BOOKMARKS,
   MAX_MEMBERS_PER_LIST,
@@ -26,7 +39,7 @@ import {
   slugifyListId,
   sortRepliesAscending,
   validateAndNormalizeGate,
-} from "./post_features.js?v=55";
+} from "./post_features.js?v=56";
 export { parseNip10ThreadRefs, orderThreadReplies, evaluatePostInteractionGate };
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
@@ -1222,6 +1235,18 @@ function createIconSvg(kind) {
     comment: ["M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"],
     repost: ["M17 1l4 4-4 4", "M3 11V9a4 4 0 0 1 4-4h14", "M7 23l-4-4 4-4", "M21 13v2a4 4 0 0 1-4 4H3"],
     back: ["M19 12H5", "M12 19l-7-7 7-7"],
+    quote: ["M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z", "M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z"],
+    chat: ["M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"],
+    share: ["M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8", "m16 6-4-4-4 4", "M12 2v13"],
+    link: ["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"],
+    pin: ["M12 17v5", "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"],
+    translate: ["m5 8 6 6", "m4 14 6-6 2-3", "M2 5h12", "M7 2h1", "m22 22-5-10-5 10", "M14 18h6"],
+    copy: ["M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2", "M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"],
+    mute: ["M11 5 6 9H2v6h4l5 4V5z", "m22 9-6 6", "m16 9 6 6"],
+    filter: ["M22 3H2l8 9.46V19l4 2v-8.54L22 3z"],
+    sliders: ["M4 21v-7", "M4 10V3", "M12 21v-9", "M12 8V3", "M20 21v-5", "M20 12V3", "M1 14h6", "M9 8h6", "M17 16h6"],
+    trash: ["M3 6h18", "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", "M10 11v6", "M14 11v6"],
+    user: ["M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2", "M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"],
   };
 
   for (const d of paths[kind] || []) {
@@ -1686,6 +1711,9 @@ function mountBrowserUi() {
 
   // Volatile in-memory session PIN (never written to storage; wiped on lock, duress, and pagehide)
   let unlockedSessionPin = "";
+  let authGeneration = 0;
+  let inMemorySessionSealedAtMs = 0;
+  let inMemorySessionLastActiveMs = 0;
   let qrScannerStream = null;
   let qrScannerRaf = 0;
   let qrScannerCallback = null;
@@ -1694,7 +1722,12 @@ function mountBrowserUi() {
   let openQrScannerRef = null;
   let lastPairUri = "";
   let pendingSignupEmailProof = "";
-  window.addEventListener("pagehide", () => { unlockedSessionPin = ""; });
+  window.addEventListener("pagehide", () => {
+    authGeneration += 1;
+    unlockedSessionPin = "";
+    inMemorySessionSealedAtMs = 0;
+    inMemorySessionLastActiveMs = 0;
+  });
 
   function isSignedIn() {
     return Boolean(
@@ -1788,28 +1821,77 @@ function mountBrowserUi() {
     }, 2800);
   }
 
+  function getIdleTimeoutMs() {
+    try {
+      return normalizeIdleTimeoutMs(localStorage.getItem(STORAGE_PREFIX + "idle_timeout_ms") || DEFAULT_IDLE_TIMEOUT_MS);
+    } catch {
+      return DEFAULT_IDLE_TIMEOUT_MS;
+    }
+  }
+
+  function getStoredColorScheme() {
+    try {
+      return normalizeColorScheme(localStorage.getItem("color-scheme") || (prefs.dark === false ? "light" : prefs.dark === true ? "dark" : "light dark"));
+    } catch {
+      return "light dark";
+    }
+  }
+
+  function getStoredThemePalette() {
+    try {
+      return normalizeThemePalette(localStorage.getItem("sion_palette_v1") || "horizon");
+    } catch {
+      return "horizon";
+    }
+  }
+
   function applyThemeAndSenior() {
-    const isDark = prefs.dark !== false;
+    const scheme = getStoredColorScheme();
+    const palette = getStoredThemePalette();
+    const sysDark = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)").matches : true;
+    const isDark = scheme === "dark" || (scheme === "light dark" && sysDark);
     const isSenior = Boolean(prefs.senior);
     const isAir = Boolean(prefs.air);
+
+    const metaScheme = document.querySelector('meta[name="color-scheme"]');
+    if (metaScheme) metaScheme.setAttribute("content", scheme);
+    document.documentElement.dataset.themePalette = palette;
+    document.documentElement.dataset.colorScheme = scheme === "light dark" ? "system" : scheme;
+
     document.body.classList.toggle("theme-dark", isDark);
     document.body.classList.toggle("theme-light", !isDark);
     document.body.classList.toggle("senior-mode", isSenior);
     document.body.classList.toggle("air-mode-active", isAir);
     $("btn-easy-view")?.setAttribute("aria-pressed", String(isSenior));
-    $("btn-theme")?.setAttribute("aria-pressed", String(isDark));
     $("btn-air-mode")?.setAttribute("aria-pressed", String(isAir));
+
+    for (const btn of document.querySelectorAll("[data-color-scheme-opt]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.colorSchemeOpt === scheme));
+    }
+    for (const btn of document.querySelectorAll("[data-palette-opt]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.paletteOpt === palette));
+    }
+    const sysBtn = $("btn-scheme-system");
+    if (sysBtn) {
+      sysBtn.title = `Follow device setting (currently ${sysDark ? "dark" : "light"})`;
+    }
+
     const syncStatePill = (id, on) => {
       const el = $(id);
       if (!el) return;
       el.textContent = on ? "ON" : "OFF";
       el.classList.toggle("is-on", on);
     };
-    syncStatePill("pill-theme-state", isDark);
     syncStatePill("pill-easy-state", isSenior);
     syncStatePill("pill-air-state", isAir);
-    const metaTheme = document.querySelector("meta[name=\"theme-color\"]");
-    if (metaTheme) metaTheme.setAttribute("content", isDark ? "#0f1115" : "#ffffff");
+
+    const THEME_COLORS = {
+      horizon: { light: "#ffffff", dark: "#0f1115" },
+      skyline: { light: "#ffffff", dark: "#161e27" },
+      amethyst: { light: "#ffffff", dark: "#191b22" },
+    };
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) metaTheme.setAttribute("content", THEME_COLORS[palette]?.[isDark ? "dark" : "light"] || (isDark ? "#0f1115" : "#ffffff"));
   }
 
   function setupSiblingAndHttpsLinks() {
@@ -1958,7 +2040,7 @@ function mountBrowserUi() {
     if ($("social-avatar")) $("social-avatar").textContent = signedIn ? ini : "S";
     if ($("profile-name")) $("profile-name").value = profile.name || "";
     if ($("profile-handle")) $("profile-handle").value = profile.handle || "";
-    for (const id of ["btn-menu-lock", "btn-menu-switch-account", "btn-menu-signout", "btn-vault-switch-account", "btn-vault-signout", "btn-menu-profile", "btn-menu-muted-words"]) {
+    for (const id of ["btn-menu-lock", "btn-menu-switch-account", "btn-menu-signout", "btn-vault-switch-account", "btn-vault-signout", "btn-menu-muted-words"]) {
       if ($(id)) $(id).hidden = !signedIn;
     }
     if (signedIn && $("guest-post-banner")) $("guest-post-banner").hidden = true;
@@ -2120,9 +2202,9 @@ function mountBrowserUi() {
       showToast("This feature is currently turned off or in beta.");
       return false;
     }
-    const authRequired = new Set(["chat", "apps", "civic-fix", "polls", "bazaar", "node", "official-desk"]);
+    const authRequired = new Set(["chat", "apps", "civic-fix", "polls", "bazaar", "node", "official-desk", "profile"]);
     if (authRequired.has(nextView) && !isSignedIn()) {
-      requireSignedIn("Sign in or create an account to use Messages, Civic Fix, and Apps.");
+      requireSignedIn(nextView === "profile" ? "Sign in to view your Profile, Bookmarks & Lists." : "Sign in or create an account to use Messages, Civic Fix, and Apps.");
       return false;
     }
     if (nextView !== "bazaar") clearAdObservers();
@@ -2150,7 +2232,12 @@ function mountBrowserUi() {
       "official-desk": "Official Desk",
       profile: "Profile",
     };
-    if (nextView === "profile") renderProfileView();
+    if (nextView === "profile") {
+      if (!profileTargetPubkey && profile.pubkeyHex) {
+        profileTargetPubkey = String(profile.pubkeyHex).toLowerCase();
+      }
+      renderProfileView();
+    }
     if ($("mobile-view-title")) $("mobile-view-title").textContent = VIEW_TITLES[nextView] || "SiON";
     if ($("btn-mobile-fab")) $("btn-mobile-fab").hidden = nextView !== "feed";
     if (nextView === "bazaar") {
@@ -2943,6 +3030,7 @@ function mountBrowserUi() {
       ev.stopPropagation();
       openPostActionMenu(repostBtn, [
         {
+          icon: "repost",
           label: isReposted ? t(lang, "undoRepostBtn") : t(lang, "repostBtn"),
           onSelect: async () => {
             if (!requireSignedIn("Sign in or create an account to repost.")) return;
@@ -2979,6 +3067,7 @@ function mountBrowserUi() {
           },
         },
         {
+          icon: "quote",
           label: gateEval.canQuote ? "Quote post" : "Quote posts disabled",
           disabled: !gateEval.canQuote,
           onSelect: () => {
@@ -3066,6 +3155,7 @@ function mountBrowserUi() {
         const url = `${location.origin}/?post=${post.id}`;
         const items = [
           {
+            icon: "chat",
             label: "Send via chat",
             onSelect: () => {
               if (!requireSignedIn("Sign in to send posts via chat.")) return;
@@ -3073,6 +3163,7 @@ function mountBrowserUi() {
             },
           },
           {
+            icon: "share",
             label: "Share via...",
             onSelect: async () => {
               if (navigator.share) {
@@ -3088,6 +3179,7 @@ function mountBrowserUi() {
           },
           { separator: true },
           {
+            icon: "link",
             label: "Copy link to post",
             onSelect: () => copyTextWithFallback(url, "Post link copied"),
           },
@@ -3116,10 +3208,12 @@ function mountBrowserUi() {
       const isTranslated = Boolean(trState && !trState.showOriginal);
       const items = [
         {
+          icon: "translate",
           label: isTranslated ? "Show original" : "Translate",
           onSelect: () => translatePostText(post),
         },
         {
+          icon: "copy",
           label: "Copy post text",
           onSelect: () => copyTextWithFallback(String(post.text || ""), "Post text copied"),
         },
@@ -3127,16 +3221,19 @@ function mountBrowserUi() {
       if (isOwnPost) {
         items.push({ separator: true });
         items.push({
+          icon: "pin",
           label: isPinned ? "Unpin from your profile" : "Pin to your profile",
           onSelect: () => togglePinPost(post.id),
         });
         items.push({
+          icon: "sliders",
           label: "Edit interaction settings",
           onSelect: () => openInteractionSettingsDialog(post.id),
         });
       }
       items.push({ separator: true });
       items.push({
+        icon: "mute",
         label: isThreadMuted ? "Unmute thread" : "Mute thread",
         onSelect: () => {
           if (!requireSignedIn("Sign in to mute threads.")) return;
@@ -3144,6 +3241,7 @@ function mountBrowserUi() {
         },
       });
       items.push({
+        icon: "filter",
         label: "Mute words & tags",
         onSelect: () => {
           if (!requireSignedIn("Sign in to manage muted words.")) return;
@@ -3153,6 +3251,7 @@ function mountBrowserUi() {
       if (isOwnPost && isValidNostrEventId(post.id)) {
         items.push({ separator: true });
         items.push({
+          icon: "trash",
           label: "Delete post",
           danger: true,
           onSelect: () => openDeletePostDialog(post.id),
@@ -3216,14 +3315,7 @@ function mountBrowserUi() {
       childReplyBtn.disabled = !gateEval.canReply && !gateEval.needsFollowProof;
       childReplyBtn.addEventListener("click", () => {
         if (!requireSignedIn("Sign in or create an account to reply.")) return;
-        activeReplyTargetByPost.set(post.id, {
-          parentId: r.id,
-          parentPubkey: r.pubkey || post.pubkey,
-          label: r.author || "Neighbor",
-        });
-        replyArea.hidden = false;
-        renderFocusedPost();
-        renderSocialFeed();
+        openReplyModal(post, r);
       });
       meta.append(strong, timeSpan, childReplyBtn);
 
@@ -3236,104 +3328,25 @@ function mountBrowserUi() {
       replyList.appendChild(item);
     }
 
-    const activeTarget = activeReplyTargetByPost.get(post.id);
-    if (activeTarget) {
-      const targetChip = document.createElement("div");
-      targetChip.className = "reply-target-chip";
-      const chipTxt = document.createElement("span");
-      chipTxt.textContent = `Replying to ${activeTarget.label}`;
-      const clearChip = document.createElement("button");
-      clearChip.type = "button";
-      clearChip.className = "chip-clear-btn";
-      clearChip.setAttribute("aria-label", "Cancel replying to specific comment");
-      clearChip.textContent = "×";
-      clearChip.addEventListener("click", () => {
-        activeReplyTargetByPost.delete(post.id);
-        renderFocusedPost();
-        renderSocialFeed();
-      });
-      targetChip.append(chipTxt, clearChip);
-      replyArea.appendChild(targetChip);
-    }
+    replyArea.appendChild(replyList);
 
-    if (!gateEval.canReply) {
-      const lockBox = document.createElement("div");
-      lockBox.className = "reply-locked-note micro-muted";
-      lockBox.textContent = gateEval.replyReason;
-      if (gateEval.needsFollowProof) {
-        const attestBtn = document.createElement("button");
-        attestBtn.type = "button";
-        attestBtn.className = "btn-secondary-sm";
-        attestBtn.textContent = "Confirm you follow to reply";
-        attestBtn.addEventListener("click", async () => {
-          if (!requireSignedIn("Sign in to confirm follow.")) return;
-          await publishScopedFollowAttestation(post.pubkey);
-          renderFocusedPost();
-          renderSocialFeed();
-        });
-        lockBox.appendChild(attestBtn);
-      }
-      replyArea.append(replyList, lockBox);
-    } else {
-      const replyBox = document.createElement("div");
-      replyBox.className = "reply-box";
-      const rInput = document.createElement("input");
-      rInput.type = "text";
-      rInput.className = "horizon-input";
-      rInput.maxLength = MAX_REPLY_CHARS;
-      rInput.placeholder = activeTarget ? `Reply to ${activeTarget.label}...` : t(lang, "replyPlaceholder");
-      const rSend = document.createElement("button");
-      rSend.type = "button";
-      rSend.className = "btn-secondary-sm";
-      rSend.textContent = t(lang, "sendReply");
-      rSend.addEventListener("click", async () => {
-        if (!requireSignedIn("Sign in or create an account to comment or reply.")) return;
-        const txt = rInput.value.trim().slice(0, MAX_REPLY_CHARS);
-        if (!txt) return;
-        const curTarget = activeReplyTargetByPost.get(post.id);
-        const targetParent = (curTarget?.parentId && isValidNostrEventId(curTarget.parentId)) ? curTarget.parentId : post.id;
-        const targetPubkey = (curTarget?.parentPubkey && isValidNostrEventId(curTarget.parentPubkey)) ? curTarget.parentPubkey : post.pubkey;
-        const rTags = [["e", post.id, "", "root"]];
-        if (targetParent !== post.id) {
-          rTags.push(["e", targetParent, "", "reply"]);
-        }
-        if (/^[0-9a-f]{64}$/i.test(targetPubkey || "")) {
-          rTags.push(["p", targetPubkey]);
-        }
-        rTags.push(["author", profile.name]);
-        const replyEv = await signWithGuardianOrLocal(1, rTags, txt);
-        const rk = post.id.toLowerCase();
-        const bucket = ensureReplyRootBucket(rk);
-        if (!bucket.some((r) => r.id && r.id === replyEv.id)) {
-          bucket.push({
-            id: replyEv.id,
-            pubkey: replyEv.pubkey,
-            author: profile.name,
-            text: txt,
-            createdAt: Number(replyEv.created_at) || Math.floor(Date.now() / 1000),
-            parentId: targetParent.toLowerCase(),
-          });
-          replyStore[rk] = sortRepliesAscending(bucket).slice(0, MAX_REPLIES_PER_THREAD);
-          saveJsonStorage("replies", replyStore);
-        }
-        activeReplyTargetByPost.delete(post.id);
-        renderFocusedPost();
-        renderSocialFeed();
-        seenEventIds.add(replyEv.id);
-        await relay.publish(replyEv);
+    if (orderedReplies.length > 0 && !options.expandReplies) {
+      const viewToggle = document.createElement("button");
+      viewToggle.type = "button";
+      viewToggle.className = "btn-link-subtle reply-view-toggle";
+      viewToggle.textContent = `View ${orderedReplies.length} ${orderedReplies.length === 1 ? "reply" : "replies"}`;
+      viewToggle.addEventListener("click", () => {
+        replyArea.hidden = !replyArea.hidden;
+        viewToggle.textContent = replyArea.hidden
+          ? `View ${orderedReplies.length} ${orderedReplies.length === 1 ? "reply" : "replies"}`
+          : "Hide replies";
       });
-      rInput.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-          e.preventDefault();
-          rSend.click();
-        }
-      });
-      replyBox.append(rInput, rSend);
-      replyArea.append(replyList, replyBox);
+      card.appendChild(viewToggle);
     }
 
     replyToggle.addEventListener("click", () => {
-      replyArea.hidden = !replyArea.hidden;
+      if (!requireSignedIn("Sign in or create an account to comment or reply.")) return;
+      openReplyModal(post, null);
     });
     card.appendChild(replyArea);
     return card;
@@ -5560,7 +5573,10 @@ function mountBrowserUi() {
     sub.addEventListener("click", () => {
       feedFilter = sub.dataset.feedFilter || "all";
       for (const b of document.querySelectorAll("[data-feed-filter]")) {
-        b.classList.toggle("active", b === sub);
+        const active = b === sub;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+        b.toggleAttribute("focusgroupstart", active);
       }
       renderSocialFeed();
     });
@@ -5572,11 +5588,51 @@ function mountBrowserUi() {
     applyThemeAndSenior();
   });
 
-  $("btn-theme")?.addEventListener("click", () => {
-    prefs.dark = prefs.dark === false;
-    saveJsonStorage("prefs", prefs);
-    applyThemeAndSenior();
+  // 3-state Color Scheme & Palette selector (keeps popover open per MWG menu guidance)
+  for (const btn of document.querySelectorAll("[data-color-scheme-opt]")) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const next = normalizeColorScheme(btn.dataset.colorSchemeOpt);
+      try {
+        if (next === "light dark") localStorage.removeItem("color-scheme");
+        else localStorage.setItem("color-scheme", next);
+      } catch {}
+      prefs.dark = next === "dark" ? true : next === "light" ? false : (typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)").matches : true);
+      saveJsonStorage("prefs", prefs);
+      applyThemeAndSenior();
+    });
+  }
+  for (const btn of document.querySelectorAll("[data-palette-opt]")) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const next = normalizeThemePalette(btn.dataset.paletteOpt);
+      try {
+        localStorage.setItem("sion_palette_v1", next);
+      } catch {}
+      applyThemeAndSenior();
+    });
+  }
+  window.addEventListener("storage", (e) => {
+    if (e.key === "color-scheme" || e.key === "sion_palette_v1") applyThemeAndSenior();
   });
+  if (typeof matchMedia === "function") {
+    const mqDark = matchMedia("(prefers-color-scheme: dark)");
+    const onMqChange = () => {
+      if (getStoredColorScheme() === "light dark") applyThemeAndSenior();
+    };
+    if (typeof mqDark.addEventListener === "function") mqDark.addEventListener("change", onMqChange);
+  }
+  if ($("sel-inactivity-timeout")) {
+    $("sel-inactivity-timeout").value = String(getIdleTimeoutMs());
+    $("sel-inactivity-timeout").addEventListener("change", (e) => {
+      const next = normalizeIdleTimeoutMs(e.target.value);
+      try { localStorage.setItem(STORAGE_PREFIX + "idle_timeout_ms", String(next)); } catch {}
+      if (unlockedSessionPin && profile.pubkeyHex) {
+        sealTabSession(unlockedSessionPin, profile.pubkeyHex, next, inMemorySessionSealedAtMs).catch(() => null);
+      }
+      showToast(`Auto-lock set to ${Math.round(next / 60000)} minutes`);
+    });
+  }
 
   $("sel-language")?.addEventListener("change", (e) => {
     applyLanguage(e.target.value);
@@ -7094,7 +7150,9 @@ function mountBrowserUi() {
       }
       const iv = Uint8Array.from(atob(wrapped.iv), (c) => c.charCodeAt(0));
       const ct = Uint8Array.from(atob(wrapped.ct), (c) => c.charCodeAt(0));
+      const bioGen = authGeneration;
       const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct);
+      if (bioGen !== authGeneration || duressWiped) return { ok: false, reason: "cancelled" };
       const payload = JSON.parse(new TextDecoder().decode(pt));
       if (!payload?.snapshot_json || !payload?.pin) {
         showErr("Saved fingerprint unlock data invalid — enter your PIN.");
@@ -7106,7 +7164,12 @@ function mountBrowserUi() {
         showErr("PIN verification failed — enter your PIN.");
         return;
       }
+      authGeneration += 1;
+      const bioNow = Date.now();
       unlockedSessionPin = payload.pin;
+      inMemorySessionSealedAtMs = bioNow;
+      inMemorySessionLastActiveMs = bioNow;
+      sealTabSession(payload.pin, profile.pubkeyHex || loadJsonStorage("guardian_npub", ""), getIdleTimeoutMs(), bioNow).catch(() => null);
       $("decoy-shell").hidden = true;
       if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
       $("app-shell").hidden = false;
@@ -7161,7 +7224,12 @@ function mountBrowserUi() {
           enroll_sig_hex: remote.enroll_sig_hex,
         });
         guardianEnrolled = true;
+        authGeneration += 1;
+        const enrollNow = Date.now();
         unlockedSessionPin = p1;
+        inMemorySessionSealedAtMs = enrollNow;
+        inMemorySessionLastActiveMs = enrollNow;
+        sealTabSession(p1, remote.npub_xonly_hex, getIdleTimeoutMs(), enrollNow).catch(() => null);
         saveJsonStorage("guardian_enrolled", true);
         saveJsonStorage("has_duress_pin", Boolean(p2));
         saveJsonStorage("guardian_npub", remote.npub_xonly_hex);
@@ -7193,7 +7261,12 @@ function mountBrowserUi() {
       pinVault.duressSalt = duress ? duress.salt_b64 : "";
       pinVault.duressHash = duress ? duress.hash_b64 : "";
       pinVault.kdf = "pbkdf2-sha256-210k";
+      authGeneration += 1;
+      const fallbackNow = Date.now();
       unlockedSessionPin = p1;
+      inMemorySessionSealedAtMs = fallbackNow;
+      inMemorySessionLastActiveMs = fallbackNow;
+      sealTabSession(p1, profile.pubkeyHex, getIdleTimeoutMs(), fallbackNow).catch(() => null);
       // Encrypt secretKeyHex at rest so lock/unlock restores signing key without storing plaintext.
       const activeFallbackSk = pendingRestoreSecretHex || profile.secretKeyHex || "";
       if (activeFallbackSk && profile.pubkeyHex) {
@@ -7229,8 +7302,18 @@ function mountBrowserUi() {
   });
 
   $("btn-lock-app")?.addEventListener("click", () => {
+    authGeneration += 1;
     unlockedSessionPin = "";
+    inMemorySessionSealedAtMs = 0;
+    inMemorySessionLastActiveMs = 0;
     pendingRestoreSecretHex = "";
+    activeReplyModalCtx = null;
+    try { $("reply-composer-dialog")?.close?.(); } catch {}
+    for (const openDlg of document.querySelectorAll("dialog[open]")) {
+      try { openDlg.close(); } catch {}
+    }
+    if (typeof closePostActionMenu === "function") closePostActionMenu(false);
+    clearTabSession().catch(() => null);
     // Only wipe in-memory secretKeyHex when recoverable from local_sk_vault or vault_snapshot.
     if (loadJsonStorage("local_sk_vault", "") || loadJsonStorage("vault_snapshot", "")) {
       profile.secretKeyHex = "";
@@ -7264,13 +7347,18 @@ function mountBrowserUi() {
     }
   });
 
-  async function performPinUnlock(entered) {
+  async function performPinUnlock(entered, expectedGen = null, preserveSealedAtMs = 0) {
+    const isAuto = expectedGen !== null;
+    const gen = isAuto ? expectedGen : ++authGeneration;
+    if (gen !== authGeneration || duressWiped) return "CANCELLED";
     if (loadJsonStorage("vault_snapshot", "") && !engine) {
       await ensureEngineBooted();
+      if (gen !== authGeneration || duressWiped) return "CANCELLED";
     }
     if (engine && loadJsonStorage("vault_snapshot", "")) {
       try {
         const st = engineCall({ op: "unlock_vault", pin: entered });
+        if (gen !== authGeneration || duressWiped) return "CANCELLED";
         if (st.mode === "DECOY_READ_ONLY") {
           persistVaultSnapshot();
           if (st.guardian_auth_token_for_revoke) {
@@ -7293,16 +7381,24 @@ function mountBrowserUi() {
           return "DECOY";
         }
         if (st.active_npub_xonly_hex) saveJsonStorage("guardian_npub", st.active_npub_xonly_hex);
-        unlockedSessionPin = entered;
         const localSkVault = loadJsonStorage("local_sk_vault", "");
+        let recoveredSk = "";
         if (localSkVault && !profile.secretKeyHex && profile.pubkeyHex) {
           try {
             const skPayload = await decryptPinVaultEnvelope(localSkVault, entered, location.hostname, profile.pubkeyHex);
             if (skPayload?.secret_key_hex && getPublicKeyHex(skPayload.secret_key_hex).toLowerCase() === profile.pubkeyHex.toLowerCase()) {
-              profile.secretKeyHex = skPayload.secret_key_hex;
+              recoveredSk = skPayload.secret_key_hex;
             }
           } catch {}
         }
+        if (gen !== authGeneration || duressWiped) return "CANCELLED";
+        if (recoveredSk) profile.secretKeyHex = recoveredSk;
+        const nowUnlock = Date.now();
+        const sealedAt = preserveSealedAtMs > 0 ? preserveSealedAtMs : nowUnlock;
+        unlockedSessionPin = entered;
+        inMemorySessionSealedAtMs = sealedAt;
+        inMemorySessionLastActiveMs = nowUnlock;
+        sealTabSession(entered, st.active_npub_xonly_hex || profile.pubkeyHex, getIdleTimeoutMs(), sealedAt).catch(() => null);
         if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
         if ($("decoy-shell")) $("decoy-shell").hidden = true;
         $("app-shell").hidden = false;
@@ -7324,6 +7420,7 @@ function mountBrowserUi() {
     }
     if (pinVault.duressHash && pinVault.duressSalt) {
       const dh = await hashFallbackPinPbkdf2(entered, pinVault.duressSalt);
+      if (gen !== authGeneration || duressWiped) return "CANCELLED";
       if (ctEqualStrings(dh.hash_b64, pinVault.duressHash)) {
         triggerDuressCleanup();
         if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
@@ -7355,11 +7452,17 @@ function mountBrowserUi() {
       if (ctEqualStrings(legacyPh, pinVault.primaryHash)) {
         // Opportunistically upgrade legacy unsalted hash to PBKDF2-SHA256 (210k) on verified unlock.
         const upgraded = await hashFallbackPinPbkdf2(entered);
+        if (gen !== authGeneration || duressWiped) return "CANCELLED";
         pinVault.primarySalt = upgraded.salt_b64;
         pinVault.primaryHash = upgraded.hash_b64;
         pinVault.kdf = "pbkdf2-sha256-210k";
         saveJsonStorage("pins", pinVault);
+        const nowUnlock = Date.now();
+        const sealedAt = preserveSealedAtMs > 0 ? preserveSealedAtMs : nowUnlock;
         unlockedSessionPin = entered;
+        inMemorySessionSealedAtMs = sealedAt;
+        inMemorySessionLastActiveMs = nowUnlock;
+        sealTabSession(entered, profile.pubkeyHex, getIdleTimeoutMs(), sealedAt).catch(() => null);
         if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
         if ($("decoy-shell")) $("decoy-shell").hidden = true;
         $("app-shell").hidden = false;
@@ -7373,17 +7476,26 @@ function mountBrowserUi() {
     }
     if (pinVault.primaryHash && pinVault.primarySalt) {
       const ph = await hashFallbackPinPbkdf2(entered, pinVault.primarySalt);
+      if (gen !== authGeneration || duressWiped) return "CANCELLED";
       if (ctEqualStrings(ph.hash_b64, pinVault.primaryHash)) {
-        unlockedSessionPin = entered;
         const localSkVault = loadJsonStorage("local_sk_vault", "");
+        let recoveredSk = "";
         if (localSkVault && !profile.secretKeyHex && profile.pubkeyHex) {
           try {
             const skPayload = await decryptPinVaultEnvelope(localSkVault, entered, location.hostname, profile.pubkeyHex);
             if (skPayload?.secret_key_hex && getPublicKeyHex(skPayload.secret_key_hex).toLowerCase() === profile.pubkeyHex.toLowerCase()) {
-              profile.secretKeyHex = skPayload.secret_key_hex;
+              recoveredSk = skPayload.secret_key_hex;
             }
           } catch {}
         }
+        if (gen !== authGeneration || duressWiped) return "CANCELLED";
+        if (recoveredSk) profile.secretKeyHex = recoveredSk;
+        const nowUnlock = Date.now();
+        const sealedAt = preserveSealedAtMs > 0 ? preserveSealedAtMs : nowUnlock;
+        unlockedSessionPin = entered;
+        inMemorySessionSealedAtMs = sealedAt;
+        inMemorySessionLastActiveMs = nowUnlock;
+        sealTabSession(entered, profile.pubkeyHex, getIdleTimeoutMs(), sealedAt).catch(() => null);
         if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
         if ($("decoy-shell")) $("decoy-shell").hidden = true;
         $("app-shell").hidden = false;
@@ -8201,7 +8313,14 @@ function mountBrowserUi() {
       localStorage.removeItem(STORAGE_PREFIX + k);
     }
     sessionStorage.removeItem("sion_last_recovery_words");
+    authGeneration += 1;
     unlockedSessionPin = "";
+    inMemorySessionSealedAtMs = 0;
+    inMemorySessionLastActiveMs = 0;
+    activeReplyModalCtx = null;
+    try { $("reply-composer-dialog")?.close?.(); } catch {}
+    if (typeof closePostActionMenu === "function") closePostActionMenu(false);
+    clearTabSession().catch(() => null);
     localStorage.removeItem(STORAGE_PREFIX + "has_duress_pin");
     wipeBioKeyDb();
     pendingRestoreSecretHex = "";
@@ -8416,7 +8535,7 @@ function mountBrowserUi() {
     applyEnabledModules();
   }
 
-  // Boot UI (fail-closed: boot locked whenever vault snapshot or primaryHash exists)
+  // Boot UI (fail-closed: keep locked unless a valid, unexpired tab-scoped encrypted session exists)
   const hasLockVault = Boolean(loadJsonStorage("vault_snapshot", "") || pinVault.primaryHash);
   if (hasLockVault && $("app-shell")) {
     $("app-shell").hidden = true;
@@ -8428,7 +8547,75 @@ function mountBrowserUi() {
     } else if ($("decoy-shell")) {
       $("decoy-shell").hidden = false;
     }
+    const expectedBootPk = String(profile.pubkeyHex || loadJsonStorage("guardian_npub", "") || "").toLowerCase();
+    if (expectedBootPk) {
+      const bootGen = authGeneration;
+      unsealTabSession(expectedBootPk, getIdleTimeoutMs()).then(async (sess) => {
+        if (!sess || duressWiped || bootGen !== authGeneration) return;
+        const out = await performPinUnlock(sess.pin, bootGen, sess.sealedAtMs || 0);
+        if (bootGen !== authGeneration) return;
+        if (out !== "PRIMARY" && out !== "CANCELLED") {
+          await clearTabSession();
+        }
+      }).catch(() => null);
+    }
   }
+  const onSessionActivity = () => {
+    if (!unlockedSessionPin || !$("app-shell") || $("app-shell").hidden) return;
+    const nowMs = Date.now();
+    const timeoutMs = getIdleTimeoutMs();
+    if (
+      inMemorySessionSealedAtMs <= 0 ||
+      inMemorySessionLastActiveMs <= 0 ||
+      nowMs < inMemorySessionLastActiveMs - MAX_CLOCK_ROLLBACK_SKEW_MS ||
+      nowMs - inMemorySessionLastActiveMs > timeoutMs ||
+      nowMs < inMemorySessionSealedAtMs - MAX_CLOCK_ROLLBACK_SKEW_MS ||
+      nowMs - inMemorySessionSealedAtMs > MAX_ABSOLUTE_SESSION_AGE_MS
+    ) {
+      $("btn-lock-app")?.click();
+      return;
+    }
+    if (nowMs >= inMemorySessionLastActiveMs) {
+      inMemorySessionLastActiveMs = nowMs;
+      touchTabSessionActivity(timeoutMs);
+    }
+  };
+  for (const evtName of ["pointerdown", "keydown", "scroll"]) {
+    window.addEventListener(evtName, onSessionActivity, { passive: true });
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") onSessionActivity();
+  });
+  setInterval(() => {
+    if (!hasLockVault && !loadJsonStorage("vault_snapshot", "") && !pinVault.primaryHash) return;
+    if (!$("app-shell") || $("app-shell").hidden || !unlockedSessionPin) return;
+    const nowMs = Date.now();
+    const timeoutMs = getIdleTimeoutMs();
+    const expectedPk = profile.pubkeyHex || loadJsonStorage("guardian_npub", "");
+    const rawLast = Number(sessionStorage.getItem("sion_tab_last_active_v1") || 0);
+    const effectiveLast = inMemorySessionLastActiveMs > 0 ? inMemorySessionLastActiveMs : rawLast;
+    const sealedAt = inMemorySessionSealedAtMs;
+    if (
+      sealedAt <= 0 ||
+      effectiveLast <= 0 ||
+      nowMs < sealedAt - MAX_CLOCK_ROLLBACK_SKEW_MS ||
+      nowMs - sealedAt > MAX_ABSOLUTE_SESSION_AGE_MS
+    ) {
+      $("btn-lock-app")?.click();
+      return;
+    }
+    const valid = isSessionStillValid({
+      lastActiveMs: effectiveLast,
+      expiresAtMs: Math.min(effectiveLast + timeoutMs, sealedAt + MAX_ABSOLUTE_SESSION_AGE_MS),
+      timeoutMs,
+      nowMs,
+      pubkeyHex: expectedPk,
+      expectedPubkeyHex: expectedPk,
+    });
+    if (!valid) {
+      $("btn-lock-app")?.click();
+    }
+  }, 15_000);
   const PRESETS = {
     optimal: { gb: 5, hrs: 6, temp: 370, bat: 30 },
     high_earning: { gb: 15, hrs: 10, temp: 385, bat: 20 },
@@ -8606,7 +8793,14 @@ function mountBrowserUi() {
     localStorage.removeItem("sion_age_tier_v1");
     localStorage.removeItem("sion_sira_node_roles_v1");
     sessionStorage.removeItem("sion_last_recovery_words");
+    authGeneration += 1;
     unlockedSessionPin = "";
+    inMemorySessionSealedAtMs = 0;
+    inMemorySessionLastActiveMs = 0;
+    activeReplyModalCtx = null;
+    try { $("reply-composer-dialog")?.close?.(); } catch {}
+    if (typeof closePostActionMenu === "function") closePostActionMenu(false);
+    clearTabSession().catch(() => null);
     pendingRestoreSecretHex = "";
     pendingSignupEmailProof = "";
     guardianEnrolled = false;
@@ -9007,7 +9201,10 @@ function mountBrowserUi() {
           ]) {
             localStorage.removeItem(STORAGE_PREFIX + staleKey);
           }
+          authGeneration += 1;
           unlockedSessionPin = "";
+          inMemorySessionSealedAtMs = 0;
+          inMemorySessionLastActiveMs = 0;
         }
         if (typeof decoded.name === "string" && decoded.name.trim()) profile.name = decoded.name.trim().slice(0, 40);
         if (typeof decoded.handle === "string" && decoded.handle.trim()) profile.handle = decoded.handle.trim().slice(0, 32);
@@ -9073,7 +9270,12 @@ function mountBrowserUi() {
       marmotDmRooms.clear();
       recentSignedEvents.length = 0;
       privateFollowsUpdatedAt = 0;
+      authGeneration += 1;
+      const restoreNow = Date.now();
       unlockedSessionPin = pinForUnlock;
+      inMemorySessionSealedAtMs = restoreNow;
+      inMemorySessionLastActiveMs = restoreNow;
+      sealTabSession(pinForUnlock, derivedNpub, getIdleTimeoutMs(), restoreNow).catch(() => null);
       profile = {
         secretKeyHex: payload.secret_key_hex,
         pubkeyHex: derivedNpub,
@@ -10085,7 +10287,17 @@ function mountBrowserUi() {
         btn.setAttribute("role", "menuitem");
       }
       btn.disabled = Boolean(item.disabled);
-      btn.textContent = item.label;
+      if (item.icon) {
+        const iconSpan = document.createElement("span");
+        iconSpan.className = "post-menu-icon";
+        iconSpan.setAttribute("aria-hidden", "true");
+        iconSpan.appendChild(createIconSvg(item.icon));
+        btn.appendChild(iconSpan);
+      }
+      const lblSpan = document.createElement("span");
+      lblSpan.className = "post-menu-label";
+      lblSpan.textContent = item.label;
+      btn.appendChild(lblSpan);
       btn.addEventListener("click", async () => {
         closePostActionMenu(true);
         if (!item.disabled && typeof item.onSelect === "function") {
@@ -10628,7 +10840,7 @@ function mountBrowserUi() {
     if ($("profile-hero-avatar")) $("profile-hero-avatar").textContent = initialsOf(meta.name);
     if ($("profile-hero-name")) $("profile-hero-name").textContent = meta.name;
     if ($("profile-hero-handle")) $("profile-hero-handle").textContent = meta.handle;
-    if ($("profile-view-heading")) $("profile-view-heading").textContent = isMe ? "My Profile" : meta.name;
+    if ($("profile-view-heading")) $("profile-view-heading").textContent = isMe ? "Profile" : meta.name;
     if ($("btn-profile-edit")) $("btn-profile-edit").hidden = !isMe;
     const followBtn = $("btn-profile-follow");
     if (followBtn) {
@@ -10753,11 +10965,119 @@ function mountBrowserUi() {
     }
   }
 
-  // Wire new Bluesky post-feature buttons & dialogs
-  $("btn-menu-profile")?.addEventListener("click", () => {
-    try { $("header-menu-popover")?.hidePopover?.(); } catch {}
-    openProfile(profile.pubkeyHex);
+  // X.com-style Reply Composer Modal
+  let activeReplyModalCtx = null; // { post, parentReply }
+  function openReplyModal(post, parentReply = null) {
+    const dlg = $("reply-composer-dialog");
+    if (!dlg) return;
+    activeReplyModalCtx = { post, parentReply };
+    const targetName = parentReply ? (parentReply.author || "Neighbor") : (post.authorName || "Member");
+    const targetHandle = parentReply
+      ? (parentReply.pubkey ? `@${String(parentReply.pubkey).slice(0, 8)}` : "@neighbor")
+      : (post.handle || `@${String(post.pubkey || "anon").slice(0, 8)}`);
+    const targetText = parentReply ? String(parentReply.text || "") : String(post.text || "");
+    const targetTime = parentReply
+      ? (parentReply.createdAt ? formatRelativeTime(parentReply.createdAt) : "")
+      : (post.createdAt ? formatRelativeTime(post.createdAt) : "");
+
+    if ($("reply-modal-parent-avatar")) $("reply-modal-parent-avatar").textContent = initialsOf(targetName);
+    if ($("reply-modal-parent-name")) $("reply-modal-parent-name").textContent = targetName;
+    if ($("reply-modal-parent-handle")) $("reply-modal-parent-handle").textContent = targetHandle;
+    if ($("reply-modal-parent-time")) $("reply-modal-parent-time").textContent = targetTime ? `· ${targetTime}` : "";
+    if ($("reply-modal-parent-text")) $("reply-modal-parent-text").textContent = targetText;
+    if ($("reply-modal-target-handle")) $("reply-modal-target-handle").textContent = targetHandle;
+    if ($("reply-modal-my-avatar")) $("reply-modal-my-avatar").textContent = initialsOf(profile.name || "S");
+
+    const gateRecord = postGates.get(String(post.id || "").toLowerCase());
+    const activeGate = gateRecord?.gate || null;
+    const gateEval = evaluatePostInteractionGate(post, activeGate, profile.pubkeyHex, {
+      signedIn: isSignedIn(),
+      viewerFollowsAuthor: following.has(post.pubkey),
+      isPublicFollower: myPublicFollows.has(post.pubkey),
+      hasScopedFollowAttestation: myScopedFollowAttestations.has(post.pubkey),
+      actorHash: isSignedIn() && profile.pubkeyHex
+        ? sha256Hex(
+            activeGate?.gate_salt
+              ? `${activeGate.gate_salt.toLowerCase()}:${String(post.id || "").toLowerCase()}:${profile.pubkeyHex.toLowerCase()}`
+              : `${String(post.id || "").toLowerCase()}:${profile.pubkeyHex.toLowerCase()}`
+          )
+        : "",
+    });
+    const gateBox = $("reply-modal-gate-box");
+    const proofBtn = $("btn-reply-modal-follow-proof");
+    const submitBtn = $("btn-reply-modal-submit");
+    const inputEl = $("reply-modal-input");
+    if (gateBox) gateBox.hidden = gateEval.canReply;
+    if ($("reply-modal-gate-reason")) $("reply-modal-gate-reason").textContent = gateEval.replyReason || "";
+    if (proofBtn) proofBtn.hidden = !gateEval.needsFollowProof;
+    if (submitBtn) submitBtn.disabled = !gateEval.canReply;
+    if (inputEl) {
+      inputEl.value = "";
+      inputEl.disabled = !gateEval.canReply;
+      inputEl.placeholder = gateEval.canReply ? "Post your reply" : "Replies are restricted on this post";
+    }
+    if ($("reply-modal-char-count")) $("reply-modal-char-count").textContent = `0 / ${MAX_REPLY_CHARS}`;
+    if (typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+    if (gateEval.canReply && inputEl) setTimeout(() => inputEl.focus(), 10);
+  }
+
+  $("btn-close-reply-modal")?.addEventListener("click", () => $("reply-composer-dialog")?.close?.());
+  $("reply-modal-input")?.addEventListener("input", (e) => {
+    const len = String(e.target.value || "").length;
+    if ($("reply-modal-char-count")) $("reply-modal-char-count").textContent = `${len} / ${MAX_REPLY_CHARS}`;
   });
+  $("btn-reply-modal-follow-proof")?.addEventListener("click", async () => {
+    if (!activeReplyModalCtx) return;
+    if (!requireSignedIn("Sign in to confirm follow.")) return;
+    await publishScopedFollowAttestation(activeReplyModalCtx.post.pubkey);
+    openReplyModal(activeReplyModalCtx.post, activeReplyModalCtx.parentReply);
+  });
+  $("form-reply-modal")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!activeReplyModalCtx) return;
+    if (!requireSignedIn("Sign in or create an account to comment or reply.")) return;
+    const { post, parentReply } = activeReplyModalCtx;
+    const txt = String($("reply-modal-input")?.value || "").trim().slice(0, MAX_REPLY_CHARS);
+    if (!txt) return;
+    const targetParent = (parentReply?.id && isValidNostrEventId(parentReply.id)) ? parentReply.id : post.id;
+    const targetPubkey = (parentReply?.pubkey && isValidNostrEventId(parentReply.pubkey)) ? parentReply.pubkey : post.pubkey;
+    const rTags = [["e", post.id, "", "root"]];
+    if (targetParent !== post.id) rTags.push(["e", targetParent, "", "reply"]);
+    if (/^[0-9a-f]{64}$/i.test(targetPubkey || "")) rTags.push(["p", targetPubkey]);
+    rTags.push(["author", profile.name]);
+    const submitBtn = $("btn-reply-modal-submit");
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const replyEv = await signWithGuardianOrLocal(1, rTags, txt);
+      const rk = post.id.toLowerCase();
+      const bucket = ensureReplyRootBucket(rk);
+      if (!bucket.some((r) => r.id && r.id === replyEv.id)) {
+        bucket.push({
+          id: replyEv.id,
+          pubkey: replyEv.pubkey,
+          author: profile.name,
+          text: txt,
+          createdAt: Number(replyEv.created_at) || Math.floor(Date.now() / 1000),
+          parentId: targetParent.toLowerCase(),
+        });
+        replyStore[rk] = sortRepliesAscending(bucket).slice(0, MAX_REPLIES_PER_THREAD);
+        saveJsonStorage("replies", replyStore);
+      }
+      $("reply-composer-dialog")?.close?.();
+      activeReplyModalCtx = null;
+      renderFocusedPost();
+      renderSocialFeed();
+      seenEventIds.add(replyEv.id);
+      await relay.publish(replyEv);
+      showToast("Reply posted");
+    } catch (err) {
+      showToast(errText(err) || "Reply could not be posted");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  // Wire Bluesky post-feature buttons & dialogs
   $("btn-menu-muted-words")?.addEventListener("click", () => {
     try { $("header-menu-popover")?.hidePopover?.(); } catch {}
     openMutedWordsDialog();

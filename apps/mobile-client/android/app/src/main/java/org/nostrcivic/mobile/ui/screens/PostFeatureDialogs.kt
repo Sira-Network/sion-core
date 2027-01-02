@@ -4,13 +4,19 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -38,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.nostrcivic.mobile.state.ChatRoom
+import org.nostrcivic.mobile.state.MAX_REPLY_CHARS
 import org.nostrcivic.mobile.state.PostInteractionGate
 import org.nostrcivic.mobile.state.SocialPost
 import org.nostrcivic.mobile.state.UserPeopleList
@@ -418,4 +425,175 @@ fun DeletePostConfirmDialog(
             TextButton(onClick = onDismiss) { Text("Cancel", color = hc.text) }
         }
     )
+}
+
+@Composable
+fun ReplyComposerModal(
+    parentName: String,
+    parentHandle: String,
+    parentText: String,
+    myInitials: String,
+    canReply: Boolean,
+    replyReason: String,
+    needsFollowProof: Boolean,
+    onConfirmFollowToReply: () -> Unit,
+    onSubmitReply: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val hc = LocalHorizonColors.current
+    var draft by remember(parentHandle, parentText) { mutableStateOf("") }
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        androidx.compose.material3.Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = hc.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, hc.border)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("×", style = MaterialTheme.typography.titleLarge, color = hc.text)
+                    }
+                    Text("Post your reply", style = MaterialTheme.typography.labelLarge, color = hc.muted)
+                    Spacer(Modifier.width(36.dp))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(hc.accentSoft),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                parentName.take(2).uppercase(),
+                                color = hc.accent,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(2.dp)
+                                .height(36.dp)
+                                .padding(top = 4.dp)
+                                .background(hc.border, RoundedCornerShape(999.dp))
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(parentName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, color = hc.text, maxLines = 1)
+                            Text(parentHandle, style = MaterialTheme.typography.bodySmall, color = hc.muted, maxLines = 1)
+                        }
+                        Text(
+                            parentText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = hc.text,
+                            maxLines = 6
+                        )
+                        Text(
+                            "Replying to $parentHandle",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = hc.accent
+                        )
+                    }
+                }
+                if (!canReply) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(hc.surface2)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(replyReason, style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                        if (needsFollowProof) {
+                            OutlinedButton(onClick = onConfirmFollowToReply) {
+                                Text("Confirm you follow to reply", color = hc.accent)
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(hc.surface2)
+                                .border(1.dp, hc.border, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                myInitials.take(2).uppercase(),
+                                color = hc.text,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        androidx.compose.material3.TextField(
+                            value = draft,
+                            onValueChange = { if (it.length <= MAX_REPLY_CHARS) draft = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = { Text("Post your reply", color = hc.muted) },
+                            minLines = 3,
+                            maxLines = 8,
+                            colors = androidx.compose.material3.TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent,
+                                focusedTextColor = hc.text,
+                                unfocusedTextColor = hc.text
+                            )
+                        )
+                    }
+                }
+                HorizontalDivider(color = hc.border)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("${draft.length} / $MAX_REPLY_CHARS", style = MaterialTheme.typography.bodySmall, color = hc.muted)
+                    Button(
+                        onClick = {
+                            val trimmed = draft.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onSubmitReply(trimmed)
+                                onDismiss()
+                            }
+                        },
+                        enabled = canReply && draft.trim().isNotEmpty(),
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = hc.accent)
+                    ) {
+                        Text("Reply", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
 }

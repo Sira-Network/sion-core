@@ -3,10 +3,12 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
   <meta name="theme-color" content="#0f1115" />
   <title>SION</title>
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="stylesheet" href="/styles.css?v=55" />
+  <script src="/theme_boot.js?v=56"></script>
+  <link rel="stylesheet" href="/styles.css?v=56" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -113,16 +115,30 @@
       <button type="button" id="btn-open-account" class="popover-menu-item popover-account-cta" aria-label="Account &amp; Safety Lock">
         <span id="menu-account-label">Sign In / Join SiON</span>
       </button>
-      <button type="button" id="btn-menu-profile" class="popover-menu-item" hidden>My Profile (Posts, Bookmarks &amp; Lists)</button>
       <button type="button" id="btn-menu-muted-words" class="popover-menu-item" hidden>Muted Words &amp; Threads</button>
       <div class="popover-divider" role="separator"></div>
-      <button type="button" id="btn-theme" class="popover-toggle-item" aria-pressed="true" title="Switch Light / Dark Theme">
-        <span class="popover-toggle-text">
-          <strong>Dark Theme</strong>
-          <small class="micro-muted">Switch dark or light look</small>
-        </span>
-        <span id="pill-theme-state" class="popover-state-pill is-on">ON</span>
-      </button>
+      <div class="theme-appearance-group" aria-label="Appearance">
+        <div class="theme-appearance-label">Appearance</div>
+        <div class="theme-mode-seg" role="group" aria-label="Color scheme">
+          <button type="button" class="theme-mode-btn" data-color-scheme-opt="light dark" aria-pressed="true" id="btn-scheme-system">System</button>
+          <button type="button" class="theme-mode-btn" data-color-scheme-opt="light" aria-pressed="false" id="btn-scheme-light">Light</button>
+          <button type="button" class="theme-mode-btn" data-color-scheme-opt="dark" aria-pressed="false" id="btn-scheme-dark">Dark</button>
+        </div>
+        <div class="theme-palette-grid" role="group" aria-label="Color theme">
+          <button type="button" class="theme-palette-btn" data-palette-opt="horizon" aria-pressed="true" id="btn-palette-horizon">
+            <span class="palette-swatch-pair" aria-hidden="true"><span style="background:#1d4ed8"></span><span style="background:#0f1115"></span></span>
+            <span>Horizon</span>
+          </button>
+          <button type="button" class="theme-palette-btn" data-palette-opt="skyline" aria-pressed="false" id="btn-palette-skyline">
+            <span class="palette-swatch-pair" aria-hidden="true"><span style="background:#0085ff"></span><span style="background:#161e27"></span></span>
+            <span>Skyline</span>
+          </button>
+          <button type="button" class="theme-palette-btn" data-palette-opt="amethyst" aria-pressed="false" id="btn-palette-amethyst">
+            <span class="palette-swatch-pair" aria-hidden="true"><span style="background:#6364ff"></span><span style="background:#191b22"></span></span>
+            <span>Amethyst</span>
+          </button>
+        </div>
+      </div>
       <button type="button" id="btn-easy-view" class="popover-toggle-item" aria-pressed="false" title="Larger Text &amp; Buttons">
         <span class="popover-toggle-text">
           <strong>Aa+ Big Text</strong>
@@ -188,6 +204,10 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
               <span class="x-rail-label">Apps</span>
             </button>
+            <button type="button" class="x-rail-btn" data-view="profile" id="rail-profile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+              <span class="x-rail-label">Profile</span>
+            </button>
           </nav>
           <button type="button" id="btn-rail-post" class="btn-horizon-primary x-rail-post-btn">+ Post</button>
         </div>
@@ -207,10 +227,10 @@
       <!-- VIEW 1: SOCIAL FEED -->
       <section id="view-feed" class="view-section feed-section-flat">
         <!-- Sticky X.com Underline Sub-Filter Tabs (Flush at top so posts start immediately!) -->
-        <div class="feed-subtabs" role="tablist" aria-label="Stream Filter">
-          <button type="button" class="subtab-btn active" data-feed-filter="all" id="subtab-foryou">For You</button>
-          <button type="button" class="subtab-btn" data-feed-filter="following" id="subtab-following">Following</button>
-          <button type="button" class="subtab-btn" data-feed-filter="area" id="subtab-nearby">Nearby</button>
+        <div class="feed-subtabs" focusgroup="tablist nomemory" role="tablist" aria-label="Stream Filter">
+          <button type="button" role="tab" aria-selected="true" focusgroupstart class="subtab-btn active" data-feed-filter="all" id="subtab-foryou">For You</button>
+          <button type="button" role="tab" aria-selected="false" class="subtab-btn" data-feed-filter="following" id="subtab-following">Following</button>
+          <button type="button" role="tab" aria-selected="false" class="subtab-btn" data-feed-filter="area" id="subtab-nearby">Nearby</button>
         </div>
 
         <!-- Compact 1-line inline composer trigger on desktop (keeps posts above the fold) -->
@@ -1135,6 +1155,10 @@
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
         <span>Apps</span>
       </button>
+      <button type="button" class="dock-btn" data-view="profile" id="dock-profile" aria-label="Profile">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+        <span>Profile</span>
+      </button>
     </nav>
   </div>
 
@@ -1304,6 +1328,16 @@
           <input id="pin-duress" type="password" inputmode="numeric" class="horizon-input" maxlength="128" placeholder="Optional second secret PIN" autocomplete="new-password" enterkeyhint="done" />
           <button type="button" class="btn-pin-toggle" data-target="pin-duress" aria-pressed="false" aria-label="Show Extra Privacy PIN">Show</button>
         </div>
+      </label>
+      <label class="field-group">
+        <span id="lbl-inactivity-timeout">Auto-lock after inactivity</span>
+        <select id="sel-inactivity-timeout" class="horizon-input" aria-label="Auto-lock after inactivity">
+          <option value="300000">5 minutes</option>
+          <option value="900000" selected>15 minutes</option>
+          <option value="1800000">30 minutes</option>
+          <option value="3600000">1 hour</option>
+        </select>
+        <small class="micro-muted">Reloading this tab stays unlocked until the idle timer ends.</small>
       </label>
       <div class="dialog-actions">
         <button type="button" id="btn-save-pins" class="btn-horizon-primary">Save Lock</button>
@@ -1686,9 +1720,48 @@
     </form>
   </dialog>
 
+  <!-- X.com-style Reply Composer Modal -->
+  <dialog id="reply-composer-dialog" class="horizon-dialog reply-modal-dialog" closedby="any" aria-labelledby="reply-modal-heading">
+    <div class="reply-modal-topbar">
+      <button type="button" id="btn-close-reply-modal" class="btn-icon-close" aria-label="Close">×</button>
+      <h1 id="reply-modal-heading" class="reply-modal-sr-heading">Post your reply</h1>
+    </div>
+    <div class="reply-modal-body">
+      <div class="reply-modal-parent-row">
+        <div class="reply-modal-rail-col">
+          <span id="reply-modal-parent-avatar" class="user-avatar-sm">S</span>
+          <span class="reply-modal-rail" aria-hidden="true"></span>
+        </div>
+        <div class="reply-modal-parent-content">
+          <div class="reply-modal-parent-meta">
+            <strong id="reply-modal-parent-name">Member</strong>
+            <span id="reply-modal-parent-handle" class="micro-muted">@member</span>
+            <span id="reply-modal-parent-time" class="micro-muted"></span>
+          </div>
+          <p id="reply-modal-parent-text" class="reply-modal-parent-text"></p>
+          <p class="reply-modal-replying-to">Replying to <span id="reply-modal-target-handle">@member</span></p>
+        </div>
+      </div>
+      <div id="reply-modal-gate-box" class="reply-locked-note micro-muted" hidden>
+        <span id="reply-modal-gate-reason"></span>
+        <button type="button" id="btn-reply-modal-follow-proof" class="btn-secondary-sm" hidden>Confirm you follow to reply</button>
+      </div>
+      <form id="form-reply-modal" class="reply-modal-compose-form">
+        <div class="reply-modal-compose-row">
+          <span id="reply-modal-my-avatar" class="user-avatar-sm">S</span>
+          <textarea id="reply-modal-input" class="reply-modal-textarea" maxlength="1000" rows="4" placeholder="Post your reply" autofocus></textarea>
+        </div>
+        <div class="reply-modal-footer">
+          <span id="reply-modal-char-count" class="micro-muted">0 / 1000</span>
+          <button type="submit" id="btn-reply-modal-submit" class="btn-horizon-primary reply-modal-submit-btn">Reply</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/app.js?v=55"></script>
+  <script type="module" src="/app.js?v=56"></script>
   <script src="/trust_config.js" defer></script>
   <script src="/pwa_frontier.js" defer></script>
   <script src="/unified_wave15.js" defer></script>

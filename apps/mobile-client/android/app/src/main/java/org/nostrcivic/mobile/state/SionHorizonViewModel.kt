@@ -206,6 +206,9 @@ data class ChatRoom(
 data class HorizonUiState(
     val activeView: HorizonView = HorizonView.FEED,
     val darkTheme: Boolean = true,
+    val colorSchemeMode: HorizonColorSchemeMode = HorizonColorSchemeMode.SYSTEM,
+    val themePalette: HorizonThemePalette = HorizonThemePalette.HORIZON,
+    val inactivityTimeoutMs: Long = InactivitySessionGuard.DEFAULT_TIMEOUT_MS,
     val easyView: Boolean = false,
     val language: String = "en-IN",
     val vaultMode: VaultMode = VaultMode.UNLOCKED,
@@ -348,8 +351,14 @@ class SionHorizonController(
     private var lastFailWallMs: Long = Long.MIN_VALUE
     private var lockoutUntilMonoMs: Long = Long.MIN_VALUE
     private var vaultImportJob: Job? = null
-    // Volatile in-memory session PIN (never persisted; wiped on lock/duress)
+    // Volatile in-memory session PIN & sealed session timestamps (wiped on lock/duress/signOut)
     @Volatile private var unlockedSessionPin: String = ""
+    @Volatile private var pendingAutoUnlockPin: String = ""
+    @Volatile private var inMemorySessionSealedAtWallMs: Long = 0L
+    @Volatile private var inMemorySessionSealedAtMonoMs: Long = 0L
+    @Volatile private var inMemorySessionLastWallMs: Long = 0L
+    @Volatile private var inMemorySessionLastMonoMs: Long = 0L
+    private var authGeneration: Int = 0
 
     private val authorProfiles = LinkedHashMap<String, AuthorProfile>(64, 0.75f, true)
     private val authorProfileLock = Any()
@@ -477,6 +486,7 @@ class SionHorizonController(
         private const val LOCKOUT_DURATION_MS = 30_000L
         private const val VAULT_SNAPSHOT_KEY = "rust_vault_snapshot"
         private const val VAULT_LOCKED_KEY = "vault_locked"
+        private const val SESSION_ENVELOPE_KEY = "session_envelope_json"
         private const val PIN_LOCKOUT_STATE_KEY = "pin_lockout_state"
         private const val ONBOARDING_COMPLETE_KEY = "onboarding_complete"
         private const val BIOMETRIC_ENABLED_KEY = "biometric_enabled"
@@ -497,13 +507,57 @@ class SionHorizonController(
         loadPersistedLockoutState()
         val sealedSnap = vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY)
         if (!sealedSnap.isNullOrBlank()) {
+            val resumePin = pendingAutoUnlockPin.also { pendingAutoUnlockPin = "" }
+            val startGen = synchronized(unlockLock) { authGeneration }
             synchronized(unlockLock) {
                 vaultImportJob = ioScope.launch(ioDispatcher) {
-                    engineRepo.importVaultSnapshot(sealedSnap).onFailure {
+                    val imported = engineRepo.importVaultSnapshot(sealedSnap)
+                    val genAfterImport = synchronized(unlockLock) { authGeneration }
+                    if (genAfterImport != startGen) return@launch
+                    if (imported.isFailure) {
+                        if (resumePin.isNotEmpty()) {
+                            lockScreen()
+                        }
                         _state.update { it.copy(errorBanner = "Stored vault could not be loaded — enter PIN or re-provision.") }
+                    } else if (resumePin.isNotEmpty()) {
+                        engineRepo.unlockWithPinFull(resumePin, null)
+                            .onSuccess { (mode, revokeTok) ->
+                                val genAfterUnlock = synchronized(unlockLock) { authGeneration }
+                                if (genAfterUnlock != startGen) return@onSuccess
+                                when (mode) {
+                                    "PRIMARY_CITIZEN" -> {
+                                        synchronized(unlockLock) {
+                                            if (authGeneration != startGen) return@onSuccess
+                                            unlockedSessionPin = resumePin
+                                        }
+                                        vault.putBooleanSync(VAULT_LOCKED_KEY, false)
+                                        _state.update { it.copy(vaultMode = VaultMode.UNLOCKED, errorBanner = null) }
+                                        syncAssignedHandleFromGuardian()
+                                    }
+                                    "DECOY_READ_ONLY" -> {
+                                        val npubForRevoke = vault.getUnsealedSecret(GUARDIAN_NPUB_KEY) ?: myPubkeyHex
+                                        if (!revokeTok.isNullOrBlank() && npubForRevoke.length == 64) {
+                                            val revokeBody = JSONObject()
+                                                .put("npub_hex", npubForRevoke)
+                                                .put("auth_token", revokeTok)
+                                                .toString()
+                                            networkClient?.postBoundedJson("$GUARDIAN_BASE_URL/revoke", revokeBody)
+                                        }
+                                        triggerAtomicDuressWipe()
+                                    }
+                                    else -> lockScreen()
+                                }
+                            }
+                            .onFailure {
+                                if (synchronized(unlockLock) { authGeneration } == startGen) {
+                                    lockScreen()
+                                }
+                            }
                     }
                 }
             }
+        } else {
+            pendingAutoUnlockPin = ""
         }
     }
 
@@ -569,6 +623,12 @@ class SionHorizonController(
     private fun buildInitialState(): HorizonUiState {
         val savedLang = vault.getString("lang", "en-IN") ?: "en-IN"
         val savedDark = vault.getBoolean("dark_theme", true)
+        val savedSchemeMode = vault.getString("color_scheme_mode")?.let { HorizonColorSchemeMode.fromId(it) }
+            ?: HorizonColorSchemeMode.SYSTEM
+        val savedPalette = HorizonThemePalette.fromId(vault.getString("theme_palette"))
+        val savedIdleTimeout = InactivitySessionGuard.normalizeTimeoutMs(
+            vault.getString("inactivity_timeout_ms")?.toLongOrNull() ?: InactivitySessionGuard.DEFAULT_TIMEOUT_MS
+        )
         val savedEasy = vault.getBoolean("easy_view", false)
         val savedBeta = vault.getBoolean("beta_opt_in", false)
         val savedAir = vault.getBoolean("air_mode", false)
@@ -582,13 +642,51 @@ class SionHorizonController(
         val savedRelays = vault.getStringSet("custom_relays")?.toList().orEmpty()
         val hasVaultSnapshot = !vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY).isNullOrBlank()
         val wasLocked = vault.getBoolean(VAULT_LOCKED_KEY, hasVaultSnapshot)
+        // Purge any legacy unsealed session keys so only the hardware-sealed envelope is trusted.
+        vault.remove("session_unlock_pin")
+        vault.remove("session_last_active_wall_ms")
+        vault.remove("session_last_active_mono_ms")
+        val rawEnvelope = if (hasVaultSnapshot && !wasLocked) vault.getUnsealedSecret(SESSION_ENVELOPE_KEY) else null
+        val envObj = rawEnvelope?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val envPin = envObj?.optString("pin", "") ?: ""
+        val envSealedWall = envObj?.optLong("sealedAtWallMs", 0L) ?: 0L
+        val envSealedMono = envObj?.optLong("sealedAtMonoMs", 0L) ?: 0L
+        val envLastWall = envObj?.optLong("lastWallMs", 0L) ?: 0L
+        val envLastMono = envObj?.optLong("lastMonoMs", 0L) ?: 0L
+        val sessionValid = envObj != null &&
+            envObj.optInt("v", 0) == 1 &&
+            envPin.length >= 4 &&
+            InactivitySessionGuard.isEnvelopeWithinWindow(
+                sealedAtWallMs = envSealedWall,
+                sealedAtMonoMs = envSealedMono,
+                lastWallMs = envLastWall,
+                lastMonoMs = envLastMono,
+                nowWallMs = wallClockMs(),
+                nowMonoMs = clockMs(),
+                timeoutMs = savedIdleTimeout
+            )
+        if (!sessionValid && !rawEnvelope.isNullOrBlank()) {
+            vault.remove(SESSION_ENVELOPE_KEY)
+        }
         val savedOnboardingComplete = vault.getBoolean(ONBOARDING_COMPLETE_KEY, hasVaultSnapshot)
         val savedBiometricEnabled = vault.getBoolean(BIOMETRIC_ENABLED_KEY, false)
         val savedBunkerConnected = !vault.getString("external_bunker_pubkey").isNullOrBlank()
         val savedBackupConfirmed = vault.getBoolean("backup_words_confirmed", false) || savedBiometricEnabled || savedBunkerConnected
         val savedHasDuress = vault.getBoolean(HAS_DURESS_PIN_KEY, false)
         val savedGuardianSynced = !vault.getUnsealedSecret(GUARDIAN_SHARE_KEY).isNullOrBlank()
-        val startMode = if (hasVaultSnapshot || wasLocked) VaultMode.LOCKED else VaultMode.UNLOCKED
+        // Fail closed on cold start: NEVER render UNLOCKED before async import + PIN unlock complete.
+        val startMode = when {
+            hasVaultSnapshot && sessionValid -> {
+                pendingAutoUnlockPin = envPin
+                inMemorySessionSealedAtWallMs = envSealedWall
+                inMemorySessionSealedAtMonoMs = envSealedMono
+                inMemorySessionLastWallMs = envLastWall
+                inMemorySessionLastMonoMs = envLastMono
+                VaultMode.LOCKED
+            }
+            hasVaultSnapshot || wasLocked -> VaultMode.LOCKED
+            else -> VaultMode.UNLOCKED
+        }
 
         val savedTier = if (vault.getString("age_tier") == "adult18_plus") AgeTier.ADULT_18_PLUS else AgeTier.MINOR_UNDER18
         val savedScraperConsent = vault.getBoolean("scraper_ip_consent", false)
@@ -620,6 +718,9 @@ class SionHorizonController(
         return HorizonUiState(
             activeView = HorizonView.FEED,
             darkTheme = savedDark,
+            colorSchemeMode = savedSchemeMode,
+            themePalette = savedPalette,
+            inactivityTimeoutMs = savedIdleTimeout,
             easyView = savedEasy,
             betaOptIn = savedBeta,
             airMode = savedAir,
@@ -776,8 +877,121 @@ class SionHorizonController(
     fun toggleTheme() {
         if (!isUnlocked()) return
         val next = !_state.value.darkTheme
+        val nextMode = if (next) HorizonColorSchemeMode.DARK else HorizonColorSchemeMode.LIGHT
         vault.putBoolean("dark_theme", next)
-        _state.update { it.copy(darkTheme = next) }
+        vault.putString("color_scheme_mode", nextMode.id)
+        _state.update { it.copy(darkTheme = next, colorSchemeMode = nextMode) }
+    }
+
+    fun setColorSchemeMode(mode: HorizonColorSchemeMode) {
+        if (!isUnlocked()) return
+        vault.putString("color_scheme_mode", mode.id)
+        val isDark = mode == HorizonColorSchemeMode.DARK || (mode == HorizonColorSchemeMode.SYSTEM && _state.value.darkTheme)
+        vault.putBoolean("dark_theme", isDark)
+        _state.update { it.copy(colorSchemeMode = mode, darkTheme = isDark) }
+    }
+
+    fun setThemePalette(palette: HorizonThemePalette) {
+        if (!isUnlocked()) return
+        vault.putString("theme_palette", palette.id)
+        _state.update { it.copy(themePalette = palette) }
+    }
+
+    fun setInactivityTimeoutMs(timeoutMs: Long) {
+        if (!isUnlocked()) return
+        val norm = InactivitySessionGuard.normalizeTimeoutMs(timeoutMs)
+        vault.putString("inactivity_timeout_ms", norm.toString())
+        _state.update { it.copy(inactivityTimeoutMs = norm, statusToast = "Auto-lock set to ${norm / 60_000L} min") }
+        val pin = unlockedSessionPin
+        if (pin.length >= 4) {
+            persistActiveSession(pin, preserveSealedAt = true)
+        }
+    }
+
+    private fun persistActiveSession(pin: String, preserveSealedAt: Boolean = false) {
+        if (pin.length < 4) return
+        val nowWall = wallClockMs()
+        val nowMono = clockMs()
+        val keptSealedWall = inMemorySessionSealedAtWallMs
+        val keptSealedMono = inMemorySessionSealedAtMonoMs
+        val useKept = preserveSealedAt &&
+            keptSealedWall > 0L &&
+            nowWall >= keptSealedWall - InactivitySessionGuard.MAX_CLOCK_ROLLBACK_SKEW_MS &&
+            (nowWall - keptSealedWall) <= InactivitySessionGuard.MAX_ABSOLUTE_SESSION_AGE_MS
+        val sealedWall = if (useKept) keptSealedWall else nowWall
+        val sealedMono = if (useKept && keptSealedMono > 0L) keptSealedMono else nowMono
+        inMemorySessionSealedAtWallMs = sealedWall
+        inMemorySessionSealedAtMonoMs = sealedMono
+        inMemorySessionLastWallMs = nowWall
+        inMemorySessionLastMonoMs = nowMono
+        val payload = JSONObject()
+            .put("v", 1)
+            .put("pin", pin)
+            .put("sealedAtWallMs", sealedWall)
+            .put("sealedAtMonoMs", sealedMono)
+            .put("lastWallMs", nowWall)
+            .put("lastMonoMs", nowMono)
+            .toString()
+        vault.putSealedSecret(SESSION_ENVELOPE_KEY, payload)
+    }
+
+    private fun clearPersistedSession() {
+        inMemorySessionSealedAtWallMs = 0L
+        inMemorySessionSealedAtMonoMs = 0L
+        inMemorySessionLastWallMs = 0L
+        inMemorySessionLastMonoMs = 0L
+        vault.remove(SESSION_ENVELOPE_KEY)
+        vault.remove("session_unlock_pin")
+        vault.remove("session_last_active_wall_ms")
+        vault.remove("session_last_active_mono_ms")
+    }
+
+    fun recordUserActivity() {
+        if (!isUnlocked() || !_state.value.hasPinsConfigured) return
+        val nowWall = wallClockMs()
+        val nowMono = clockMs()
+        val sealedWall = inMemorySessionSealedAtWallMs
+        val sealedMono = inMemorySessionSealedAtMonoMs
+        val prevWall = inMemorySessionLastWallMs
+        val prevMono = inMemorySessionLastMonoMs
+        if (!InactivitySessionGuard.isEnvelopeWithinWindow(
+                sealedAtWallMs = sealedWall,
+                sealedAtMonoMs = sealedMono,
+                lastWallMs = prevWall,
+                lastMonoMs = prevMono,
+                nowWallMs = nowWall,
+                nowMonoMs = nowMono,
+                timeoutMs = _state.value.inactivityTimeoutMs
+            )
+        ) {
+            lockScreen()
+            return
+        }
+        if (prevWall > 0L && nowWall >= prevWall && (nowWall - prevWall) < 10_000L) return
+        if (nowWall >= prevWall) {
+            inMemorySessionLastWallMs = nowWall
+            inMemorySessionLastMonoMs = nowMono
+            val pin = unlockedSessionPin
+            if (pin.length >= 4) {
+                persistActiveSession(pin, preserveSealedAt = true)
+            }
+        }
+    }
+
+    fun checkInactivityAutoLock() {
+        if (!_state.value.hasPinsConfigured || _state.value.vaultMode != VaultMode.UNLOCKED) return
+        if (!InactivitySessionGuard.isEnvelopeWithinWindow(
+                sealedAtWallMs = inMemorySessionSealedAtWallMs,
+                sealedAtMonoMs = inMemorySessionSealedAtMonoMs,
+                lastWallMs = inMemorySessionLastWallMs,
+                lastMonoMs = inMemorySessionLastMonoMs,
+                nowWallMs = wallClockMs(),
+                nowMonoMs = clockMs(),
+                timeoutMs = _state.value.inactivityTimeoutMs
+            )
+        ) {
+            lockScreen()
+        }
     }
 
     fun toggleEasyView() {
@@ -1127,8 +1341,11 @@ class SionHorizonController(
             vault.putBoolean("guardian_synced", hasGuardian)
             synchronized(unlockLock) {
                 clearLockoutStateLocked()
+                authGeneration += 1
+                pendingAutoUnlockPin = ""
                 unlockedSessionPin = ""
             }
+            clearPersistedSession()
             vault.putBooleanSync(VAULT_LOCKED_KEY, true)
         }
         val dName = decoded.optString("name", "").take(40)
@@ -1408,6 +1625,10 @@ class SionHorizonController(
             "mutes_updated_at",
             "scoped_follow_attestations",
             "author_gate_lists_json",
+            SESSION_ENVELOPE_KEY,
+            "session_unlock_pin",
+            "session_last_active_wall_ms",
+            "session_last_active_mono_ms",
         )) {
             vault.remove(k)
         }
@@ -1422,9 +1643,12 @@ class SionHorizonController(
         synchronized(unlockLock) {
             vaultImportJob?.cancel()
             vaultImportJob = null
+            authGeneration += 1
+            pendingAutoUnlockPin = ""
             unlockedSessionPin = ""
             ownMarmotKpPublished = false
         }
+        clearPersistedSession()
         synchronized(marmotDmRooms) { marmotDmRooms.clear() }
         synchronized(handledWelcomeIds) { handledWelcomeIds.clear() }
         synchronized(peerKeyPackages) { peerKeyPackages.clear() }
@@ -4056,7 +4280,12 @@ class SionHorizonController(
             vault.putBoolean(HAS_DURESS_PIN_KEY, cleanDuress.isNotEmpty())
             vault.remove(PENDING_SECRET_HEX_KEY)
             vault.putBooleanSync(VAULT_LOCKED_KEY, false)
-            unlockedSessionPin = cleanPrimary
+            synchronized(unlockLock) {
+                authGeneration += 1
+                pendingAutoUnlockPin = ""
+                unlockedSessionPin = cleanPrimary
+            }
+            persistActiveSession(cleanPrimary, preserveSealedAt = false)
             val msg = if (cleanDuress.isNotEmpty()) {
                 "✓ Account Lock + Extra Privacy PIN saved!"
             } else {
@@ -4084,7 +4313,13 @@ class SionHorizonController(
     }
 
     fun lockScreen() {
-        unlockedSessionPin = ""
+        synchronized(unlockLock) {
+            authGeneration += 1
+            pendingAutoUnlockPin = ""
+            unlockedSessionPin = ""
+            vaultImportJob?.cancel()
+        }
+        clearPersistedSession()
         if (!_state.value.hasPinsConfigured) {
             _state.update { it.copy(errorBanner = "Set your Account PIN before locking.") }
             return
@@ -4092,7 +4327,6 @@ class SionHorizonController(
         vault.putBooleanSync(VAULT_LOCKED_KEY, true)
         val snap = vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY)
         synchronized(unlockLock) {
-            vaultImportJob?.cancel()
             vaultImportJob = if (!snap.isNullOrBlank()) {
                 ioScope.launch(ioDispatcher) {
                     engineRepo.importVaultSnapshot(snap).onFailure {
@@ -4115,6 +4349,7 @@ class SionHorizonController(
         if (_state.value.vaultMode == VaultMode.DECOY_READ_ONLY) return
         val cleanPin = pin.trim()
         val pendingImport: Job?
+        var manualGen = 0
         val preCheckError: String? = synchronized(unlockLock) {
             val nowWall = wallClockMs()
             val nowMono = clockMs()
@@ -4153,6 +4388,9 @@ class SionHorizonController(
                 return@synchronized "Vault not provisioned — cannot unlock."
             }
             unlockInFlight = true
+            authGeneration += 1
+            manualGen = authGeneration
+            pendingAutoUnlockPin = ""
             pendingImport = vaultImportJob
             null
         }
@@ -4164,6 +4402,7 @@ class SionHorizonController(
             try {
                 // Ensure cold-start or lockScreen() sealed vault snapshot finished importing before Argon2id check.
                 pendingImport?.join()
+                if (synchronized(unlockLock) { authGeneration != manualGen }) return@launch
                 var res = engineRepo.unlockWithPinFull(cleanPin, null)
                 if (res.isFailure && res.exceptionOrNull()?.message?.contains("not provisioned", ignoreCase = true) == true) {
                     val sealedSnap = vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY)
@@ -4172,6 +4411,7 @@ class SionHorizonController(
                     }
                 }
                 res.onSuccess { (mode, revokeTok) ->
+                    if (synchronized(unlockLock) { authGeneration != manualGen }) return@onSuccess
                     synchronized(unlockLock) {
                         clearLockoutStateLocked()
                     }
@@ -4190,7 +4430,11 @@ class SionHorizonController(
                             triggerAtomicDuressWipe()
                         }
                         "PRIMARY_CITIZEN" -> {
-                            unlockedSessionPin = cleanPin
+                            synchronized(unlockLock) {
+                                if (authGeneration != manualGen) return@onSuccess
+                                unlockedSessionPin = cleanPin
+                            }
+                            persistActiveSession(cleanPin, preserveSealedAt = false)
                             vault.putBooleanSync(VAULT_LOCKED_KEY, false)
                             _state.update { it.copy(vaultMode = VaultMode.UNLOCKED, errorBanner = null) }
                             syncAssignedHandleFromGuardian()
@@ -4232,9 +4476,12 @@ class SionHorizonController(
         synchronized(unlockLock) {
             vaultImportJob?.cancel()
             vaultImportJob = null
+            authGeneration += 1
+            pendingAutoUnlockPin = ""
             unlockedSessionPin = ""
             ownMarmotKpPublished = false
         }
+        clearPersistedSession()
         synchronized(marmotDmRooms) { marmotDmRooms.clear() }
         synchronized(handledWelcomeIds) { handledWelcomeIds.clear() }
         synchronized(peerKeyPackages) { peerKeyPackages.clear() }

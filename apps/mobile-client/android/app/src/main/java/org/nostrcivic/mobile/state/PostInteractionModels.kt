@@ -304,3 +304,77 @@ fun slugifyListId(name: String): String {
     val slug = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(40)
     return "sion-list:${slug.ifEmpty { "list" }}"
 }
+
+enum class HorizonThemePalette(val id: String, val label: String) {
+    HORIZON("horizon", "Horizon"),
+    SKYLINE("skyline", "Skyline"),
+    AMETHYST("amethyst", "Amethyst");
+
+    companion object {
+        fun fromId(raw: String?): HorizonThemePalette =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: HORIZON
+    }
+}
+
+enum class HorizonColorSchemeMode(val id: String, val label: String) {
+    SYSTEM("system", "System"),
+    LIGHT("light", "Light"),
+    DARK("dark", "Dark");
+
+    companion object {
+        fun fromId(raw: String?): HorizonColorSchemeMode =
+            entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: SYSTEM
+    }
+}
+
+object InactivitySessionGuard {
+    const val DEFAULT_TIMEOUT_MS: Long = 900_000L // 15 minutes
+    const val MAX_CLOCK_ROLLBACK_SKEW_MS: Long = 60_000L
+    const val MAX_ABSOLUTE_SESSION_AGE_MS: Long = 86_400_000L // 24 hours
+    val ALLOWED_TIMEOUTS_MS: List<Long> = listOf(300_000L, 900_000L, 1_800_000L, 3_600_000L)
+
+    fun normalizeTimeoutMs(rawMs: Long): Long =
+        if (rawMs in ALLOWED_TIMEOUTS_MS) rawMs else DEFAULT_TIMEOUT_MS
+
+    /**
+     * Fail-closed inactivity window check.
+     * Rejects missing timestamps, backward clock jumps (>60s), wall elapsed > timeout,
+     * and monotonic elapsed > timeout (when same boot).
+     */
+    fun isWithinWindow(
+        lastWallMs: Long,
+        lastMonoMs: Long,
+        nowWallMs: Long,
+        nowMonoMs: Long,
+        timeoutMs: Long
+    ): Boolean {
+        val norm = normalizeTimeoutMs(timeoutMs)
+        if (lastWallMs <= 0L || nowWallMs <= 0L) return false
+        if (nowWallMs < lastWallMs - MAX_CLOCK_ROLLBACK_SKEW_MS) return false
+        if (nowWallMs - lastWallMs > norm) return false
+        if (lastMonoMs > 0L && nowMonoMs >= lastMonoMs && (nowMonoMs - lastMonoMs) > norm) return false
+        return true
+    }
+
+    /**
+     * Fail-closed envelope validator enforcing BOTH the inactivity timeout AND a hard 24h absolute
+     * session age cap on the sealed envelope creation timestamps.
+     */
+    fun isEnvelopeWithinWindow(
+        sealedAtWallMs: Long,
+        sealedAtMonoMs: Long,
+        lastWallMs: Long,
+        lastMonoMs: Long,
+        nowWallMs: Long,
+        nowMonoMs: Long,
+        timeoutMs: Long
+    ): Boolean {
+        if (sealedAtWallMs <= 0L || nowWallMs <= 0L) return false
+        if (nowWallMs < sealedAtWallMs - MAX_CLOCK_ROLLBACK_SKEW_MS) return false
+        if (nowWallMs - sealedAtWallMs > MAX_ABSOLUTE_SESSION_AGE_MS) return false
+        if (sealedAtMonoMs > 0L && nowMonoMs >= sealedAtMonoMs && (nowMonoMs - sealedAtMonoMs) > MAX_ABSOLUTE_SESSION_AGE_MS) {
+            return false
+        }
+        return isWithinWindow(lastWallMs, lastMonoMs, nowWallMs, nowMonoMs, timeoutMs)
+    }
+}

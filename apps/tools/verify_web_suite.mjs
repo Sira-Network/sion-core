@@ -1089,11 +1089,50 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=55'), "index.html must bump app.js?v=55");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=55'), "index.html must bump styles.css?v=55");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v55";'), "sw.js must bump CACHE_NAME to sion-web-v55");
-  assert.ok(swSrc.includes('"/app.js?v=55"') && swSrc.includes('"/styles.css?v=55"') && !swSrc.includes("?v=54"), "sw.js PRECACHE_ROUTES must use ?v=55");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=55"') && pwaHtmlSrc.includes('href="/styles.css?v=55"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=56'), "index.html must bump app.js?v=56");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=56'), "index.html must bump styles.css?v=56");
+  assert.ok(pwaHtmlSrc.includes('theme_boot.js?v=56'), "index.html must load theme_boot.js?v=56");
+  assert.ok(pwaHtmlSrc.includes('<meta name="color-scheme" content="light dark" />'), "index.html must declare color-scheme meta");
+  assert.ok(pwaHtmlSrc.includes('id="reply-composer-dialog"'), "index.html must include X.com-style reply modal");
+  assert.ok(pwaHtmlSrc.includes('id="rail-profile"'), "index.html must include Profile in left rail");
+  assert.ok(pwaHtmlSrc.includes('data-palette-opt="skyline"') && pwaHtmlSrc.includes('data-palette-opt="amethyst"'), "index.html must include Skyline and Amethyst palettes without brand names");
+  assert.ok(!pwaHtmlSrc.toLowerCase().includes("mastodon.social"), "UI must not expose original theme brand names");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v56";'), "sw.js must bump CACHE_NAME to sion-web-v56");
+  assert.ok(swSrc.includes('"/app.js?v=56"') && swSrc.includes('"/styles.css?v=56"') && swSrc.includes('"/theme_boot.js?v=56"') && swSrc.includes('"/session_lock.js?v=56"') && !swSrc.includes("?v=55"), "sw.js PRECACHE_ROUTES must use ?v=56");
+
+  // Sidecar freshness guard: recursively fail if any .br / .gz / .zst is older than its source file
+  const pubDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "../web-pwa-nsite/public");
+  const stylesV56Src = fs.readFileSync(path.join(pubDir, "styles.css"), "utf8");
+  assert.ok(stylesV56Src.includes('data-theme-palette="skyline"') && stylesV56Src.includes('data-theme-palette="amethyst"'), "styles.css must define Skyline & Amethyst palettes");
+  assert.ok(stylesV56Src.includes(".post-author-btn") && stylesV56Src.includes("appearance: none"), "styles.css must reset button box on .post-author-btn");
+  assert.ok(stylesV56Src.includes(".feed-subtabs .subtab-btn") && stylesV56Src.includes("white-space: nowrap"), "styles.css must prevent feed tab wrapping");
+  function assertFreshSidecars(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        assertFreshSidecars(fullPath);
+        continue;
+      }
+      for (const ext of [".br", ".gz", ".zst"]) {
+        if (!ent.name.endsWith(ext)) continue;
+        const srcName = ent.name.slice(0, -ext.length);
+        const srcPath = path.join(dir, srcName);
+        if (!fs.existsSync(srcPath)) continue;
+        const sideStat = fs.statSync(fullPath);
+        const srcStat = fs.statSync(srcPath);
+        assert.ok(
+          sideStat.mtimeMs + 1000 >= srcStat.mtimeMs,
+          `Stale compressed sidecar detected: ${path.relative(pubDir, fullPath)} is older than ${srcName}`
+        );
+      }
+    }
+  }
+  assertFreshSidecars(pubDir);
+  // R373 regression guards: fail-closed idle timer, lock modal cleanup, and authGeneration race guard
+  assert.ok(appSrc.includes("let authGeneration = 0;") && appSrc.includes("inMemorySessionSealedAtMs"), "app.js must track authGeneration and in-memory sealed session timestamp");
+  assert.ok(appSrc.includes("MAX_ABSOLUTE_SESSION_AGE_MS") && !appSrc.includes("if (rawLast <= 0) return;"), "app.js idle timer must enforce 24h cap and never fail open on missing sessionStorage");
+  assert.ok(appSrc.includes('document.querySelectorAll("dialog[open]")'), "btn-lock-app must close all open dialogs on lock");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=56"') && pwaHtmlSrc.includes('href="/styles.css?v=56"'), "index.html must use root-relative app.js/styles.css paths");
   assert.ok(appSrc.includes('if (!storedPubSpki)'), "unlockWebBiometric must fail closed when passkey_pub_spki_b64 is missing");
   assert.ok((appSrc.match(/"passkey_pub_spki_b64"/g) || []).length >= 5, "passkey_pub_spki_b64 must be saved, checked, and wiped in all cleanup paths");
   const manifestObj = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/manifest.webmanifest"), "utf8"));
@@ -1305,7 +1344,7 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   const stylesSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/styles.css"), "utf8");
   const w15Src = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/unified_wave15.js"), "utf8");
   const aboutSrc = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/about.html"), "utf8");
-  assert.ok(stylesSrc.includes("--bg: #0f1115;") && stylesSrc.includes("--accent: #60a5fa;") && stylesSrc.includes("--accent-2: #2563eb;"), "styles.css must use WCAG AA neutral obsidian/blue palette");
+  assert.ok(stylesSrc.includes("--bg-dark: #0f1115;") && stylesSrc.includes("--accent-dark: #60a5fa;") && stylesSrc.includes("--accent-2-dark: #2563eb;"), "styles.css must use WCAG AA neutral obsidian/blue Horizon palette");
   assert.equal(/radial-gradient\(circle at top center,\s*rgba\(99,\s*102,\s*241/.test(stylesSrc), false, "styles.css must remove old purple radial gradient");
   assert.equal(/#6366f1|#8b5cf6|#4f46e5|#7c3aed/i.test(stylesSrc), false, "styles.css must contain zero stale purple hexes");
   assert.ok(/#app-shell\s*>\s*\.horizon-header[\s\S]*?display:\s*none\s*!important/.test(stylesSrc), "styles.css must scope desktop top header hide to #app-shell so info pages keep header");
@@ -1314,7 +1353,7 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal(/Verified/i.test(aboutSrc.match(/id="verified-download-card"|Direct APK[\s\S]{0,160}/)?.[0] || ""), false, "about.html APK card must drop 'Verified' copy");
   assert.ok(appSrc.includes("post-actions-row"), "app.js must render single 4-action X.com post row");
   assert.equal(/Get Verified Android App/i.test(pwaHtmlSrc), false, "index.html must drop 'Verified' from Get Android App");
-  assert.equal((pwaHtmlSrc.match(/class="dock-btn\b/g) || []).length, 5, "mobile bottom dock must have exactly 5 icons");
+  assert.equal((pwaHtmlSrc.match(/class="dock-btn\b/g) || []).length, 6, "mobile bottom dock must have 6 compact icons (Home, Explore, Civic, Messages, Apps, Profile)");
   assert.ok(appSrc.includes('authRequired.has(nextView) && !isSignedIn()'), "switchView must gate Chat/Civic/Apps behind sign-in");
   assert.ok(appSrc.includes("scheduleRender("), "app.js must coalesce relay feed renders");
   assert.ok(!appSrc.includes('import jsQR from "./vendor/jsqr.js"'), "app.js must lazy-load jsQR");

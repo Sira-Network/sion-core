@@ -171,4 +171,57 @@ const H = (n) => n.toString(16).padStart(64, "0");
   assert.deepEqual(sorted.map((x) => x.id), [H(3), H(1), H(2)]);
 }
 
+// 7. Inactivity session TTL + appearance normalizers (self-attack probes)
+{
+  const {
+    DEFAULT_IDLE_TIMEOUT_MS,
+    isSessionStillValid,
+    normalizeColorScheme,
+    normalizeIdleTimeoutMs,
+    normalizeThemePalette,
+  } = await import("./public/session_lock.js");
+
+  assert.equal(normalizeIdleTimeoutMs(300_000), 300_000);
+  assert.equal(normalizeIdleTimeoutMs(999), DEFAULT_IDLE_TIMEOUT_MS);
+  assert.equal(normalizeColorScheme("dark"), "dark");
+  assert.equal(normalizeColorScheme("light"), "light");
+  assert.equal(normalizeColorScheme("neon-bogus"), "light dark");
+  assert.equal(normalizeThemePalette("skyline"), "skyline");
+  assert.equal(normalizeThemePalette("amethyst"), "amethyst");
+  assert.equal(normalizeThemePalette("bluesky"), "horizon");
+
+  const pk = H(42);
+  const now = 1_800_000_000_000;
+  // Valid inside 15m window
+  assert.equal(
+    isSessionStillValid({ lastActiveMs: now - 60_000, expiresAtMs: now + 840_000, timeoutMs: 900_000, nowMs: now, pubkeyHex: pk, expectedPubkeyHex: pk }),
+    true
+  );
+  // Expired after idle window
+  assert.equal(
+    isSessionStillValid({ lastActiveMs: now - 901_000, expiresAtMs: now + 10_000, timeoutMs: 900_000, nowMs: now, pubkeyHex: pk, expectedPubkeyHex: pk }),
+    false
+  );
+  // Clock rollback > 60s fails closed
+  assert.equal(
+    isSessionStillValid({ lastActiveMs: now + 120_000, expiresAtMs: now + 900_000, timeoutMs: 900_000, nowMs: now, pubkeyHex: pk, expectedPubkeyHex: pk }),
+    false
+  );
+  // Pubkey mismatch fails closed
+  assert.equal(
+    isSessionStillValid({ lastActiveMs: now - 10_000, expiresAtMs: now + 890_000, timeoutMs: 900_000, nowMs: now, pubkeyHex: pk, expectedPubkeyHex: H(43) }),
+    false
+  );
+  // 24h absolute cap enforced via expiresAtMs even if lastActiveMs is fresh
+  assert.equal(
+    isSessionStillValid({ lastActiveMs: now - 1_000, expiresAtMs: now - 1, timeoutMs: 900_000, nowMs: now, pubkeyHex: pk, expectedPubkeyHex: pk }),
+    false
+  );
+  // Zero / missing timestamp fails closed
+  assert.equal(
+    isSessionStillValid({ lastActiveMs: 0, expiresAtMs: now + 900_000, timeoutMs: 900_000, nowMs: now, pubkeyHex: pk, expectedPubkeyHex: pk }),
+    false
+  );
+}
+
 console.log("test_post_features_and_threads.mjs: ALL CHECKS PASSED");

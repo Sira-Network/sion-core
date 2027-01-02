@@ -89,7 +89,9 @@ fun HorizonApp(
     HorizonTheme(
         darkTheme = state.darkTheme,
         easyView = state.easyView,
-        isRtl = isRtl
+        isRtl = isRtl,
+        palette = state.themePalette,
+        colorSchemeMode = state.colorSchemeMode
     ) {
         val hc = LocalHorizonColors.current
 
@@ -278,8 +280,20 @@ fun HorizonApp(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Dark Theme: ${if (state.darkTheme) "ON" else "OFF"}") },
-                                    onClick = { controller.toggleTheme() }
+                                    text = { Text("Appearance: ${state.themePalette.label} · ${state.colorSchemeMode.label}") },
+                                    onClick = {
+                                        val entries = org.nostrcivic.mobile.state.HorizonThemePalette.entries
+                                        val next = entries[(entries.indexOf(state.themePalette) + 1) % entries.size]
+                                        controller.setThemePalette(next)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Look: ${state.colorSchemeMode.label}") },
+                                    onClick = {
+                                        val modes = org.nostrcivic.mobile.state.HorizonColorSchemeMode.entries
+                                        val next = modes[(modes.indexOf(state.colorSchemeMode) + 1) % modes.size]
+                                        controller.setColorSchemeMode(next)
+                                    }
                                 )
                                 DropdownMenuItem(
                                     text = { Text("Aa+ Big Text: ${if (state.easyView) "ON" else "OFF"}") },
@@ -300,10 +314,6 @@ fun HorizonApp(
                                     }
                                 )
                                 if (controller.isSignedIn()) {
-                                    DropdownMenuItem(
-                                        text = { Text("My Profile (Posts, Bookmarks & Lists)") },
-                                        onClick = { menuOpen = false; controller.openProfile(null) }
-                                    )
                                     DropdownMenuItem(
                                         text = { Text("Muted Words & Threads") },
                                         onClick = { menuOpen = false; showMutedWordsDialog = true }
@@ -614,14 +624,23 @@ fun HorizonApp(
                                 Triple(HorizonView.EXPLORE, "Explore", "⌕"),
                                 Triple(HorizonView.CIVIC_FIX, "Civic", "⛨"),
                                 Triple(HorizonView.PRIVATE_CHAT, "Messages", "💬"),
-                                Triple(HorizonView.APPS, "Apps", "⊞")
+                                Triple(HorizonView.APPS, "Apps", "⊞"),
+                                Triple(HorizonView.PROFILE, "Profile", "👤")
                             ).forEach { (dest, label, glyph) ->
                                 val active = state.activeView == dest
                                 Column(
                                     modifier = Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable { controller.setView(dest) }
+                                        .clickable {
+                                            if (dest == HorizonView.PROFILE) {
+                                                if (controller.requireSignedIn("Sign in to view your Profile, Bookmarks & Lists.")) {
+                                                    controller.openProfile(null)
+                                                }
+                                            } else {
+                                                controller.setView(dest)
+                                            }
+                                        }
                                         .padding(vertical = 6.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
@@ -663,6 +682,9 @@ fun HorizonApp(
                         onOpenHelp = { controller.setHelpDialogVisible(true) },
                         onOpenAdvanced = { controller.setAdvancedDialogVisible(true) },
                         onToggleBetaOptIn = controller::toggleBetaOptIn,
+                        onSetColorSchemeMode = controller::setColorSchemeMode,
+                        onSetThemePalette = controller::setThemePalette,
+                        onSetInactivityTimeoutMs = controller::setInactivityTimeoutMs,
                         onLockNow = controller::lockScreen,
                         onSignOut = { controller.signOutLocal(openSignIn = false) },
                         onSwitchAccount = { controller.signOutLocal(openSignIn = true) },

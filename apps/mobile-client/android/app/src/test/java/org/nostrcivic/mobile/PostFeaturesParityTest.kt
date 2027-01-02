@@ -205,4 +205,78 @@ class PostFeaturesParityTest {
         assertEquals("logged_in", parsed.visibilityTag)
         assertEquals(2, parsed.eTags.size)
     }
+
+    @Test
+    fun inactivitySessionGuardAndThemeAllowlistsFailClosed() {
+        assertEquals(
+            org.nostrcivic.mobile.state.HorizonThemePalette.HORIZON,
+            org.nostrcivic.mobile.state.HorizonThemePalette.fromId("bluesky")
+        )
+        assertEquals(
+            org.nostrcivic.mobile.state.HorizonThemePalette.SKYLINE,
+            org.nostrcivic.mobile.state.HorizonThemePalette.fromId("skyline")
+        )
+        assertEquals(
+            org.nostrcivic.mobile.state.HorizonThemePalette.AMETHYST,
+            org.nostrcivic.mobile.state.HorizonThemePalette.fromId("amethyst")
+        )
+        assertEquals(
+            org.nostrcivic.mobile.state.HorizonColorSchemeMode.SYSTEM,
+            org.nostrcivic.mobile.state.HorizonColorSchemeMode.fromId("bogus")
+        )
+        val nowW = 1_800_000_000_000L
+        val nowM = 500_000L
+        // Valid within 15m
+        assertTrue(
+            org.nostrcivic.mobile.state.InactivitySessionGuard.isWithinWindow(
+                lastWallMs = nowW - 60_000L, lastMonoMs = nowM - 60_000L,
+                nowWallMs = nowW, nowMonoMs = nowM, timeoutMs = 900_000L
+            )
+        )
+        // Expired wall clock
+        assertFalse(
+            org.nostrcivic.mobile.state.InactivitySessionGuard.isWithinWindow(
+                lastWallMs = nowW - 901_000L, lastMonoMs = nowM - 60_000L,
+                nowWallMs = nowW, nowMonoMs = nowM, timeoutMs = 900_000L
+            )
+        )
+        // Clock rollback > 60s fails closed
+        assertFalse(
+            org.nostrcivic.mobile.state.InactivitySessionGuard.isWithinWindow(
+                lastWallMs = nowW + 120_000L, lastMonoMs = nowM - 10_000L,
+                nowWallMs = nowW, nowMonoMs = nowM, timeoutMs = 900_000L
+            )
+        )
+        // Expired monotonic clock fails closed
+        assertFalse(
+            org.nostrcivic.mobile.state.InactivitySessionGuard.isWithinWindow(
+                lastWallMs = nowW - 10_000L, lastMonoMs = 1_000L,
+                nowWallMs = nowW, nowMonoMs = 905_000L, timeoutMs = 900_000L
+            )
+        )
+        // Envelope within both idle and 24h absolute cap
+        assertTrue(
+            org.nostrcivic.mobile.state.InactivitySessionGuard.isEnvelopeWithinWindow(
+                sealedAtWallMs = nowW - 3_600_000L, sealedAtMonoMs = nowM - 3_600_000L,
+                lastWallMs = nowW - 60_000L, lastMonoMs = nowM - 60_000L,
+                nowWallMs = nowW, nowMonoMs = nowM, timeoutMs = 900_000L
+            )
+        )
+        // Envelope older than 24h fails closed even with fresh lastWallMs
+        assertFalse(
+            org.nostrcivic.mobile.state.InactivitySessionGuard.isEnvelopeWithinWindow(
+                sealedAtWallMs = nowW - 86_401_000L, sealedAtMonoMs = 0L,
+                lastWallMs = nowW - 1_000L, lastMonoMs = nowM - 1_000L,
+                nowWallMs = nowW, nowMonoMs = nowM, timeoutMs = 900_000L
+            )
+        )
+        // Clock rollback on sealedAtWallMs fails closed
+        assertFalse(
+            org.nostrcivic.mobile.state.InactivitySessionGuard.isEnvelopeWithinWindow(
+                sealedAtWallMs = nowW + 120_000L, sealedAtMonoMs = 0L,
+                lastWallMs = nowW - 1_000L, lastMonoMs = nowM - 1_000L,
+                nowWallMs = nowW, nowMonoMs = nowM, timeoutMs = 900_000L
+            )
+        )
+    }
 }

@@ -661,6 +661,20 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::controller.isInitialized) {
+            controller.checkInactivityAutoLock()
+        }
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (::controller.isInitialized) {
+            controller.recordUserActivity()
+        }
+    }
+
     override fun onStop() {
         if (::irohController.isInitialized) {
             irohController.dispatchAppBackgrounded()

@@ -1,15 +1,20 @@
 package org.nostrcivic.mobile.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -18,6 +23,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -35,7 +41,10 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import org.nostrcivic.mobile.generated.HorizonShapeTokens
+import org.nostrcivic.mobile.state.HorizonColorSchemeMode
+import org.nostrcivic.mobile.state.HorizonThemePalette
 import org.nostrcivic.mobile.state.HorizonUiState
+import org.nostrcivic.mobile.state.InactivitySessionGuard
 import org.nostrcivic.mobile.ui.components.HorizonCard
 import org.nostrcivic.mobile.ui.theme.LocalHorizonColors
 
@@ -50,6 +59,9 @@ fun AccountSafetyDialog(
     onOpenAdvanced: () -> Unit = {},
     onOpenMutedWords: () -> Unit = {},
     onToggleBetaOptIn: () -> Unit = {},
+    onSetColorSchemeMode: (HorizonColorSchemeMode) -> Unit = {},
+    onSetThemePalette: (HorizonThemePalette) -> Unit = {},
+    onSetInactivityTimeoutMs: (Long) -> Unit = {},
     onLockNow: () -> Unit,
     onSignOut: () -> Unit = {},
     onSwitchAccount: () -> Unit = {},
@@ -146,6 +158,81 @@ fun AccountSafetyDialog(
                         colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         modifier = Modifier.weight(1f)
                     ) { Text("Lock Now", color = Color.White) }
+                }
+                Text("Appearance", style = MaterialTheme.typography.labelLarge, color = hc.text, fontWeight = FontWeight.Bold)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HorizonColorSchemeMode.entries.forEach { mode ->
+                        val active = state.colorSchemeMode == mode
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onSetColorSchemeMode(mode) }
+                                .border(1.dp, if (active) hc.accent else hc.border, RoundedCornerShape(8.dp)),
+                            color = if (active) hc.accentSoft else hc.surface2
+                        ) {
+                            Text(
+                                mode.label,
+                                color = if (active) hc.accent else hc.text,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            )
+                        }
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HorizonThemePalette.entries.forEach { pal ->
+                        val active = state.themePalette == pal
+                        val swatchColor = when (pal) {
+                            HorizonThemePalette.HORIZON -> Color(0xFF1D4ED8)
+                            HorizonThemePalette.SKYLINE -> Color(0xFF0085FF)
+                            HorizonThemePalette.AMETHYST -> Color(0xFF6364FF)
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onSetThemePalette(pal) }
+                                .border(1.dp, if (active) hc.accent else hc.border, RoundedCornerShape(8.dp)),
+                            color = if (active) hc.accentSoft else hc.surface2
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(Modifier.size(10.dp).clip(CircleShape).background(swatchColor))
+                                Spacer(Modifier.width(5.dp))
+                                Text(pal.label, style = MaterialTheme.typography.labelSmall, color = hc.text, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            }
+                        }
+                    }
+                }
+                Text("Auto-lock after inactivity", style = MaterialTheme.typography.labelLarge, color = hc.text, fontWeight = FontWeight.Bold)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InactivitySessionGuard.ALLOWED_TIMEOUTS_MS.forEach { ms ->
+                        val active = state.inactivityTimeoutMs == ms
+                        val lbl = if (ms >= 3_600_000L) "1h" else "${ms / 60_000L}m"
+                        Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onSetInactivityTimeoutMs(ms) }
+                                .border(1.dp, if (active) hc.accent else hc.border, RoundedCornerShape(8.dp)),
+                            color = if (active) hc.accentSoft else hc.surface2
+                        ) {
+                            Text(
+                                lbl,
+                                color = if (active) hc.accent else hc.text,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(vertical = 7.dp),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                            )
+                        }
+                    }
                 }
                 Row(
                     modifier = Modifier
