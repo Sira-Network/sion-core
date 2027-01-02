@@ -1085,11 +1085,21 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=46'), "index.html must bump app.js?v=46");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=46'), "index.html must bump styles.css?v=46");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v46";'), "sw.js must bump CACHE_NAME to sion-web-v46");
-  assert.ok(swSrc.includes('"/app.js?v=46"') && swSrc.includes('"/styles.css?v=46"') && !swSrc.includes("?v=45"), "sw.js PRECACHE_ROUTES must use ?v=46");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=46"') && pwaHtmlSrc.includes('href="/styles.css?v=46"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=47'), "index.html must bump app.js?v=47");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=47'), "index.html must bump styles.css?v=47");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v47";'), "sw.js must bump CACHE_NAME to sion-web-v47");
+  assert.ok(swSrc.includes('"/app.js?v=47"') && swSrc.includes('"/styles.css?v=47"') && !swSrc.includes("?v=46"), "sw.js PRECACHE_ROUTES must use ?v=47");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=47"') && pwaHtmlSrc.includes('href="/styles.css?v=47"'), "index.html must use root-relative app.js/styles.css paths");
+  // Wave A security & perf regression guards
+  assert.ok(!appSrc.includes("sha256Hex(enc.encode(p1))"), "app.js must NOT use unsalted SHA-256 for fallback PIN hashing");
+  assert.ok(appSrc.includes("hashFallbackPinPbkdf2") && appSrc.includes("local_sk_vault") && appSrc.includes("persistProfileSafe"), "app.js must encrypt local_sk_vault and use PBKDF2 fallback PIN");
+  assert.ok(appSrc.includes('localStorage.removeItem(OUTBOX_STORAGE_KEY)'), "performLocalSignOut must wipe outbox storage");
+  {
+    const siraSiteJs = fs.readFileSync(path.resolve(__dirname, "../siranetwork-site/public/app.js"), "utf8");
+    const drawBody = siraSiteJs.match(/function drawMeshFrame\(\) \{([\s\S]*?)\n\}/)?.[1] || "";
+    assert.ok(!drawBody.includes("getComputedStyle") && !drawBody.includes("getBoundingClientRect"), "siranetwork-site drawMeshFrame must not force layout/style recalc");
+    assert.ok(siraSiteJs.includes("openPostFromHash"), "siranetwork-site must handle #post-<slug> deep links");
+  }
   // v46 cross-device passkey sync assertions
   assert.ok(!appSrc.includes("No passkey saved in this browser yet."), "app.js must NOT pre-block passkey sign-in on localStorage");
   assert.ok(appSrc.includes("/api/guardian/auth/passkey/login/start") && appSrc.includes("/api/guardian/auth/passkey/login/finish"), "app.js must call Guardian passkey login endpoints");
@@ -1250,6 +1260,9 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   }
   assert.ok(pwaHtmlSrc.includes('autocorrect="off" autocapitalize="none" spellcheck="false"'), "index.html must disable autocorrect on identifier/seed fields");
   const nginxSrc = fs.readFileSync(path.resolve(__dirname, "../../deploy/docker/nginx-web.conf"), "utf8");
+  assert.ok(nginxSrc.includes("real_ip_header CF-Connecting-IP;"), "nginx-web.conf must restore real client IP behind proxy");
+  assert.ok(nginxSrc.includes("location ~* ^/api/guardian/(admin(/|$)|auth/admin-session(/|$))"), "nginx-web.conf must block public Guardian admin routes");
+  assert.ok((nginxSrc.match(/location = \/\.well-known\/nostr\.json/g) || []).length >= 3, "nginx-web.conf must serve NIP-05 on siranetwork.org as well as sionhub.com");
   assert.equal(/location = \/relay[\s\S]{0,400}X-Forwarded-For \$remote_addr/.test(nginxSrc), false, "nginx-web.conf must strip client IPs on /relay");
   assert.ok(nginxSrc.includes("server_name siranetwork.org www.siranetwork.org;"), "nginx-web.conf must route siranetwork.org to Concept A static site");
   const siraHtml = fs.readFileSync(path.resolve(__dirname, "../../apps/siranetwork-site/public/index.html"), "utf8");

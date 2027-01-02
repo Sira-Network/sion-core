@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 // Theme toggle (dark default, persisted locally)
 function applyTheme(dark) {
   document.body.classList.toggle("theme-dark", dark);
+  if (typeof updatePalette === "function") updatePalette();
   const btn = $("btn-theme");
   if (btn) btn.textContent = dark ? "Light" : "Dark";
 }
@@ -34,26 +35,36 @@ const nodes = [];
 const ripples = [];
 const NODE_COUNT = 42;
 
-function getPalette() {
+let cachedPalette = { primary: "#2563eb", accent: "#60a5fa", muted: "#9ca3af" };
+let canvasW = 600;
+let canvasH = 400;
+
+function updatePalette() {
   const cs = getComputedStyle(document.body);
-  return {
+  cachedPalette = {
     primary: (cs.getPropertyValue("--accent-2") || "#2563eb").trim(),
     accent: (cs.getPropertyValue("--accent") || "#60a5fa").trim(),
     muted: (cs.getPropertyValue("--muted") || "#9ca3af").trim(),
   };
 }
 
+function getPalette() {
+  return cachedPalette;
+}
+
 function resizeCanvas() {
   const rect = canvas.parentElement.getBoundingClientRect();
+  canvasW = Math.max(1, rect.width);
+  canvasH = Math.max(1, rect.height);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  canvas.width = Math.max(1, Math.floor(canvasW * dpr));
+  canvas.height = Math.max(1, Math.floor(canvasH * dpr));
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   if (nodes.length === 0) {
     for (let i = 0; i < NODE_COUNT; i++) {
       nodes.push({
-        x: Math.random() * rect.width,
-        y: Math.random() * rect.height,
+        x: Math.random() * canvasW,
+        y: Math.random() * canvasH,
         vx: (Math.random() - 0.5) * 0.45,
         vy: (Math.random() - 0.5) * 0.45,
         r: 2 + Math.random() * 2.5,
@@ -70,9 +81,8 @@ function emitRipple(x, y) {
 }
 
 function drawMeshFrame() {
-  const rect = canvas.parentElement.getBoundingClientRect();
-  const w = rect.width;
-  const h = rect.height;
+  const w = canvasW;
+  const h = canvasH;
   const pal = getPalette();
   ctx.clearRect(0, 0, w, h);
 
@@ -301,7 +311,17 @@ async function hydrateContent() {
     if (Array.isArray(data?.posts)) {
       allPosts = data.posts;
       renderPosts();
+      openPostFromHash();
     }
   } catch {}
 }
+
+function openPostFromHash() {
+  const m = String(window.location.hash || "").match(/^#post-([A-Za-z0-9_-]+)$/);
+  if (!m) return;
+  const target = allPosts.find((p) => String(p.slug || p.id || "") === m[1]);
+  if (target) openPostModal(target);
+}
+window.addEventListener("hashchange", openPostFromHash);
+updatePalette();
 hydrateContent();

@@ -150,7 +150,7 @@ export function solveAltchaSync(ch) {
 }
 
 async function solveViaWorker(ch) {
-  const worker = new Worker(new URL("./altcha_worker.js?v=46", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./altcha_worker.js?v=47", import.meta.url), { type: "module" });
   try {
     return await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Anti-bot check timed out.")), 15_000);

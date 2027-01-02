@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=46";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=46";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=47";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=47";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   SAFE_BLOSSOM_MIMES,
@@ -269,6 +269,40 @@ export function deriveDeterministicPrfSalt(rpId) {
 }
 
 const PIN_VAULT_PBKDF2_ITERS = 210000;
+
+async function hashFallbackPinPbkdf2(pin, existingSaltB64 = "") {
+  const salt = existingSaltB64 ? stdBase64ToBytes(existingSaltB64) : new Uint8Array(16);
+  if (!existingSaltB64) crypto.getRandomValues(salt);
+  const pinBytes = new TextEncoder().encode(String(pin || ""));
+  const baseKey = await crypto.subtle.importKey("raw", pinBytes, "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: PIN_VAULT_PBKDF2_ITERS, hash: "SHA-256" },
+    baseKey,
+    256
+  );
+  return { salt_b64: bytesToStdBase64(salt), hash_b64: bytesToStdBase64(new Uint8Array(bits)) };
+}
+
+function ctEqualStrings(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  if (sa.length !== sb.length || sa.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  return diff === 0;
+}
+
+function persistProfileSafe() {
+  if (loadJsonStorage("vault_snapshot", "")) {
+    saveJsonStorage("profile", {
+      pubkeyHex: profile.pubkeyHex,
+      name: profile.name,
+      handle: profile.handle,
+    });
+  } else {
+    saveJsonStorage("profile", profile);
+  }
+}
 
 async function derivePinVaultAesKey(pin, saltBytes) {
   const pinBytes = new TextEncoder().encode(String(pin || ""));
@@ -2941,7 +2975,9 @@ function mountBrowserUi() {
     const cached = q ? serverSearchCache.get(q) : null;
     if (cached) {
       for (const r of cached.results) {
-        if (!r || !r.id || seen.has(r.id)) continue;
+        if (!r || !/^[0-9a-f]{64}$/i.test(String(r.id || "")) || !/^[0-9a-f]{64}$/i.test(String(r.pubkey || ""))) continue;
+        if (r.sig && !verifyNip01Event(r)) continue;
+        if (seen.has(r.id)) continue;
         seen.add(r.id);
         matched.push({
           id: r.id,
@@ -6374,10 +6410,29 @@ function mountBrowserUi() {
         return false;
       }
     } else {
-      const enc = new TextEncoder();
-      pinVault.primaryHash = sha256Hex(enc.encode(p1));
-      pinVault.duressHash = p2 ? sha256Hex(enc.encode(p2)) : "";
+      const primary = await hashFallbackPinPbkdf2(p1);
+      const duress = p2 ? await hashFallbackPinPbkdf2(p2) : null;
+      pinVault.primarySalt = primary.salt_b64;
+      pinVault.primaryHash = primary.hash_b64;
+      pinVault.duressSalt = duress ? duress.salt_b64 : "";
+      pinVault.duressHash = duress ? duress.hash_b64 : "";
+      pinVault.kdf = "pbkdf2-sha256-210k";
       unlockedSessionPin = p1;
+      // Encrypt secretKeyHex at rest so lock/unlock restores signing key without storing plaintext.
+      const activeFallbackSk = pendingRestoreSecretHex || profile.secretKeyHex || "";
+      if (activeFallbackSk && profile.pubkeyHex) {
+        try {
+          const skEnv = await encryptPinVaultEnvelope(
+            { secret_key_hex: activeFallbackSk },
+            p1,
+            location.hostname,
+            profile.pubkeyHex
+          );
+          saveJsonStorage("local_sk_vault", skEnv);
+          profile.secretKeyHex = "";
+          saveJsonStorage("profile", { pubkeyHex: profile.pubkeyHex, name: profile.name, handle: profile.handle });
+        } catch {}
+      }
       saveJsonStorage("has_duress_pin", Boolean(p2));
       saveJsonStorage("pins", pinVault);
       refreshVaultStatusPills();
@@ -6399,7 +6454,16 @@ function mountBrowserUi() {
 
   $("btn-lock-app")?.addEventListener("click", () => {
     unlockedSessionPin = "";
+    pendingRestoreSecretHex = "";
+    // Only wipe in-memory secretKeyHex when recoverable from local_sk_vault or vault_snapshot.
+    if (loadJsonStorage("local_sk_vault", "") || loadJsonStorage("vault_snapshot", "")) {
+      profile.secretKeyHex = "";
+    }
+    marmotDmRooms.clear();
+    recentSignedEvents.length = 0;
     sessionStorage.removeItem("sion_last_recovery_words");
+    if ($("dm-msg-list")) $("dm-msg-list").textContent = "";
+    if ($("chat-messages-list")) $("chat-messages-list").textContent = "";
     leaveAudioRoom();
     wakeLock.disable().catch(() => null);
     radioBridge.disconnect().catch(() => null);
@@ -6451,6 +6515,15 @@ function mountBrowserUi() {
         }
         if (st.active_npub_xonly_hex) saveJsonStorage("guardian_npub", st.active_npub_xonly_hex);
         unlockedSessionPin = entered;
+        const localSkVault = loadJsonStorage("local_sk_vault", "");
+        if (localSkVault && !profile.secretKeyHex && profile.pubkeyHex) {
+          try {
+            const skPayload = await decryptPinVaultEnvelope(localSkVault, entered, location.hostname, profile.pubkeyHex);
+            if (skPayload?.secret_key_hex && getPublicKeyHex(skPayload.secret_key_hex).toLowerCase() === profile.pubkeyHex.toLowerCase()) {
+              profile.secretKeyHex = skPayload.secret_key_hex;
+            }
+          } catch {}
+        }
         if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
         if ($("decoy-shell")) $("decoy-shell").hidden = true;
         $("app-shell").hidden = false;
@@ -6469,27 +6542,76 @@ function mountBrowserUi() {
       showToast("Security engine still loading — please retry unlock shortly.");
       return "ERROR";
     }
-    const h = sha256Hex(new TextEncoder().encode(entered));
-    if (pinVault.duressHash && h === pinVault.duressHash) {
-      triggerDuressCleanup();
-      if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
-      if ($("app-shell")) $("app-shell").hidden = true;
-      if ($("decoy-shell")) $("decoy-shell").hidden = false;
-      if ($("unlock-pin-input")) $("unlock-pin-input").value = "";
-      if ($("normal-unlock-pin")) $("normal-unlock-pin").value = "";
-      if ($("decoy-error")) $("decoy-error").hidden = true;
-      if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
-      return "DECOY";
+    if (pinVault.duressHash && pinVault.duressSalt) {
+      const dh = await hashFallbackPinPbkdf2(entered, pinVault.duressSalt);
+      if (ctEqualStrings(dh.hash_b64, pinVault.duressHash)) {
+        triggerDuressCleanup();
+        if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+        if ($("app-shell")) $("app-shell").hidden = true;
+        if ($("decoy-shell")) $("decoy-shell").hidden = false;
+        if ($("unlock-pin-input")) $("unlock-pin-input").value = "";
+        if ($("normal-unlock-pin")) $("normal-unlock-pin").value = "";
+        if ($("decoy-error")) $("decoy-error").hidden = true;
+        if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
+        return "DECOY";
+      }
     }
-    if (pinVault.primaryHash && h === pinVault.primaryHash) {
-      if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
-      if ($("decoy-shell")) $("decoy-shell").hidden = true;
-      $("app-shell").hidden = false;
-      if ($("decoy-error")) $("decoy-error").hidden = true;
-      if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
-      if (!relay.ws && !relay.wiped) relay.connect();
-      resumeDeepLinkAfterUnlock();
-      return "PRIMARY";
+    if (pinVault.duressHash && !pinVault.duressSalt) {
+      const legacyDh = sha256Hex(new TextEncoder().encode(entered));
+      if (ctEqualStrings(legacyDh, pinVault.duressHash)) {
+        triggerDuressCleanup();
+        if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+        if ($("app-shell")) $("app-shell").hidden = true;
+        if ($("decoy-shell")) $("decoy-shell").hidden = false;
+        if ($("unlock-pin-input")) $("unlock-pin-input").value = "";
+        if ($("normal-unlock-pin")) $("normal-unlock-pin").value = "";
+        if ($("decoy-error")) $("decoy-error").hidden = true;
+        if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
+        return "DECOY";
+      }
+    }
+    if (pinVault.primaryHash && !pinVault.primarySalt) {
+      const legacyPh = sha256Hex(new TextEncoder().encode(entered));
+      if (ctEqualStrings(legacyPh, pinVault.primaryHash)) {
+        // Opportunistically upgrade legacy unsalted hash to PBKDF2-SHA256 (210k) on verified unlock.
+        const upgraded = await hashFallbackPinPbkdf2(entered);
+        pinVault.primarySalt = upgraded.salt_b64;
+        pinVault.primaryHash = upgraded.hash_b64;
+        pinVault.kdf = "pbkdf2-sha256-210k";
+        saveJsonStorage("pins", pinVault);
+        unlockedSessionPin = entered;
+        if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+        if ($("decoy-shell")) $("decoy-shell").hidden = true;
+        $("app-shell").hidden = false;
+        if ($("decoy-error")) $("decoy-error").hidden = true;
+        if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
+        if (!relay.ws && !relay.wiped) relay.connect();
+        resumeDeepLinkAfterUnlock();
+        return "PRIMARY";
+      }
+    }
+    if (pinVault.primaryHash && pinVault.primarySalt) {
+      const ph = await hashFallbackPinPbkdf2(entered, pinVault.primarySalt);
+      if (ctEqualStrings(ph.hash_b64, pinVault.primaryHash)) {
+        unlockedSessionPin = entered;
+        const localSkVault = loadJsonStorage("local_sk_vault", "");
+        if (localSkVault && !profile.secretKeyHex && profile.pubkeyHex) {
+          try {
+            const skPayload = await decryptPinVaultEnvelope(localSkVault, entered, location.hostname, profile.pubkeyHex);
+            if (skPayload?.secret_key_hex && getPublicKeyHex(skPayload.secret_key_hex).toLowerCase() === profile.pubkeyHex.toLowerCase()) {
+              profile.secretKeyHex = skPayload.secret_key_hex;
+            }
+          } catch {}
+        }
+        if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
+        if ($("decoy-shell")) $("decoy-shell").hidden = true;
+        $("app-shell").hidden = false;
+        if ($("decoy-error")) $("decoy-error").hidden = true;
+        if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
+        if (!relay.ws && !relay.wiped) relay.connect();
+        resumeDeepLinkAfterUnlock();
+        return "PRIMARY";
+      }
     }
     return "ERROR";
   }
@@ -7248,6 +7370,15 @@ function mountBrowserUi() {
     if (typeof handledWelcomes !== "undefined" && handledWelcomes.clear) handledWelcomes.clear();
     if (typeof renderPendingChatInvites === "function") renderPendingChatInvites();
     if (typeof recentSignedEvents !== "undefined" && Array.isArray(recentSignedEvents)) recentSignedEvents.length = 0;
+    if (typeof serverSearchCache !== "undefined" && serverSearchCache.clear) serverSearchCache.clear();
+    if (typeof authorProfiles !== "undefined" && authorProfiles.clear) authorProfiles.clear();
+    if (typeof seenEventIds !== "undefined" && seenEventIds.clear) seenEventIds.clear();
+    if (typeof marmotDmRooms !== "undefined" && marmotDmRooms.clear) marmotDmRooms.clear();
+    if (typeof pendingPostActions !== "undefined" && pendingPostActions.clear) pendingPostActions.clear();
+    if (typeof pendingDeletions !== "undefined" && pendingDeletions.clear) pendingDeletions.clear();
+    if (typeof localQuarantinedPreviews !== "undefined" && localQuarantinedPreviews.clear) localQuarantinedPreviews.clear();
+    if (typeof onlineChatPeers !== "undefined" && onlineChatPeers.clear) onlineChatPeers.clear();
+    if (typeof seenSentFrameSigs !== "undefined" && seenSentFrameSigs.clear) seenSentFrameSigs.clear();
     cachedIceServers = [];
     if (relay) {
       relay.wiped = true;
@@ -7261,7 +7392,8 @@ function mountBrowserUi() {
       "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
       "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault", "passkey_mode",
       "guardian_npub", "guardian_enrolled", "vault_snapshot",
-      "onboarding_v2_done", "nip46_bunker", "use_nip07", "handled_welcomes",
+      "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07", "handled_welcomes",
+      "private_follows_updated_at", "beta_opt_in", "local_sk_vault",
       "liked", "reposted", "repostEventIds", "myReactionEventIds", "node_limits", "alert_prefs", "pollVotes", "credits", "contrib", "p2p_code", "prefs",
     ]) {
       localStorage.removeItem(STORAGE_PREFIX + k);
@@ -7641,17 +7773,22 @@ function mountBrowserUi() {
   }
 
   function performLocalSignOut({ openSignIn = false } = {}) {
-    // Safe local sign-out: clears browser session state ONLY; NEVER revokes Guardian Share #2!
+    // Safe local sign-out: clears ALL browser session & account state ONLY; NEVER revokes Guardian Share #2!
     for (const k of [
-      "profile", "following", "replies", "pins", "dedup_index",
+      "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
       "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault", "passkey_mode",
-      "guardian_npub", "guardian_enrolled", "vault_snapshot",
+      "guardian_npub", "guardian_enrolled", "vault_snapshot", "local_sk_vault",
       "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07",
       "backup_words_confirmed", "has_duress_pin",
       "handled_welcomes", "private_follows_updated_at", "beta_opt_in",
+      "liked", "reposted", "repostEventIds", "myReactionEventIds",
+      "pollVotes", "credits", "contrib", "p2p_code",
     ]) {
       localStorage.removeItem(STORAGE_PREFIX + k);
     }
+    localStorage.removeItem(OUTBOX_STORAGE_KEY);
+    localStorage.removeItem("sion_age_tier_v1");
+    localStorage.removeItem("sion_sira_node_roles_v1");
     sessionStorage.removeItem("sion_last_recovery_words");
     unlockedSessionPin = "";
     pendingRestoreSecretHex = "";
@@ -7659,9 +7796,29 @@ function mountBrowserUi() {
     guardianEnrolled = false;
     privateFollowsUpdatedAt = 0;
     betaOptIn = false;
+    if (Array.isArray(socialPosts)) socialPosts.length = 0;
+    if (Array.isArray(stories)) stories.length = 0;
+    if (Array.isArray(civicIssues)) civicIssues.length = 0;
+    if (chatRooms?.clear) chatRooms.clear();
+    if (chatMessages?.clear) chatMessages.clear();
+    if (Array.isArray(dmMessages)) dmMessages.length = 0;
+    else if (dmMessages?.clear) dmMessages.clear();
+    if (Array.isArray(pendingWelcomes)) pendingWelcomes.length = 0;
+    if (handledWelcomes?.clear) handledWelcomes.clear();
+    if (typeof authorProfiles !== "undefined" && authorProfiles.clear) authorProfiles.clear();
+    if (typeof serverSearchCache !== "undefined" && serverSearchCache.clear) serverSearchCache.clear();
+    if (typeof seenEventIds !== "undefined" && seenEventIds.clear) seenEventIds.clear();
+    if (typeof pendingPostActions !== "undefined" && pendingPostActions.clear) pendingPostActions.clear();
+    if (typeof pendingDeletions !== "undefined" && pendingDeletions.clear) pendingDeletions.clear();
+    if (typeof localQuarantinedPreviews !== "undefined" && localQuarantinedPreviews.clear) localQuarantinedPreviews.clear();
+    if (typeof onlineChatPeers !== "undefined" && onlineChatPeers.clear) onlineChatPeers.clear();
+    if (typeof seenSentFrameSigs !== "undefined" && seenSentFrameSigs.clear) seenSentFrameSigs.clear();
     marmotDmRooms.clear();
     recentSignedEvents.length = 0;
+    if (typeof opfsStore?.wipeAll === "function") opfsStore.wipeAll().catch(() => null);
     if ($("toggle-beta-optin")) $("toggle-beta-optin").checked = false;
+    if ($("dm-msg-list")) $("dm-msg-list").textContent = "";
+    if ($("chat-messages-list")) $("chat-messages-list").textContent = "";
     wipeBioKeyDb();
     const guestSk = generateSecretKeyHex();
     profile = {
@@ -7672,13 +7829,16 @@ function mountBrowserUi() {
     };
     saveJsonStorage("profile", profile);
     pinVault.primaryHash = "";
+    pinVault.primarySalt = "";
     pinVault.duressHash = "";
+    pinVault.duressSalt = "";
     if ($("sion-lock-shell")) $("sion-lock-shell").hidden = true;
     if ($("decoy-shell")) $("decoy-shell").hidden = true;
     $("app-shell").hidden = false;
     updateHeaderAvatar();
     refreshVaultStatusPills();
     updateGuardianBadge();
+    if (typeof scheduleRender === "function") scheduleRender();
     $("signout-dialog")?.close?.();
     if (openSignIn) {
       requireSignedIn("Signed out safely. Sign in or create another account.");
@@ -8027,8 +8187,18 @@ function mountBrowserUi() {
         name: payload.name || fallbackMeta.display_name || "Member",
         handle: payload.handle || fallbackMeta.handle || "@member",
       };
-      saveJsonStorage("profile", profile);
+      // Encrypt secret_key_hex at rest with Account PIN; never persist plaintext secretKeyHex once vaulted.
+      try {
+        const localSkEnv = await encryptPinVaultEnvelope(
+          { secret_key_hex: payload.secret_key_hex },
+          pinForUnlock,
+          location.hostname,
+          derivedNpub
+        );
+        saveJsonStorage("local_sk_vault", localSkEnv);
+      } catch {}
       saveJsonStorage("vault_snapshot", payload.snapshot_json);
+      persistProfileSafe();
       if (payload.guardian_npub) {
         saveJsonStorage("guardian_npub", payload.guardian_npub);
       }
