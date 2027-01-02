@@ -92,8 +92,10 @@ object QrPairingCodec {
         return buf.joinToString("") { "%02x".format(it) }
     }
 
-    fun sha256Hex(utf8Text: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(utf8Text.toByteArray(Charsets.UTF_8))
+    fun sha256Hex(utf8Text: String): String = sha256Hex(utf8Text.toByteArray(Charsets.UTF_8))
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
     }
 
@@ -107,29 +109,52 @@ object QrPairingCodec {
     /**
      * Encrypts pairing payload JSON as `Base64(12-byte IV || AES-256-GCM ciphertext+tag)`,
      * matching Web PWA `encryptQrPairingPayload()` byte-for-byte.
+     * When `aad` is provided, binds ciphertext cryptographically to the pairing session ID.
      */
-    fun encryptPairingPayload(plaintextJson: String, keyBytes32: ByteArray): String {
+    fun encryptPairingPayload(plaintextJson: String, keyBytes32: ByteArray, aad: String? = null): String {
         require(keyBytes32.size == 32) { "Key must be 32 bytes" }
         val iv = ByteArray(12)
         rng.nextBytes(iv)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes32, "AES"), GCMParameterSpec(128, iv))
+        if (aad != null) {
+            cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+        }
         val ct = cipher.doFinal(plaintextJson.toByteArray(Charsets.UTF_8))
         val out = ByteArray(iv.size + ct.size)
         System.arraycopy(iv, 0, out, 0, iv.size)
         System.arraycopy(ct, 0, out, iv.size, ct.size)
-        return Base64.encodeToString(out, Base64.NO_WRAP)
+        return java.util.Base64.getEncoder().encodeToString(out)
     }
 
-    fun decryptPairingPayload(ciphertextB64: String, keyBytes32: ByteArray): String {
+    fun decryptPairingPayload(
+        ciphertextB64: String,
+        keyBytes32: ByteArray,
+        aad: String? = null,
+        allowLegacyNoAad: Boolean = true
+    ): String {
         require(keyBytes32.size == 32) { "Key must be 32 bytes" }
-        val raw = Base64.decode(ciphertextB64, Base64.DEFAULT)
+        val raw = java.util.Base64.getMimeDecoder().decode(ciphertextB64)
         require(raw.size > 28) { "Pairing ciphertext too short" }
         val iv = raw.copyOfRange(0, 12)
         val ct = raw.copyOfRange(12, raw.size)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes32, "AES"), GCMParameterSpec(128, iv))
-        return String(cipher.doFinal(ct), Charsets.UTF_8)
+        fun openWith(optAad: String?): String {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes32, "AES"), GCMParameterSpec(128, iv))
+            if (optAad != null) {
+                cipher.updateAAD(optAad.toByteArray(Charsets.UTF_8))
+            }
+            return String(cipher.doFinal(ct), Charsets.UTF_8)
+        }
+        return if (aad != null) {
+            try {
+                openWith(aad)
+            } catch (e: javax.crypto.AEADBadTagException) {
+                if (allowLegacyNoAad) openWith(null) else throw e
+            }
+        } else {
+            openWith(null)
+        }
     }
 
     /**

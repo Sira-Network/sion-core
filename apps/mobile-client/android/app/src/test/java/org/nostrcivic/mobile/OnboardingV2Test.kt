@@ -377,4 +377,47 @@ class OnboardingV2Test {
         }
         assertTrue(badMax)
     }
+
+    @Test
+    fun waveCPairingAadAndHostilePasskeyJsonEscaping() {
+        val key = ByteArray(32) { (it + 1).toByte() }
+        val payload = """{"handle":"@asha","name":"Asha"}"""
+        val ctBound = org.nostrcivic.mobile.security.QrPairingCodec.encryptPairingPayload(
+            payload, key, aad = "SION-QR-PAIR-V1|0123456789abcdef"
+        )
+        assertEquals(
+            payload,
+            org.nostrcivic.mobile.security.QrPairingCodec.decryptPairingPayload(
+                ctBound, key, aad = "SION-QR-PAIR-V1|0123456789abcdef", allowLegacyNoAad = false
+            )
+        )
+        var wrongAadRejected = false
+        try {
+            org.nostrcivic.mobile.security.QrPairingCodec.decryptPairingPayload(
+                ctBound, key, aad = "SION-QR-PAIR-V1|fedcba9876543210", allowLegacyNoAad = false
+            )
+        } catch (_: javax.crypto.AEADBadTagException) {
+            wrongAadRejected = true
+        }
+        assertTrue(wrongAadRejected)
+
+        val ctLegacy = org.nostrcivic.mobile.security.QrPairingCodec.encryptPairingPayload(payload, key, aad = null)
+        assertEquals(
+            payload,
+            org.nostrcivic.mobile.security.QrPairingCodec.decryptPairingPayload(
+                ctLegacy, key, aad = "SION-QR-PAIR-V1|0123456789abcdef", allowLegacyNoAad = true
+            )
+        )
+
+        val hostileJson = OnboardingV2Helpers.buildPasskeyCreateJson(
+            rpId = "sionhub.com",
+            handle = "bad\"name\\here",
+            displayName = "Asha\n\"Admin\"\\test",
+            challengeB64Url = "abc",
+            userIdB64Url = "xyz"
+        )
+        val parsed = JSONObject(hostileJson)
+        assertEquals("sionhub.com", parsed.getJSONObject("rp").getString("id"))
+        assertEquals("Asha\n\"Admin\"\\test", parsed.getJSONObject("user").getString("displayName"))
+    }
 }

@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=47";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=47";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=48";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=48";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   SAFE_BLOSSOM_MIMES,
@@ -2416,6 +2416,8 @@ function mountBrowserUi() {
           frameHost.textContent = "";
           const iframe = document.createElement("iframe");
           iframe.className = "post-pdf-iframe";
+          iframe.setAttribute("sandbox", "");
+          iframe.setAttribute("referrerpolicy", "no-referrer");
           iframe.src = `${url}#toolbar=1&navpanes=0`;
           iframe.title = `PDF preview: ${fname}`;
           iframe.loading = "lazy";
@@ -3731,6 +3733,7 @@ function mountBrowserUi() {
         isAiGenerated: (ev.tags || []).some((tg) => tg[0] === "sgi" && tg[1] === "ai-generated"),
       };
       socialPosts.unshift(post);
+      if (socialPosts.length > 500) socialPosts.length = 500;
       if (duressWiped) return;
       if (pendingPostActions.has(ev.id)) {
         const queued = pendingPostActions.get(ev.id);
@@ -3753,6 +3756,7 @@ function mountBrowserUi() {
         quarantinedMedia,
           audioDataUrl,
         });
+        if (stories.length > 100) stories.length = 100;
         renderStories();
       }
       scheduleRender({
@@ -3812,6 +3816,7 @@ function mountBrowserUi() {
         if (parsed.statutory_rule_id) category = String(parsed.statutory_rule_id);
       } catch {}
       if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
+      if (civicIssues.length >= 300) civicIssues.length = 299;
       civicIssues.unshift({
         id: ev.id,
         pubkey: ev.pubkey,
@@ -8108,7 +8113,7 @@ function mountBrowserUi() {
         const j = await resp.json();
         if (!resp.ok) throw new Error(j.error || "Code expired or invalid");
         const keyBytes = Uint8Array.from(keyHex.match(/.{2}/g).map((h) => parseInt(h, 16)));
-        const decoded = await decryptQrPairingPayload(j.ciphertext_b64, keyBytes);
+        const decoded = await decryptQrPairingPayload(j.ciphertext_b64, keyBytes, `SION-QR-PAIR-V1|${pairId}`, true);
         if (!decoded || typeof decoded !== "object") {
           throw new Error("Invalid pairing payload");
         }
@@ -9085,12 +9090,12 @@ function mountBrowserUi() {
   setInterval(() => { if (!document.hidden) refreshRemoteFlags().catch(() => null); }, 60000);
 
   if (!hasLockVault) relay.connect();
-  if (hasLockVault) {
+  if (hasLockVault || isSignedIn()) {
     ensureEngineBooted();
   } else if (typeof requestIdleCallback === "function") {
-    requestIdleCallback(() => ensureEngineBooted(), { timeout: 1200 });
+    requestIdleCallback(() => ensureEngineBooted(), { timeout: 3000 });
   } else {
-    setTimeout(() => ensureEngineBooted(), 400);
+    setTimeout(() => ensureEngineBooted(), 3000);
   }
 }
 

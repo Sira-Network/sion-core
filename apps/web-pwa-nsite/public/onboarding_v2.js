@@ -175,12 +175,15 @@ export function validateBunkerUri(raw) {
  * E2E encrypts / decrypts a QR device-pairing secret payload with AES-256-GCM.
  * The server relay only ever sees `ciphertextB64` and `SHA-256(claimToken)`.
  */
-export async function encryptQrPairingPayload(secretPayloadObj, keyBytes32) {
+export async function encryptQrPairingPayload(secretPayloadObj, keyBytes32, aad = null) {
   const subtle = globalThis.crypto.subtle;
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
   const key = await subtle.importKey("raw", keyBytes32, { name: "AES-GCM" }, false, ["encrypt"]);
   const pt = new TextEncoder().encode(JSON.stringify(secretPayloadObj));
-  const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv }, key, pt));
+  const alg = aad
+    ? { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(String(aad)) }
+    : { name: "AES-GCM", iv };
+  const ct = new Uint8Array(await subtle.encrypt(alg, key, pt));
   const combined = new Uint8Array(12 + ct.length);
   combined.set(iv, 0);
   combined.set(ct, 12);
@@ -189,7 +192,7 @@ export async function encryptQrPairingPayload(secretPayloadObj, keyBytes32) {
   return btoa(bin);
 }
 
-export async function decryptQrPairingPayload(ciphertextB64, keyBytes32) {
+export async function decryptQrPairingPayload(ciphertextB64, keyBytes32, aad = null, allowLegacyNoAad = true) {
   const subtle = globalThis.crypto.subtle;
   const bin = atob(ciphertextB64);
   const combined = new Uint8Array(bin.length);
@@ -198,7 +201,24 @@ export async function decryptQrPairingPayload(ciphertextB64, keyBytes32) {
   const iv = combined.slice(0, 12);
   const ct = combined.slice(12);
   const key = await subtle.importKey("raw", keyBytes32, { name: "AES-GCM" }, false, ["decrypt"]);
-  const pt = await subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+  const openWith = (optAad) => subtle.decrypt(
+    optAad
+      ? { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(String(optAad)) }
+      : { name: "AES-GCM", iv },
+    key,
+    ct
+  );
+  let pt;
+  if (aad) {
+    try {
+      pt = await openWith(aad);
+    } catch (err) {
+      if (!allowLegacyNoAad) throw err;
+      pt = await openWith(null);
+    }
+  } else {
+    pt = await openWith(null);
+  }
   return JSON.parse(new TextDecoder().decode(pt));
 }
 

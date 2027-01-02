@@ -5,12 +5,15 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-    <!-- Release SPKI pin for TLS cert + backup pin. -->
+    <!-- Release SPKI pin for sionhub.com TLS cert + live ISRG chain backup pins. -->
     <domain-config cleartextTrafficPermitted="false">
-        <domain includeSubdomains="true">civic.nsite.example</domain>
-        <pin-set expiration="2027-12-31">
-            <pin digest="SHA-256">xwYOoqKzk/PxZM5MuHBF27VogCfJiOAYnn0XKgDJUss=</pin>
-            <pin digest="SHA-256">H9w8AU3IW0BMNlzPMVfd4zF4QuMk2p7v5x2DojAGC98=</pin>
+        <domain includeSubdomains="true">sionhub.com</domain>
+        <pin-set expiration="2028-01-01">
+            <pin digest="SHA-256">ZI9v50IM+sz4vAzw8ROwbNLfwJ2HwtbYpPsF+ipEL5Q=</pin>
+            <pin digest="SHA-256">s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=</pin>
+            <pin digest="SHA-256">sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=</pin>
+            <pin digest="SHA-256">diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=</pin>
+            <pin digest="SHA-256">C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=</pin>
         </pin-set>
         <trust-anchors>
             <certificates src="system" />

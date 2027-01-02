@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0f1115" />
   <title>SION</title>
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="stylesheet" href="/styles.css?v=47" />
+  <link rel="stylesheet" href="/styles.css?v=48" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -314,7 +314,7 @@
             <span id="explore-area-label" class="eyebrow-label">Area Score</span>
             <p id="explore-area-subtitle" class="micro-muted">Active neighborhood updates today</p>
           </div>
-          <strong id="explore-area-score" class="score-badge">91 / 100</strong>
+          <strong id="explore-area-score" class="score-badge">— / 100</strong>
         </div>
 
         <div id="explore-feed-list" class="feed-stack" aria-live="polite"></div>
@@ -538,17 +538,10 @@
           <div class="bazaar-item">
             <div>
               <span class="badge-soft">Sponsored</span>
-              <strong>Lakshmi General &amp; Pharmacy</strong>
-              <p class="micro-muted">Ward 114 · Open till 10:30 PM · Medicine home delivery</p>
+              <strong>Local community notices will appear here</strong>
+              <p class="micro-muted">Verified neighborhood announcements and local services load live from relays.</p>
             </div>
-            <button type="button" id="btn-sponsor-cta" class="btn-horizon-primary">Support (+40)</button>
-          </div>
-          <div class="bazaar-item">
-            <div>
-              <strong>Shakti Cycle &amp; EV Repair</strong>
-              <p class="micro-muted">Station Road · Instant puncture &amp; battery check</p>
-            </div>
-            <span class="score-badge">Verified</span>
+            <button type="button" id="btn-sponsor-cta" class="btn-horizon-primary" hidden>Support (+40)</button>
           </div>
           <div class="bazaar-footer">
             <a id="link-merchant-portal" href="#bazaar-promote" class="btn-back-pill">Promote My Shop</a>
@@ -588,7 +581,7 @@
         <div class="horizon-card node-card">
           <div class="scorecard-strip">
             <span id="wasm-engine-badge" class="score-badge">Checking engines...</span>
-            <button type="button" id="btn-run-diagnostics" class="btn-horizon-primary">Check all 14 engines</button>
+            <button type="button" id="btn-run-diagnostics" class="btn-horizon-primary">Run Self-Check</button>
           </div>
           <ul id="diagnostics-results" class="diag-list" aria-live="polite"></ul>
           <p id="node-hw-summary" class="micro-muted" aria-live="polite">Reading device battery, network, and storage...</p>
@@ -927,7 +920,7 @@
             <div class="dialog-actions">
               <button type="button" id="w15-btn-pair-create" class="btn-secondary-sm">Create Device-Link Code</button>
               <button type="button" id="w15-btn-pair-import" class="btn-secondary-sm">Link From Code</button>
-              <button type="button" id="w15-btn-gdrive-toggle" class="btn-secondary-sm">Encrypted Google Drive: OFF</button>
+              <button type="button" id="w15-btn-gdrive-toggle" class="btn-secondary-sm" disabled>Cloud Drive Backup (Coming Soon)</button>
             </div>
             <textarea id="w15-pair-box" class="horizon-input" rows="2" placeholder="One-time encrypted device-link code appears here (or paste to link another device)"></textarea>
             <p id="w15-backup-status" class="micro-muted" aria-live="polite">Local PIN-locked AES-256-GCM backups work immediately (no cloud account required).</p>
@@ -1045,7 +1038,7 @@
         <strong class="rail-card-title">Local Pulse</strong>
         <div class="rail-pulse-row">
           <span class="micro-muted">Area Score</span>
-          <strong id="rail-area-score" class="rail-score-ok">91 / 100</strong>
+          <strong id="rail-area-score" class="rail-score-ok">— / 100</strong>
         </div>
         <div class="rail-pulse-row">
           <span class="micro-muted">Active Reports</span>
@@ -1554,7 +1547,7 @@
 
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/app.js?v=47"></script>
+  <script type="module" src="/app.js?v=48"></script>
   <script src="/trust_config.js" defer></script>
   <script src="/pwa_frontier.js" defer></script>
   <script src="/unified_wave15.js" defer></script>

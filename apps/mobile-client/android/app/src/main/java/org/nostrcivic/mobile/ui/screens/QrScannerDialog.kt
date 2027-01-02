@@ -31,6 +31,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,11 +48,15 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.nostrcivic.mobile.security.QrPairingCodec
 import org.nostrcivic.mobile.security.QrScanResult
 import org.nostrcivic.mobile.ui.theme.LocalHorizonColors
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Pure FOSS CameraX + ZXing QR Scanner dialog (zero Google MLKit / Play Services).
@@ -90,31 +95,55 @@ fun QrScannerDialog(
         }
     }
 
+    val scope = rememberCoroutineScope()
+    val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        try {
-            val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-            if (bmp == null) {
-                statusMsg = "Could not open that image."
-                return@rememberLauncherForActivityResult
+        scope.launch {
+            val outcome = withContext(Dispatchers.Default) {
+                try {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use {
+                        BitmapFactory.decodeStream(it, null, bounds)
+                    }
+                    var sample = 1
+                    while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) {
+                        sample *= 2
+                    }
+                    val bmp = context.contentResolver.openInputStream(uri)?.use {
+                        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+                    } ?: return@withContext Result.failure<QrScanResult>(IllegalStateException("Could not open that image."))
+                    try {
+                        val w = bmp.width
+                        val h = bmp.height
+                        val pixels = IntArray(w * h)
+                        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                        val src = RGBLuminanceSource(w, h, pixels)
+                        val photoReader = MultiFormatReader().apply {
+                            setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+                        }
+                        val raw = runCatching { photoReader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text }.getOrNull()
+                        photoReader.reset()
+                        if (raw.isNullOrBlank()) {
+                            Result.success(QrScanResult.Invalid("No QR code found in that image — try a clearer screenshot."))
+                        } else {
+                            Result.success(QrPairingCodec.parseQrPayload(raw))
+                        }
+                    } finally {
+                        bmp.recycle()
+                    }
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
             }
-            val w = bmp.width
-            val h = bmp.height
-            val pixels = IntArray(w * h)
-            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-            val src = RGBLuminanceSource(w, h, pixels)
-            val raw = runCatching { reader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text }.getOrNull()
-            reader.reset()
-            if (raw.isNullOrBlank()) {
-                statusMsg = "No QR code found in that image — try a clearer screenshot."
-            } else {
-                val parsed = QrPairingCodec.parseQrPayload(raw)
+            outcome.onSuccess { parsed ->
                 if (parsed is QrScanResult.Invalid) statusMsg = parsed.error else onScanned(parsed)
+            }.onFailure { err ->
+                statusMsg = "Could not scan photo: ${err.message}"
             }
-        } catch (e: Exception) {
-            statusMsg = "Could not scan photo: ${e.message}"
         }
     }
 
@@ -126,7 +155,10 @@ fun QrScannerDialog(
 
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) {
-        onDispose { analyzerExecutor.shutdown() }
+        onDispose {
+            cameraProviderRef.getAndSet(null)?.unbindAll()
+            analyzerExecutor.shutdown()
+        }
     }
 
     AlertDialog(
@@ -145,6 +177,7 @@ fun QrScannerDialog(
                             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                             cameraProviderFuture.addListener({
                                 val provider = cameraProviderFuture.get()
+                                cameraProviderRef.set(provider)
                                 val preview = Preview.Builder().build().also {
                                     it.setSurfaceProvider(previewView.surfaceProvider)
                                 }
@@ -157,7 +190,9 @@ fun QrScannerDialog(
                                                 if (delivered.get()) return@let
                                                 val parsed = QrPairingCodec.parseQrPayload(raw)
                                                 if (parsed is QrScanResult.Invalid) {
-                                                    statusMsg = parsed.error
+                                                    ContextCompat.getMainExecutor(ctx).execute {
+                                                        statusMsg = parsed.error
+                                                    }
                                                 } else if (delivered.compareAndSet(false, true)) {
                                                     ContextCompat.getMainExecutor(ctx).execute {
                                                         onScanned(parsed)

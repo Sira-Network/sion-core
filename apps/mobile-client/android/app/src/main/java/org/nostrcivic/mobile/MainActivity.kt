@@ -137,7 +137,7 @@ class MainActivity : FragmentActivity() {
                 android.util.Base64.encodeToString(b, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
             }
             val json = OnboardingV2Helpers.buildPasskeyCreateJson(
-                rpId = "sion.siranetwork.org",
+                rpId = "sionhub.com",
                 handle = controller.state.value.handle,
                 displayName = controller.state.value.displayName,
                 challengeB64Url = b64(chal),

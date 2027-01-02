@@ -579,20 +579,22 @@ private fun MediaAttachmentCard(
                 LaunchedEffect(att.url) {
                     val bytes = onLoadMediaBytes(att.url)
                     if (bytes != null && bytes.isNotEmpty()) {
-                        val decoded = runCatching {
-                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                            var sample = 1
-                            while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) {
-                                sample *= 2
-                            }
-                            BitmapFactory.decodeByteArray(
-                                bytes,
-                                0,
-                                bytes.size,
-                                BitmapFactory.Options().apply { inSampleSize = sample }
-                            )
-                        }.getOrNull()
+                        val decoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            runCatching {
+                                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                                var sample = 1
+                                while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) {
+                                    sample *= 2
+                                }
+                                BitmapFactory.decodeByteArray(
+                                    bytes,
+                                    0,
+                                    bytes.size,
+                                    BitmapFactory.Options().apply { inSampleSize = sample }
+                                )
+                            }.getOrNull()
+                        }
                         if (decoded != null) bitmap = decoded else failed = true
                     } else {
                         failed = true

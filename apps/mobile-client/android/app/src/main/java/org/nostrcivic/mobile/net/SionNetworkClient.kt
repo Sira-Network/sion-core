@@ -172,6 +172,7 @@ class SionNetworkClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (generation.get() != myGen) return
                 handleIncomingFrame(text)
             }
 
@@ -288,8 +289,24 @@ class SionNetworkClient(
                 .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             client.newCall(req).execute().use { resp ->
-                val bodyBytes = resp.body?.bytes() ?: ByteArray(0)
-                if (bodyBytes.size > MAX_FRAME_BYTES) error("Response exceeded 512 KiB cap")
+                val body = resp.body
+                val bodyBytes = if (body == null) {
+                    ByteArray(0)
+                } else {
+                    body.byteStream().use { stream ->
+                        val buf = ByteArray(8192)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > MAX_FRAME_BYTES) error("Response exceeded 512 KiB cap")
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    }
+                }
                 val text = String(bodyBytes, Charsets.UTF_8)
                 if (!resp.isSuccessful) {
                     val err = runCatching { JSONObject(text).optString("error") }.getOrNull()

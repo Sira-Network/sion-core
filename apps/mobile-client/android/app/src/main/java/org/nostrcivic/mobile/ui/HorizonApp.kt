@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
@@ -631,6 +633,23 @@ fun HorizonApp(
                     org.nostrcivic.mobile.ui.screens.QrScannerDialog(
                         onScanned = controller::handleQrScanResult,
                         onDismiss = { controller.setQrScannerVisible(false) }
+                    )
+                }
+                if (state.pendingOverwritePairCode != null) {
+                    AlertDialog(
+                        onDismissRequest = { controller.cancelPendingQrOverwrite() },
+                        title = { Text("Replace Signed-In Account?") },
+                        text = { Text("You're already signed in on this device. Linking this QR will replace your local session.") },
+                        confirmButton = {
+                            Button(onClick = { controller.confirmPendingQrOverwrite() }) {
+                                Text("Replace Account")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { controller.cancelPendingQrOverwrite() }) {
+                                Text("Cancel")
+                            }
+                        }
                     )
                 }
             }

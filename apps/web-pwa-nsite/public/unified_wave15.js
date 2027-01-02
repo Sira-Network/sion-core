@@ -85,7 +85,34 @@
     return JSON.parse(decoder.decode(pt));
   }
 
-  const SAFE_BACKUP_KEY_PREFIXES = ["sion_web_v3_profile", "sion_web_v3_prefs", "sion_web_v3_following", "sion_web_v3_replies", "sion_web_v3_custom_relays", "sion_web_v3_liked", "sion_web_v3_reposted", "sion_web_v3_pollVotes", "sion_web_v3_enabled_modules"];
+  const SAFE_BACKUP_KEY_PREFIXES = [
+    "sion_web_v3_profile",
+    "sion_web_v3_prefs",
+    "sion_web_v3_following",
+    "sion_web_v3_replies",
+    "sion_web_v3_custom_relays",
+    "sion_web_v3_liked",
+    "sion_web_v3_reposted",
+    "sion_web_v3_pollVotes",
+    "sion_web_v3_enabled_modules",
+    "sion_web_v3_vault_snapshot",
+    "sion_web_v3_guardian_npub",
+    "sion_web_v3_local_sk_vault",
+    "sion_web_v3_pins",
+    "sion_web_v3_has_duress_pin",
+    "sion_web_v3_onboarding_v2_done",
+  ];
+
+  function hasSignedInAccount() {
+    try {
+      if (localStorage.getItem("sion_web_v3_vault_snapshot")) return true;
+      if (localStorage.getItem("sion_web_v3_local_sk_vault")) return true;
+      if (localStorage.getItem("sion_web_v3_onboarding_v2_done") === "true") return true;
+      if (localStorage.getItem("sion_web_v3_nip46_bunker")) return true;
+      if (localStorage.getItem("sion_web_v3_use_nip07") === "true") return true;
+    } catch {}
+    return false;
+  }
 
   function snapshotLocalData() {
     const entries = {};
@@ -258,8 +285,8 @@
     const expBtn = $("w15-btn-export-enc");
     if (expBtn) {
       expBtn.addEventListener("click", async () => {
-        if (!isSessionUnlocked()) {
-          backupSt.textContent = "Unlock your account before exporting a backup.";
+        if (!isSessionUnlocked() || !hasSignedInAccount()) {
+          backupSt.textContent = "Sign in and unlock your account before exporting a backup.";
           return;
         }
         const pin = getPin();
@@ -376,6 +403,8 @@
 
     const gdriveBtn = $("w15-btn-gdrive-toggle");
     if (gdriveBtn) {
+      gdriveBtn.disabled = true;
+      gdriveBtn.textContent = "Cloud Drive Backup (Coming Soon)";
       gdriveBtn.addEventListener("click", () => {
         backupSt.textContent = "Automatic cloud backup is coming soon. You can download your encrypted backup file (.sion.enc) and save it anywhere you prefer.";
       });

@@ -275,6 +275,7 @@ data class HorizonUiState(
     val showHelpDialog: Boolean = false,
     val showAdvancedDialog: Boolean = false,
     val showQrScannerDialog: Boolean = false,
+    val pendingOverwritePairCode: org.nostrcivic.mobile.security.QrScanResult.PairCode? = null,
     val pairQrUri: String? = null,
     val pairStatusMessage: String = "",
     val accountFeedback: String? = null,
@@ -326,7 +327,17 @@ class SionHorizonController(
     private val peerKeyPackages = LinkedHashMap<String, String>()
     private val marmotDmRooms = LinkedHashMap<String, MarmotDmSession>()
     private val handledWelcomeIds = LinkedHashSet<String>()
-    private val blossomImageCache = LinkedHashMap<String, ByteArray>()
+    private val blossomCacheLock = Any()
+    private val blossomImageCache = LinkedHashMap<String, ByteArray>(16, 0.75f, true)
+    private var blossomCacheBytes: Int = 0
+    private val maxBlossomCacheBytes: Int = 16 * 1024 * 1024
+
+    private fun clearBlossomImageCache() {
+        synchronized(blossomCacheLock) {
+            blossomImageCache.clear()
+            blossomCacheBytes = 0
+        }
+    }
     private var myPubkeyHex: String = (vault.getUnsealedSecret("guardian_npub_hex") ?: "").trim().lowercase()
     private var privateFollowsUpdatedAt: Long = vault.getString("private_follows_updated_at")?.toLongOrNull() ?: 0L
     private var ownMarmotKpPublished = false
@@ -786,57 +797,77 @@ class SionHorizonController(
         when (result) {
             is org.nostrcivic.mobile.security.QrScanResult.BunkerUri -> connectBunker(result.uri)
             is org.nostrcivic.mobile.security.QrScanResult.PairCode -> {
-                ioScope.launch(ioDispatcher) {
-                    val body = JSONObject()
-                        .put("pair_id", result.pairId)
-                        .put("claim_token", result.claimToken)
-                        .toString()
-                    val client = networkClient ?: SionNetworkClient()
-                    client.postBoundedJson("$GUARDIAN_BASE_URL/pair/claim", body).onSuccess { respStr ->
-                        runCatching {
-                            val ct = JSONObject(respStr).getString("ciphertext_b64")
-                            val decodedStr = org.nostrcivic.mobile.security.QrPairingCodec.decryptPairingPayload(
-                                ct,
-                                org.nostrcivic.mobile.security.QrPairingCodec.hexToBytes(result.keyHex)
-                            )
-                            val decoded = JSONObject(decodedStr)
-                            val snap = decoded.optString("snapshot", "")
-                            if (snap.isNotBlank()) {
-                                vault.putSealedSecret(VAULT_SNAPSHOT_KEY, snap)
-                                vault.putBooleanSync(VAULT_LOCKED_KEY, true)
-                            }
-                            val dName = decoded.optString("name", "").take(40)
-                            val dHandle = decoded.optString("handle", "").take(32)
-                            val dPub = decoded.optString("pubkeyHex", "")
-                            if (dName.isNotBlank()) vault.putString("display_name", dName)
-                            if (dHandle.isNotBlank()) vault.putString("handle", dHandle)
-                            if (dPub.length == 64) {
-                                vault.putSealedSecret(GUARDIAN_NPUB_KEY, dPub)
-                                myPubkeyHex = dPub.lowercase()
-                            }
-                            vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
-                            _state.update {
-                                it.copy(
-                                    displayName = dName.ifBlank { it.displayName },
-                                    handle = dHandle.ifBlank { it.handle },
-                                    hasPinsConfigured = snap.isNotBlank() || it.hasPinsConfigured,
-                                    onboardingComplete = true,
-                                    vaultMode = if (snap.isNotBlank()) VaultMode.LOCKED else it.vaultMode,
-                                    showAdvancedDialog = false,
-                                    errorBanner = null,
-                                    statusToast = if (snap.isNotBlank()) "Device linked! Enter your Account PIN to unlock." else "Device linked!"
-                                )
-                            }
-                        }.onFailure { err ->
-                            _state.update { it.copy(errorBanner = "Device linking failed: ${err.message}", pairStatusMessage = "Device linking failed: ${err.message}") }
-                        }
-                    }.onFailure { err ->
-                        _state.update { it.copy(errorBanner = "Device linking failed: ${err.message}", pairStatusMessage = "Device linking failed: ${err.message}") }
-                    }
+                if (isSignedIn()) {
+                    _state.update { it.copy(pendingOverwritePairCode = result) }
+                    return
                 }
+                applyPairCode(result)
             }
             is org.nostrcivic.mobile.security.QrScanResult.Invalid -> {
                 _state.update { it.copy(errorBanner = result.error) }
+            }
+        }
+    }
+
+    fun confirmPendingQrOverwrite() {
+        val pending = _state.value.pendingOverwritePairCode ?: return
+        _state.update { it.copy(pendingOverwritePairCode = null) }
+        applyPairCode(pending)
+    }
+
+    fun cancelPendingQrOverwrite() {
+        _state.update { it.copy(pendingOverwritePairCode = null) }
+    }
+
+    private fun applyPairCode(result: org.nostrcivic.mobile.security.QrScanResult.PairCode) {
+        ioScope.launch(ioDispatcher) {
+            val body = JSONObject()
+                .put("pair_id", result.pairId)
+                .put("claim_token", result.claimToken)
+                .toString()
+            val client = networkClient ?: SionNetworkClient()
+            client.postBoundedJson("$GUARDIAN_BASE_URL/pair/claim", body).onSuccess { respStr ->
+                runCatching {
+                    val ct = JSONObject(respStr).getString("ciphertext_b64")
+                    val decodedStr = org.nostrcivic.mobile.security.QrPairingCodec.decryptPairingPayload(
+                        ct,
+                        org.nostrcivic.mobile.security.QrPairingCodec.hexToBytes(result.keyHex),
+                        aad = "SION-QR-PAIR-V1|${result.pairId}",
+                        allowLegacyNoAad = true
+                    )
+                    val decoded = JSONObject(decodedStr)
+                    val snap = decoded.optString("snapshot", "")
+                    if (snap.isNotBlank()) {
+                        vault.putSealedSecret(VAULT_SNAPSHOT_KEY, snap)
+                        vault.putBooleanSync(VAULT_LOCKED_KEY, true)
+                    }
+                    val dName = decoded.optString("name", "").take(40)
+                    val dHandle = decoded.optString("handle", "").take(32)
+                    val dPub = decoded.optString("pubkeyHex", "")
+                    if (dName.isNotBlank()) vault.putString("display_name", dName)
+                    if (dHandle.isNotBlank()) vault.putString("handle", dHandle)
+                    if (dPub.length == 64) {
+                        vault.putSealedSecret(GUARDIAN_NPUB_KEY, dPub)
+                        myPubkeyHex = dPub.lowercase()
+                    }
+                    vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
+                    _state.update {
+                        it.copy(
+                            displayName = dName.ifBlank { it.displayName },
+                            handle = dHandle.ifBlank { it.handle },
+                            hasPinsConfigured = snap.isNotBlank() || it.hasPinsConfigured,
+                            onboardingComplete = true,
+                            vaultMode = if (snap.isNotBlank()) VaultMode.LOCKED else it.vaultMode,
+                            showAdvancedDialog = false,
+                            errorBanner = null,
+                            statusToast = if (snap.isNotBlank()) "Device linked! Enter your Account PIN to unlock." else "Device linked!"
+                        )
+                    }
+                }.onFailure { err ->
+                    _state.update { it.copy(errorBanner = "Device linking failed: ${err.message}", pairStatusMessage = "Device linking failed: ${err.message}") }
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(errorBanner = "Device linking failed: ${err.message}", pairStatusMessage = "Device linking failed: ${err.message}") }
             }
         }
     }
@@ -1038,6 +1069,10 @@ class SionHorizonController(
             "signup_email_proof_token",
             "external_bunker_pubkey",
             "private_follows_updated_at",
+            "biometric_sealed_pin",
+            "passkey_1p_enrolled",
+            "passkey_cred_id",
+            "local_sk_vault",
         )) {
             vault.remove(k)
         }
@@ -1050,11 +1085,15 @@ class SionHorizonController(
         vault.putString("display_name", "Citizen")
         vault.putString("handle", "@neighbor")
         synchronized(unlockLock) {
+            vaultImportJob?.cancel()
+            vaultImportJob = null
             unlockedSessionPin = ""
             ownMarmotKpPublished = false
         }
         synchronized(marmotDmRooms) { marmotDmRooms.clear() }
         synchronized(handledWelcomeIds) { handledWelcomeIds.clear() }
+        synchronized(peerKeyPackages) { peerKeyPackages.clear() }
+        clearBlossomImageCache()
         privateFollowsUpdatedAt = 0L
         myPubkeyHex = ""
         _state.update {
@@ -1076,6 +1115,10 @@ class SionHorizonController(
                 showAccountDialog = false,
                 showAdvancedDialog = false,
                 showOnboardingSheet = openSignIn,
+                pendingOverwritePairCode = null,
+                directMessages = emptyList(),
+                chatRooms = emptyList(),
+                followingPubkeys = emptySet(),
                 onboardingPromptReason = if (openSignIn) "Signed out safely. Sign in or create another account." else null,
                 accountFeedback = null,
                 backupWordsPreview = null,
@@ -1570,17 +1613,34 @@ class SionHorizonController(
     suspend fun loadVerifiedBlossomImageBytes(relPath: String): ByteArray? {
         val safe = org.nostrcivic.mobile.security.MediaImetaParser.isSafeSameOriginBlossomUrl(relPath) ?: return null
         val path = safe.first
-        synchronized(blossomImageCache) {
+        synchronized(blossomCacheLock) {
             blossomImageCache[path]?.let { return it }
         }
         val client = networkClient ?: return null
         val fullUrl = "${org.nostrcivic.mobile.security.MediaImetaParser.DEFAULT_ORIGIN}$path"
         val bytes = client.fetchBoundedBytes(fullUrl, maxBytes = 8 * 1024 * 1024).getOrNull() ?: return null
-        synchronized(blossomImageCache) {
-            if (blossomImageCache.size >= 24) {
-                blossomImageCache.entries.firstOrNull()?.key?.let { blossomImageCache.remove(it) }
+        val expectedSha = Regex("^/api/cdn/blossom/([0-9a-f]{64})$", RegexOption.IGNORE_CASE)
+            .matchEntire(path)
+            ?.groupValues
+            ?.get(1)
+        if (expectedSha != null) {
+            val actualSha = org.nostrcivic.mobile.security.QrPairingCodec.sha256Hex(bytes)
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                return null
             }
-            blossomImageCache[path] = bytes
+        }
+        synchronized(blossomCacheLock) {
+            blossomImageCache.remove(path)?.let { prev -> blossomCacheBytes -= prev.size }
+            if (bytes.size <= maxBlossomCacheBytes) {
+                blossomImageCache[path] = bytes
+                blossomCacheBytes += bytes.size
+                val it = blossomImageCache.entries.iterator()
+                while (blossomCacheBytes > maxBlossomCacheBytes && it.hasNext()) {
+                    val eldest = it.next()
+                    blossomCacheBytes -= eldest.value.size
+                    it.remove()
+                }
+            }
         }
         return bytes
     }
@@ -2472,7 +2532,12 @@ class SionHorizonController(
             val npubHex = provObj.optString("npub_xonly_hex", "")
             val words12 = provObj.optString("recovery_words_12", "")
             if (cloudShare.isNotBlank()) vault.putSealedSecret(GUARDIAN_SHARE_KEY, cloudShare)
-            if (npubHex.length == 64) vault.putSealedSecret(GUARDIAN_NPUB_KEY, npubHex)
+            if (npubHex.length == 64) {
+                vault.putSealedSecret(GUARDIAN_NPUB_KEY, npubHex)
+                myPubkeyHex = npubHex.lowercase()
+            }
+            vault.remove("biometric_sealed_pin")
+            vault.putBoolean(BIOMETRIC_ENABLED_KEY, false)
             vault.putBoolean(HAS_DURESS_PIN_KEY, cleanDuress.isNotEmpty())
             vault.remove(PENDING_SECRET_HEX_KEY)
             vault.putBooleanSync(VAULT_LOCKED_KEY, false)
@@ -2486,6 +2551,7 @@ class SionHorizonController(
                 it.copy(
                     hasPinsConfigured = true,
                     hasDuressPinConfigured = cleanDuress.isNotEmpty(),
+                    biometricEnabled = false,
                     guardianSynced = cloudShare.isNotBlank() || it.guardianSynced,
                     backupWordsPreview = words12.ifBlank { it.backupWordsPreview },
                     accountFeedback = msg,
@@ -2628,7 +2694,18 @@ class SionHorizonController(
 
     fun triggerAtomicDuressWipe() {
         networkClient?.disconnect()
-        unlockedSessionPin = ""
+        synchronized(unlockLock) {
+            vaultImportJob?.cancel()
+            vaultImportJob = null
+            unlockedSessionPin = ""
+            ownMarmotKpPublished = false
+        }
+        synchronized(marmotDmRooms) { marmotDmRooms.clear() }
+        synchronized(handledWelcomeIds) { handledWelcomeIds.clear() }
+        synchronized(peerKeyPackages) { peerKeyPackages.clear() }
+        clearBlossomImageCache()
+        privateFollowsUpdatedAt = 0L
+        myPubkeyHex = ""
         onDuressWipe()
         synchronized(stateMutationLock) {
             val wipedOk = vault.wipeAllSync()

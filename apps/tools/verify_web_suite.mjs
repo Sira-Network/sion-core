@@ -1085,11 +1085,11 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=47'), "index.html must bump app.js?v=47");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=47'), "index.html must bump styles.css?v=47");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v47";'), "sw.js must bump CACHE_NAME to sion-web-v47");
-  assert.ok(swSrc.includes('"/app.js?v=47"') && swSrc.includes('"/styles.css?v=47"') && !swSrc.includes("?v=46"), "sw.js PRECACHE_ROUTES must use ?v=47");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=47"') && pwaHtmlSrc.includes('href="/styles.css?v=47"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=48'), "index.html must bump app.js?v=48");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=48'), "index.html must bump styles.css?v=48");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v48";'), "sw.js must bump CACHE_NAME to sion-web-v48");
+  assert.ok(swSrc.includes('"/app.js?v=48"') && swSrc.includes('"/styles.css?v=48"') && !swSrc.includes("?v=47"), "sw.js PRECACHE_ROUTES must use ?v=48");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=48"') && pwaHtmlSrc.includes('href="/styles.css?v=48"'), "index.html must use root-relative app.js/styles.css paths");
   // Wave A security & perf regression guards
   assert.ok(!appSrc.includes("sha256Hex(enc.encode(p1))"), "app.js must NOT use unsalted SHA-256 for fallback PIN hashing");
   assert.ok(appSrc.includes("hashFallbackPinPbkdf2") && appSrc.includes("local_sk_vault") && appSrc.includes("persistProfileSafe"), "app.js must encrypt local_sk_vault and use PBKDF2 fallback PIN");

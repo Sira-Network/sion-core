@@ -101,8 +101,31 @@ object OnboardingV2Helpers {
      */
     fun buildPasskeyCreateJson(rpId: String, handle: String, displayName: String, challengeB64Url: String, userIdB64Url: String): String {
         val cleanHandle = handle.trim().trimStart('@').ifEmpty { "member" }
-        val escName = displayName.ifBlank { cleanHandle }.replace("\"", "").take(64)
-        return """{"challenge":"$challengeB64Url","rp":{"id":"$rpId","name":"SiON"},"user":{"id":"$userIdB64Url","name":"$cleanHandle@siranetwork.org","displayName":"$escName"},"pubKeyCredParams":[{"type":"public-key","alg":-7},{"type":"public-key","alg":-257},{"type":"public-key","alg":-8}],"authenticatorSelection":{"residentKey":"required","requireResidentKey":true,"userVerification":"preferred"},"timeout":60000}"""
+        val cleanName = displayName.ifBlank { cleanHandle }.take(64)
+        val pubKeyParams = org.json.JSONArray()
+            .put(org.json.JSONObject().put("type", "public-key").put("alg", -7))
+            .put(org.json.JSONObject().put("type", "public-key").put("alg", -257))
+            .put(org.json.JSONObject().put("type", "public-key").put("alg", -8))
+        return org.json.JSONObject()
+            .put("challenge", challengeB64Url)
+            .put("rp", org.json.JSONObject().put("id", rpId).put("name", "SiON"))
+            .put(
+                "user",
+                org.json.JSONObject()
+                    .put("id", userIdB64Url)
+                    .put("name", "$cleanHandle@siranetwork.org")
+                    .put("displayName", cleanName)
+            )
+            .put("pubKeyCredParams", pubKeyParams)
+            .put(
+                "authenticatorSelection",
+                org.json.JSONObject()
+                    .put("residentKey", "required")
+                    .put("requireResidentKey", true)
+                    .put("userVerification", "preferred")
+            )
+            .put("timeout", 60000)
+            .toString()
     }
 
     /**
@@ -110,7 +133,13 @@ object OnboardingV2Helpers {
      * OS passkey picker lists saved SiON passkeys automatically.
      */
     fun buildPasskeyGetJson(rpId: String, challengeB64Url: String): String =
-        """{"challenge":"$challengeB64Url","rpId":"$rpId","allowCredentials":[],"userVerification":"preferred","timeout":60000}"""
+        org.json.JSONObject()
+            .put("challenge", challengeB64Url)
+            .put("rpId", rpId)
+            .put("allowCredentials", org.json.JSONArray())
+            .put("userVerification", "preferred")
+            .put("timeout", 60000)
+            .toString()
 
     fun passkeyRegStartPopMessage(npubHex: String, tsUtc: Long): String =
         "SION-PASSKEY-REG-START-V1|${npubHex.trim().lowercase()}|$tsUtc"

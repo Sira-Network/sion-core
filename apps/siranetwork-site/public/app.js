@@ -292,6 +292,9 @@ async function hydrateContent() {
       if (data.site.heroSub && $("hero-sub")) $("hero-sub").textContent = data.site.heroSub;
       if (data.site.aboutTitle && $("about-title")) $("about-title").textContent = data.site.aboutTitle;
       if (data.site.aboutBody && $("about-body")) $("about-body").textContent = data.site.aboutBody;
+      if (data.site.archTitle && $("arch-title")) $("arch-title").textContent = data.site.archTitle;
+      if (data.site.installTitle && $("install-title")) $("install-title").textContent = data.site.installTitle;
+      if (data.site.installSub && $("install-sub")) $("install-sub").textContent = data.site.installSub;
       if (Array.isArray(data.site.stats) && data.site.stats.length > 0 && $("stats-grid")) {
         const sg = $("stats-grid");
         sg.textContent = "";
