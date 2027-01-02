@@ -23,10 +23,12 @@ import org.nostrcivic.mobile.security.UnsealResult
 import org.nostrcivic.mobile.security.VaultPreferencesStore
 import org.nostrcivic.mobile.spec.UiSpecBundle
 import org.nostrcivic.mobile.spec.UiSpecLoader
+import java.net.URI
+import java.security.SecureRandom
 import java.util.UUID
 
 enum class HorizonView {
-    FEED, EXPLORE, APPS, CIVIC_FIX, POLLS, BAZAAR, PRIVATE_CHAT, PHONE_NODE
+    FEED, EXPLORE, APPS, CIVIC_FIX, POLLS, BAZAAR, PRIVATE_CHAT, PHONE_NODE, PROFILE
 }
 
 enum class FeedFilter { FOR_YOU, FOLLOWING, NEARBY }
@@ -42,7 +44,15 @@ data class PhotoAttachment(
     val rgbPreviewBytes: ByteArray
 )
 
-data class SocialReply(val id: String, val author: String, val text: String)
+data class SocialReply(
+    val id: String,
+    val author: String,
+    val text: String,
+    val pubkey: String = "",
+    val createdAt: Long = 0L,
+    val parentId: String? = null,
+    val rootId: String? = null
+)
 
 enum class NodePreset(val label: String, val dailyGb: Int, val activeHours: Int, val storageGb: Int, val tempTenthsC: Int, val minBatteryPct: Int) {
     OPTIMAL("Optimal", 5, 6, 10, 370, 30),
@@ -149,7 +159,10 @@ data class SocialPost(
     val fromRelay: Boolean = false,
     val replies: List<SocialReply> = emptyList(),
     val mediaAttachments: List<org.nostrcivic.mobile.security.MediaAttachment> = emptyList(),
-    val quarantinedMedia: List<org.nostrcivic.mobile.security.QuarantinedMediaItem> = emptyList()
+    val quarantinedMedia: List<org.nostrcivic.mobile.security.QuarantinedMediaItem> = emptyList(),
+    val quotedPostId: String? = null,
+    val loggedInOnly: Boolean = false,
+    val mentionedPubkeys: List<String> = emptyList()
 )
 
 data class CivicIssueItem(
@@ -285,7 +298,23 @@ data class HorizonUiState(
     val statusToast: String? = null,
     val errorBanner: String? = null,
     val focusedPostId: String? = null,
-    val focusedPostStatus: String? = null
+    val focusedPostStatus: String? = null,
+    val bookmarkedPostIds: Set<String> = emptySet(),
+    val pinnedPostByPubkey: Map<String, String> = emptyMap(),
+    val mutedThreadIds: Set<String> = emptySet(),
+    val mutedWords: List<String> = emptyList(),
+    val userLists: Map<String, UserPeopleList> = emptyMap(),
+    val postGates: Map<String, PostInteractionGate> = emptyMap(),
+    val translatedPosts: Map<String, PostTranslationState> = emptyMap(),
+    val translatingPostIds: Set<String> = emptySet(),
+    val revealedMutedPostIds: Set<String> = emptySet(),
+    val myPublicFollows: Set<String> = emptySet(),
+    val publicFollowersOfMe: Set<String> = emptySet(),
+    val myScopedFollowAttestations: Set<String> = emptySet(),
+    val profileTargetPubkey: String? = null,
+    val profileTab: String = "posts",
+    val composerGate: PostInteractionGate = PostInteractionGate(postId = ""),
+    val composerQuotePost: SocialPost? = null
 )
 
 class SionHorizonController(
@@ -324,6 +353,13 @@ class SionHorizonController(
 
     private val authorProfiles = LinkedHashMap<String, AuthorProfile>(64, 0.75f, true)
     private val authorProfileLock = Any()
+    private val pendingRepliesLock = Any()
+    private val pendingRepliesByRoot = LinkedHashMap<String, MutableList<SocialReply>>()
+    private val pendingPostGatesLock = Any()
+    private val pendingPostGates = LinkedHashMap<String, PostInteractionGate>() // "$postId:$authorPubkey"
+    private val authorGateListsLock = Any()
+    private val authorGateLists = LinkedHashMap<String, List<String>>() // local-only postId -> list d-tags
+    private val secureRandom = SecureRandom()
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<HorizonUiState> = _state.asStateFlow()
     private data class MarmotDmSession(val roomId: String, val sentCount: Int, val hTag: String)
@@ -353,7 +389,80 @@ class SionHorizonController(
 
     private var myPubkeyHex: String = (vault.getUnsealedSecret("guardian_npub_hex") ?: "").trim().lowercase()
     private var privateFollowsUpdatedAt: Long = vault.getString("private_follows_updated_at")?.toLongOrNull() ?: 0L
+    private var bookmarksUpdatedAt: Long = vault.getString("bookmarks_updated_at")?.toLongOrNull() ?: 0L
+    private var mutesUpdatedAt: Long = vault.getString("mutes_updated_at")?.toLongOrNull() ?: 0L
+    private var pinUpdatedAt: Long = vault.getString("pin_updated_at")?.toLongOrNull() ?: 0L
     private var ownMarmotKpPublished = false
+
+    private fun readJsonStringList(key: String): List<String> = runCatching {
+        val raw = vault.getString(key) ?: return emptyList()
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { idx -> arr.optString(idx).takeIf { it.isNotEmpty() } }
+    }.getOrDefault(emptyList())
+
+    private fun writeJsonStringList(key: String, values: Collection<String>) {
+        val arr = JSONArray().apply { values.forEach { put(it) } }
+        vault.putString(key, arr.toString())
+    }
+
+    private fun readPinnedPostsMap(): Map<String, String> = runCatching {
+        val raw = vault.getString("pinned_posts_json") ?: return emptyMap()
+        val obj = JSONObject(raw)
+        val out = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.optString(k).lowercase()
+            if (isHex64(k) && isHex64(v)) out[k.lowercase()] = v
+        }
+        out
+    }.getOrDefault(emptyMap())
+
+    private fun writePinnedPostsMap(map: Map<String, String>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k.lowercase(), v.lowercase()) }
+        vault.putString("pinned_posts_json", obj.toString())
+    }
+
+    private fun persistAuthorGateListsLocked() {
+        val obj = JSONObject()
+        authorGateLists.forEach { (pid, lists) ->
+            obj.put(pid, JSONArray().apply { lists.take(MAX_ALLOWED_LIST_D_TAGS).forEach { put(it) } })
+        }
+        vault.putString("author_gate_lists_json", obj.toString())
+    }
+
+    private fun loadAuthorGateLists(): Map<String, List<String>> = runCatching {
+        val raw = vault.getString("author_gate_lists_json") ?: return emptyMap()
+        val obj = JSONObject(raw)
+        val out = LinkedHashMap<String, List<String>>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val pid = keys.next().lowercase()
+            if (!isHex64(pid)) continue
+            val arr = obj.optJSONArray(pid) ?: continue
+            val lists = (0 until arr.length().coerceAtMost(MAX_ALLOWED_LIST_D_TAGS))
+                .mapNotNull { arr.optString(it).takeIf { s -> s.isNotEmpty() } }
+            if (lists.isNotEmpty()) out[pid] = lists
+        }
+        out
+    }.getOrDefault(emptyMap())
+
+    private fun deriveTranslateEndpoint(): String {
+        val fallback = "https://sionhub.com/api/translate"
+        val rawRelay = networkClient?.activeRelayUrl?.value ?: return fallback
+        return runCatching {
+            val uri = URI(rawRelay)
+            val host = uri.host ?: return fallback
+            val scheme = when (uri.scheme?.lowercase()) {
+                "wss" -> "https"
+                "ws" -> if (org.nostrcivic.mobile.BuildConfig.DEBUG && (host == "127.0.0.1" || host == "localhost")) "http" else return fallback
+                else -> return fallback
+            }
+            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            "$scheme://$host$portPart/api/translate"
+        }.getOrDefault(fallback)
+    }
 
     private fun canonicalDmRoomId(pkA: String, pkB: String): String {
         val a = pkA.trim().lowercase()
@@ -497,6 +606,16 @@ class SionHorizonController(
         val savedInvite = vault.getString("invite_code") ?: "SION-${UUID.randomUUID().toString().take(8).uppercase()}"
         vault.putString("invite_code", savedInvite)
 
+        val savedBookmarks = readJsonStringList("bookmarked_post_ids").filter { isHex64(it) }.map { it.lowercase() }.take(MAX_BOOKMARKS).toSet()
+        val savedPinned = readPinnedPostsMap()
+        val savedMutedThreads = readJsonStringList("muted_thread_ids").filter { isHex64(it) }.map { it.lowercase() }.take(MAX_MUTED_THREADS).toSet()
+        val savedMutedWords = readJsonStringList("muted_words_json").map { normalizeMuteWord(it) }.filter { it.isNotEmpty() }.take(MAX_MUTED_WORDS)
+        val savedAttestations = readJsonStringList("scoped_follow_attestations").filter { isHex64(it) }.map { it.lowercase() }.toSet()
+        synchronized(authorGateListsLock) {
+            authorGateLists.clear()
+            authorGateLists.putAll(loadAuthorGateLists())
+        }
+
         val now = System.currentTimeMillis() / 1000L
         return HorizonUiState(
             activeView = HorizonView.FEED,
@@ -515,6 +634,11 @@ class SionHorizonController(
             externalBunkerConnected = savedBunkerConnected,
             backupConfirmed = savedBackupConfirmed,
             biometricEnabled = savedBiometricEnabled,
+            bookmarkedPostIds = savedBookmarks,
+            pinnedPostByPubkey = savedPinned,
+            mutedThreadIds = savedMutedThreads,
+            mutedWords = savedMutedWords,
+            myScopedFollowAttestations = savedAttestations,
             enabledModules = savedMods,
             ageTier = savedTier,
             ageStatusMessage = if (savedTier == AgeTier.ADULT_18_PLUS) "Adult mode verified (18+)." else "Fail-closed minor-safe defaults active until birth year verified.",
@@ -1275,6 +1399,15 @@ class SionHorizonController(
             "passkey_1p_enrolled",
             "passkey_cred_id",
             "local_sk_vault",
+            "bookmarked_post_ids",
+            "bookmarks_updated_at",
+            "pinned_posts_json",
+            "pin_updated_at",
+            "muted_thread_ids",
+            "muted_words_json",
+            "mutes_updated_at",
+            "scoped_follow_attestations",
+            "author_gate_lists_json",
         )) {
             vault.remove(k)
         }
@@ -1300,9 +1433,15 @@ class SionHorizonController(
         synchronized(myReactionEventIds) { myReactionEventIds.clear() }
         synchronized(myRepostEventIds) { myRepostEventIds.clear() }
         synchronized(seenReactionRepostEventIds) { seenReactionRepostEventIds.clear() }
+        synchronized(pendingRepliesLock) { pendingRepliesByRoot.clear() }
+        synchronized(pendingPostGatesLock) { pendingPostGates.clear() }
+        synchronized(authorGateListsLock) { authorGateLists.clear() }
         clearBlossomImageCache()
         onClearUiCachesHook()
         privateFollowsUpdatedAt = 0L
+        bookmarksUpdatedAt = 0L
+        mutesUpdatedAt = 0L
+        pinUpdatedAt = 0L
         myPubkeyHex = ""
         onSignOutHook()
         _state.update {
@@ -1313,6 +1452,25 @@ class SionHorizonController(
                 hasPinsConfigured = false,
                 hasDuressPinConfigured = false,
                 guardianSynced = false,
+                bookmarkedPostIds = emptySet(),
+                pinnedPostByPubkey = emptyMap(),
+                mutedThreadIds = emptySet(),
+                mutedWords = emptyList(),
+                userLists = emptyMap(),
+                postGates = emptyMap(),
+                translatedPosts = emptyMap(),
+                translatingPostIds = emptySet(),
+                revealedMutedPostIds = emptySet(),
+                myPublicFollows = emptySet(),
+                publicFollowersOfMe = emptySet(),
+                myScopedFollowAttestations = emptySet(),
+                profileTargetPubkey = null,
+                profileTab = "posts",
+                activeView = HorizonView.FEED,
+                focusedPostId = null,
+                focusedPostStatus = null,
+                composerGate = PostInteractionGate(postId = ""),
+                composerQuotePost = null,
                 biometricEnabled = false,
                 externalBunkerConnected = false,
                 backupConfirmed = false,
@@ -1882,8 +2040,219 @@ class SionHorizonController(
                 }
                 return
             }
+            3 -> {
+                val evPk = ev.pubkey.trim().lowercase()
+                if (myPubkeyHex.isNotBlank() && isHex64(evPk)) {
+                    if (evPk == myPubkeyHex) {
+                        val validFollows = ev.pTags.filter { isHex64(it) }.map { it.lowercase() }.toSet()
+                        _state.update { it.copy(myPublicFollows = validFollows) }
+                    } else {
+                        val followsMe = ev.pTags.any { it.equals(myPubkeyHex, ignoreCase = true) }
+                        _state.update { s ->
+                            val next = if (followsMe) s.publicFollowersOfMe + evPk else s.publicFollowersOfMe - evPk
+                            s.copy(publicFollowersOfMe = next)
+                        }
+                    }
+                }
+                return
+            }
+            5 -> {
+                val delPk = ev.pubkey.trim().lowercase()
+                val delIds = ev.eTags.mapNotNull { it.getOrNull(1)?.lowercase() }.toSet()
+                for (aVal in ev.aTags) {
+                    if (aVal.startsWith("33892:")) {
+                        val parts = aVal.split(":")
+                        val owner = parts.getOrNull(1)?.lowercase().orEmpty()
+                        val target = parts.getOrNull(2)?.lowercase().orEmpty()
+                        if (owner == delPk && isHex64(target)) {
+                            if (owner == myPubkeyHex) {
+                                _state.update { s ->
+                                    val next = s.myScopedFollowAttestations - target
+                                    writeJsonStringList("scoped_follow_attestations", next)
+                                    s.copy(myScopedFollowAttestations = next)
+                                }
+                            } else if (target == myPubkeyHex) {
+                                _state.update { s -> s.copy(publicFollowersOfMe = s.publicFollowersOfMe - owner) }
+                            }
+                        }
+                    }
+                }
+                if (delIds.isNotEmpty()) {
+                    synchronized(pendingRepliesLock) {
+                        for ((_, list) in pendingRepliesByRoot) {
+                            list.removeAll { it.id.lowercase() in delIds && it.pubkey.equals(delPk, ignoreCase = true) }
+                        }
+                    }
+                    synchronized(authorGateListsLock) {
+                        var listsChanged = false
+                        delIds.forEach { if (authorGateLists.remove(it) != null) listsChanged = true }
+                        if (listsChanged) persistAuthorGateListsLocked()
+                    }
+                    _state.update { s ->
+                        val deletedOwnPostIds = s.posts
+                            .filter { it.id.lowercase() in delIds && it.authorPubkey.equals(delPk, ignoreCase = true) }
+                            .map { it.id.lowercase() }
+                            .toSet()
+                        val nextPosts = s.posts
+                            .filterNot { it.id.lowercase() in delIds && it.authorPubkey.equals(delPk, ignoreCase = true) }
+                            .map { p ->
+                                val filtered = p.replies.filterNot {
+                                    it.id.lowercase() in delIds && it.pubkey.equals(delPk, ignoreCase = true)
+                                }
+                                if (filtered.size == p.replies.size) p else p.copy(replies = filtered)
+                            }
+                        val nextBookmarks = if (deletedOwnPostIds.isNotEmpty()) {
+                            val b = s.bookmarkedPostIds - deletedOwnPostIds
+                            if (b.size != s.bookmarkedPostIds.size) writeJsonStringList("bookmarked_post_ids", b)
+                            b
+                        } else s.bookmarkedPostIds
+                        val nextPins = if (deletedOwnPostIds.isNotEmpty() && s.pinnedPostByPubkey[delPk] in deletedOwnPostIds) {
+                            val pm = s.pinnedPostByPubkey - delPk
+                            writePinnedPostsMap(pm)
+                            pm
+                        } else s.pinnedPostByPubkey
+                        val nextGates = if (deletedOwnPostIds.isNotEmpty()) s.postGates - deletedOwnPostIds else s.postGates
+                        s.copy(
+                            posts = nextPosts,
+                            bookmarkedPostIds = nextBookmarks,
+                            pinnedPostByPubkey = nextPins,
+                            postGates = nextGates
+                        )
+                    }
+                }
+                return
+            }
+            10000 -> {
+                if (myPubkeyHex.isNotBlank() && ev.pubkey.equals(myPubkeyHex, ignoreCase = true) && ev.createdAt > mutesUpdatedAt && ev.content.isNotBlank()) {
+                    ioScope.launch(ioDispatcher) {
+                        engineRepo.nip44DecryptSelf(myPubkeyHex, ev.content).onSuccess { plain ->
+                            runCatching {
+                                val obj = JSONObject(plain)
+                                val tArr = obj.optJSONArray("threads")
+                                val threads = mutableSetOf<String>()
+                                if (tArr != null) {
+                                    for (i in 0 until tArr.length().coerceAtMost(MAX_MUTED_THREADS)) {
+                                        val tid = tArr.optString(i).lowercase()
+                                        if (isHex64(tid)) threads.add(tid)
+                                    }
+                                }
+                                val wArr = obj.optJSONArray("words")
+                                val words = mutableListOf<String>()
+                                if (wArr != null) {
+                                    for (i in 0 until wArr.length().coerceAtMost(MAX_MUTED_WORDS)) {
+                                        val w = normalizeMuteWord(wArr.optString(i))
+                                        if (w.isNotEmpty()) words.add(w)
+                                    }
+                                }
+                                synchronized(stateMutationLock) {
+                                    if (ev.createdAt > mutesUpdatedAt) {
+                                        mutesUpdatedAt = ev.createdAt
+                                        vault.putString("mutes_updated_at", mutesUpdatedAt.toString())
+                                        writeJsonStringList("muted_thread_ids", threads)
+                                        writeJsonStringList("muted_words_json", words)
+                                        _state.update { it.copy(mutedThreadIds = threads, mutedWords = words) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            10001 -> {
+                val evPk = ev.pubkey.trim().lowercase()
+                if (isHex64(evPk)) {
+                    synchronized(stateMutationLock) {
+                        if (evPk == myPubkeyHex && ev.createdAt <= pinUpdatedAt) return
+                        val pinId = ev.eTags.firstOrNull()?.getOrNull(1)?.lowercase()
+                        if (evPk == myPubkeyHex) {
+                            pinUpdatedAt = ev.createdAt
+                            vault.putString("pin_updated_at", pinUpdatedAt.toString())
+                        }
+                        _state.update { s ->
+                            val next = s.pinnedPostByPubkey.toMutableMap()
+                            if (pinId != null && isHex64(pinId)) next[evPk] = pinId else next.remove(evPk)
+                            writePinnedPostsMap(next)
+                            s.copy(pinnedPostByPubkey = next)
+                        }
+                    }
+                }
+                return
+            }
+            10003 -> {
+                if (myPubkeyHex.isNotBlank() && ev.pubkey.equals(myPubkeyHex, ignoreCase = true) && ev.createdAt > bookmarksUpdatedAt && ev.content.isNotBlank()) {
+                    ioScope.launch(ioDispatcher) {
+                        engineRepo.nip44DecryptSelf(myPubkeyHex, ev.content).onSuccess { plain ->
+                            runCatching {
+                                val arr = JSONObject(plain).optJSONArray("ids")
+                                val ids = mutableSetOf<String>()
+                                if (arr != null) {
+                                    for (i in 0 until arr.length().coerceAtMost(MAX_BOOKMARKS)) {
+                                        val id = arr.optString(i).lowercase()
+                                        if (isHex64(id)) ids.add(id)
+                                    }
+                                }
+                                synchronized(stateMutationLock) {
+                                    if (ev.createdAt > bookmarksUpdatedAt) {
+                                        bookmarksUpdatedAt = ev.createdAt
+                                        vault.putString("bookmarks_updated_at", bookmarksUpdatedAt.toString())
+                                        writeJsonStringList("bookmarked_post_ids", ids)
+                                        _state.update { it.copy(bookmarkedPostIds = ids) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            33891 -> {
+                val dTag = ev.dTag?.trim()?.lowercase() ?: return
+                if (!isHex64(dTag)) return
+                val evPk = ev.pubkey.trim().lowercase()
+                val parsedBase = PostInteractionGate.parseAndValidate(dTag, ev.content, evPk, ev.createdAt) ?: return
+                val knownPost = _state.value.posts.firstOrNull { it.id.equals(dTag, ignoreCase = true) }
+                if (knownPost == null) {
+                    val pKey = "$dTag:$evPk"
+                    synchronized(pendingPostGatesLock) {
+                        val prevPending = pendingPostGates[pKey]
+                        if (prevPending == null || ev.createdAt > prevPending.updatedAt) {
+                            if (pKey !in pendingPostGates && pendingPostGates.size >= 200) {
+                                pendingPostGates.entries.firstOrNull()?.key?.let { pendingPostGates.remove(it) }
+                            }
+                            pendingPostGates[pKey] = parsedBase
+                        }
+                    }
+                    return
+                }
+                if (!knownPost.authorPubkey.equals(evPk, ignoreCase = true)) return
+                val localLists = if (evPk == myPubkeyHex) synchronized(authorGateListsLock) { authorGateLists[dTag].orEmpty() } else emptyList()
+                val parsed = if (localLists.isNotEmpty()) parsedBase.copy(allowedListDTags = localLists) else parsedBase
+                _state.update { s ->
+                    val prev = s.postGates[dTag]
+                    if (prev != null && (prev.authorPubkey != evPk || ev.createdAt <= prev.updatedAt)) s
+                    else s.copy(postGates = s.postGates + (dTag to parsed))
+                }
+                return
+            }
+            33892 -> {
+                val targetPk = ev.dTag?.trim()?.lowercase() ?: return
+                if (!isHex64(targetPk)) return
+                val evPk = ev.pubkey.trim().lowercase()
+                if (myPubkeyHex.isNotBlank() && evPk == myPubkeyHex) {
+                    _state.update { s ->
+                        val next = s.myScopedFollowAttestations + targetPk
+                        writeJsonStringList("scoped_follow_attestations", next)
+                        s.copy(myScopedFollowAttestations = next)
+                    }
+                } else if (myPubkeyHex.isNotBlank() && targetPk == myPubkeyHex && isHex64(evPk)) {
+                    _state.update { it.copy(publicFollowersOfMe = it.publicFollowersOfMe + evPk) }
+                }
+                return
+            }
             30000 -> {
-                if (ev.dTag == "sion-private-follows" &&
+                val dTag = ev.dTag.orEmpty()
+                if (dTag == "sion-private-follows" &&
                     myPubkeyHex.isNotBlank() &&
                     ev.pubkey.equals(myPubkeyHex, ignoreCase = true) &&
                     ev.createdAt > privateFollowsUpdatedAt &&
@@ -1892,9 +2261,48 @@ class SionHorizonController(
                     ioScope.launch(ioDispatcher) {
                         engineRepo.decryptPrivateFollows(ev.content).onSuccess { pks ->
                             val valid = pks.filter { Regex("^[0-9a-f]{64}$").matches(it) }.toSet()
-                            privateFollowsUpdatedAt = ev.createdAt
-                            vault.putString("private_follows_updated_at", privateFollowsUpdatedAt.toString())
-                            _state.update { it.copy(followingPubkeys = valid) }
+                            synchronized(stateMutationLock) {
+                                if (ev.createdAt > privateFollowsUpdatedAt) {
+                                    privateFollowsUpdatedAt = ev.createdAt
+                                    vault.putString("private_follows_updated_at", privateFollowsUpdatedAt.toString())
+                                    _state.update { it.copy(followingPubkeys = valid) }
+                                }
+                            }
+                        }
+                    }
+                } else if (dTag.startsWith("sion-list:") &&
+                    myPubkeyHex.isNotBlank() &&
+                    ev.pubkey.equals(myPubkeyHex, ignoreCase = true) &&
+                    ev.content.isNotBlank()
+                ) {
+                    val prev = _state.value.userLists[dTag]
+                    if (prev != null && ev.createdAt <= prev.updatedAt) return
+                    ioScope.launch(ioDispatcher) {
+                        engineRepo.nip44DecryptSelf(myPubkeyHex, ev.content).onSuccess { plain ->
+                            runCatching {
+                                val obj = JSONObject(plain)
+                                val name = obj.optString("name").trim().take(48)
+                                val deleted = obj.optBoolean("deleted", false)
+                                val mArr = obj.optJSONArray("members")
+                                val members = mutableListOf<String>()
+                                if (mArr != null) {
+                                    for (i in 0 until mArr.length().coerceAtMost(MAX_MEMBERS_PER_LIST)) {
+                                        val pk = mArr.optString(i).lowercase()
+                                        if (isHex64(pk)) members.add(pk)
+                                    }
+                                }
+                                _state.update { s ->
+                                    val cur = s.userLists[dTag]
+                                    if (cur != null && ev.createdAt <= cur.updatedAt) return@update s
+                                    val next = s.userLists.toMutableMap()
+                                    if (deleted) {
+                                        next.remove(dTag)
+                                    } else if (name.isNotEmpty() && (next.size < MAX_USER_LISTS || dTag in next)) {
+                                        next[dTag] = UserPeopleList(dTag, name, members, ev.createdAt)
+                                    }
+                                    s.copy(userLists = next)
+                                }
+                            }
                         }
                     }
                 }
@@ -1904,19 +2312,46 @@ class SionHorizonController(
         val clean = ev.content.trim()
         when (ev.kind) {
             1 -> {
-                val replyTarget = ev.eTag
-                if (!replyTarget.isNullOrBlank() && Regex("^[0-9a-fA-F]{64}$").matches(replyTarget) && clean.isNotEmpty()) {
+                val rootId = (ev.rootEventId ?: ev.eTag)?.lowercase()
+                val parentId = (ev.replyEventId ?: rootId)?.lowercase()
+                val evIdLow = ev.id.lowercase()
+                if (!rootId.isNullOrBlank() && isHex64(rootId) && clean.isNotEmpty() && rootId != evIdLow && parentId != evIdLow && evIdLow != _state.value.focusedPostId?.lowercase()) {
                     val cachedProfile = synchronized(authorProfileLock) {
                         authorProfiles[ev.pubkey.trim().lowercase()]
                     }
                     val replyAuthor = cachedProfile?.name ?: "Member ${ev.pubkey.take(6)}"
+                    val replyObj = SocialReply(
+                        id = evIdLow,
+                        author = replyAuthor,
+                        text = clean.take(MAX_REPLY_CHARS),
+                        pubkey = ev.pubkey.lowercase(),
+                        createdAt = ev.createdAt,
+                        parentId = parentId ?: rootId,
+                        rootId = rootId
+                    )
+                    val hasRoot = _state.value.posts.any { it.id.equals(rootId, ignoreCase = true) }
+                    if (!hasRoot) {
+                        synchronized(pendingRepliesLock) {
+                            if (pendingRepliesByRoot.size >= MAX_PENDING_REPLY_ROOTS && rootId !in pendingRepliesByRoot) {
+                                pendingRepliesByRoot.entries.firstOrNull()?.key?.let { pendingRepliesByRoot.remove(it) }
+                            }
+                            val buf = pendingRepliesByRoot.getOrPut(rootId) { mutableListOf() }
+                            if (buf.none { it.id.equals(evIdLow, ignoreCase = true) } && buf.size < MAX_PENDING_REPLIES_PER_ROOT) {
+                                buf.add(replyObj)
+                            }
+                        }
+                        return
+                    }
                     _state.update { s ->
-                        if (s.posts.none { it.id.equals(replyTarget, ignoreCase = true) }) return@update s
                         s.copy(
                             posts = s.posts.map { p ->
-                                if (!p.id.equals(replyTarget, ignoreCase = true)) p
-                                else if (p.replies.any { it.id == ev.id }) p
-                                else p.copy(replies = p.replies + SocialReply(ev.id, replyAuthor, clean.take(280)))
+                                if (!p.id.equals(rootId, ignoreCase = true)) p
+                                else if (p.replies.any { it.id.equals(evIdLow, ignoreCase = true) }) p
+                                else p.copy(
+                                    replies = (p.replies + replyObj)
+                                        .sortedWith(compareBy({ it.createdAt }, { it.id.lowercase() }))
+                                        .take(MAX_REPLIES_PER_THREAD)
+                                )
                             }
                         )
                     }
@@ -2027,23 +2462,50 @@ class SionHorizonController(
         val cachedProfile = synchronized(authorProfileLock) {
             authorProfiles[ev.pubkey.trim().lowercase()]
         }
+        val pidLow = ev.id.lowercase()
+        val evPkLow = ev.pubkey.trim().lowercase()
+        val drainedReplies = synchronized(pendingRepliesLock) {
+            pendingRepliesByRoot.remove(pidLow)?.toList().orEmpty()
+        }
+        val drainedGate = synchronized(pendingPostGatesLock) {
+            val match = pendingPostGates["$pidLow:$evPkLow"]
+            val prefix = "$pidLow:"
+            pendingPostGates.keys.filter { it.startsWith(prefix) }.forEach { pendingPostGates.remove(it) }
+            match
+        }
         val post = SocialPost(
             id = ev.id,
             author = cachedProfile?.name ?: "Member ${ev.pubkey.take(6)}",
             authorPubkey = ev.pubkey,
             wardId = ev.wardTag ?: _state.value.selectedWardId,
             reporterRole = "resident",
-            text = ev.content.take(500),
+            text = ev.content.take(4000),
             createdAtSec = if (ev.createdAt > 0) ev.createdAt else System.currentTimeMillis() / 1000L,
             authorHandle = cachedProfile?.handle ?: "@${ev.pubkey.take(8)}",
             fromRelay = true,
+            replies = drainedReplies
+                .distinctBy { it.id.lowercase() }
+                .sortedWith(compareBy({ it.createdAt }, { it.id.lowercase() }))
+                .take(MAX_REPLIES_PER_THREAD),
             mediaAttachments = ev.mediaAttachments,
-            quarantinedMedia = ev.quarantinedMedia
+            quarantinedMedia = ev.quarantinedMedia,
+            quotedPostId = ev.qTag,
+            loggedInOnly = ev.visibilityTag == "logged_in",
+            mentionedPubkeys = ev.pTags
         )
         _state.update { s ->
             val clearFocused = s.focusedPostId == ev.id
+            val nextGates = if (drainedGate != null) {
+                val curGate = s.postGates[pidLow]
+                if (curGate == null || drainedGate.updatedAt > curGate.updatedAt) {
+                    val localLists = if (evPkLow == myPubkeyHex) synchronized(authorGateListsLock) { authorGateLists[pidLow].orEmpty() } else emptyList()
+                    val promoted = if (localLists.isNotEmpty()) drainedGate.copy(allowedListDTags = localLists) else drainedGate
+                    s.postGates + (pidLow to promoted)
+                } else s.postGates
+            } else s.postGates
             s.copy(
                 posts = listOf(post) + s.posts.take(99),
+                postGates = nextGates,
                 focusedPostStatus = if (clearFocused) null else s.focusedPostStatus
             )
         }
@@ -2124,7 +2586,16 @@ class SionHorizonController(
             val match = s.posts.filter { it.id == focused }
             if (match.isNotEmpty()) return match
         }
-        var list = s.posts
+        val viewerPk = myPubkeyHex.lowercase()
+        val signedIn = isSignedIn()
+        var list = s.posts.filter { p ->
+            val isOwn = p.authorPubkey == "self" || (viewerPk.isNotBlank() && p.authorPubkey.equals(viewerPk, ignoreCase = true))
+            val pidLow = p.id.lowercase()
+            if (!isOwn && (pidLow in s.mutedThreadIds || matchesMutedRule(p.text, s.mutedWords))) return@filter false
+            val gate = s.postGates[pidLow]
+            if (!isOwn && ((gate?.loggedInOnly == true) || p.loggedInOnly) && !signedIn) return@filter false
+            true
+        }
         if (exploreMode && s.searchQuery.isNotBlank()) {
             val q = s.searchQuery.lowercase()
             list = list.filter {
@@ -2165,6 +2636,15 @@ class SionHorizonController(
                 listOf("role", s.reporterRole)
             )
             if (aiEdited) tags.add(listOf("ai", "edited"))
+            val quoteTarget = s.composerQuotePost
+            if (quoteTarget != null && isHex64(quoteTarget.id)) {
+                tags.add(listOf("q", quoteTarget.id.lowercase(), "", quoteTarget.authorPubkey.lowercase()))
+                if (isHex64(quoteTarget.authorPubkey)) tags.add(listOf("p", quoteTarget.authorPubkey.lowercase(), "", "quote"))
+            }
+            val pendingGate = s.composerGate
+            if (pendingGate.loggedInOnly) {
+                tags.add(listOf("sion-visibility", "logged_in"))
+            }
             var resolvedNote = attachmentNote
             if (photoAttachment != null) {
                 val up = uploadPhotoToCompliance(photoAttachment.jpegBytes)
@@ -2209,15 +2689,22 @@ class SionHorizonController(
                 createdAtSec = nowSec,
                 authorHandle = s.handle,
                 aiEdited = aiEdited,
-                attachmentNote = resolvedNote
+                attachmentNote = resolvedNote,
+                quotedPostId = quoteTarget?.id?.lowercase(),
+                loggedInOnly = pendingGate.loggedInOnly
             )
             _state.update {
                 it.copy(
                     posts = listOf(post) + it.posts,
                     communityCredits = it.communityCredits + 5,
+                    composerQuotePost = null,
+                    composerGate = PostInteractionGate(postId = ""),
                     errorBanner = null,
                     statusToast = if (sent) "Signed & posted live to relay (+5 pts)" else "Signed locally — queued for relay (+5 pts)"
                 )
+            }
+            if (!pendingGate.isDefault && isHex64(postId)) {
+                savePostInteractionGate(postId, pendingGate.copy(postId = postId.lowercase()))
             }
         }
     }
@@ -2316,33 +2803,413 @@ class SionHorizonController(
         }
     }
 
-    fun addReply(postId: String, text: String) {
+    fun addReply(postId: String, text: String, parentReplyId: String? = null) {
         if (!isUnlocked()) return
         if (!requireSignedIn("Sign in or create an account to comment or reply.")) return
-        val clean = text.trim().take(280)
+        val clean = text.trim().take(MAX_REPLY_CHARS)
         if (clean.isEmpty()) return
         val targetPost = _state.value.posts.firstOrNull { it.id == postId }
         val author = _state.value.displayName
         val localId = UUID.randomUUID().toString().take(6)
+        val nowSec = wallClockMs() / 1000L
+        val targetParent = parentReplyId?.takeIf { isHex64(it) && !it.equals(postId, ignoreCase = true) }?.lowercase()
+        val parentPubkey = if (targetParent != null) {
+            targetPost?.replies?.firstOrNull { it.id.equals(targetParent, ignoreCase = true) }?.pubkey.orEmpty()
+        } else {
+            targetPost?.authorPubkey.orEmpty()
+        }
+        val replyObj = SocialReply(
+            id = localId,
+            author = author,
+            text = clean,
+            pubkey = myPubkeyHex,
+            createdAt = nowSec,
+            parentId = targetParent ?: postId.lowercase(),
+            rootId = postId.lowercase()
+        )
         _state.update { s ->
             s.copy(
                 posts = s.posts.map { p ->
                     if (p.id != postId) p
-                    else p.copy(replies = p.replies + SocialReply(localId, author, clean))
+                    else p.copy(
+                        replies = (p.replies + replyObj)
+                            .sortedWith(compareBy({ it.createdAt }, { it.id.lowercase() }))
+                            .take(MAX_REPLIES_PER_THREAD)
+                    )
                 }
             )
         }
-        if (Regex("^[0-9a-fA-F]{64}$").matches(postId)) {
+        if (isHex64(postId)) {
             ioScope.launch(ioDispatcher) {
-                val tags = mutableListOf(listOf("e", postId, "", "reply"))
-                val authorPk = targetPost?.authorPubkey.orEmpty()
-                if (Regex("^[0-9a-fA-F]{64}$").matches(authorPk)) tags.add(listOf("p", authorPk))
-                signEventWithGuardianOrVault(1, tags, clean)
-                    .onSuccess { publishOrQueueSignedEvent(it) }
+                val tags = mutableListOf(listOf("e", postId.lowercase(), "", "root"))
+                if (targetParent != null) {
+                    tags.add(listOf("e", targetParent, "", "reply"))
+                }
+                if (isHex64(parentPubkey)) tags.add(listOf("p", parentPubkey.lowercase()))
+                signEventWithGuardianOrVault(1, tags, clean, nowUtc = nowSec)
+                    .onSuccess { signedEv ->
+                        val signedId = signedEv.optString("id").lowercase()
+                        if (isHex64(signedId)) {
+                            _state.update { s ->
+                                s.copy(
+                                    posts = s.posts.map { p ->
+                                        if (p.id != postId) p
+                                        else {
+                                            val updated = p.replies.map { r ->
+                                                if (r.id == localId) r.copy(id = signedId) else r
+                                            }.distinctBy { it.id.lowercase() }
+                                                .sortedWith(compareBy({ it.createdAt }, { it.id.lowercase() }))
+                                                .take(MAX_REPLIES_PER_THREAD)
+                                            p.copy(replies = updated)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        publishOrQueueSignedEvent(signedEv)
+                    }
                     .onFailure { err ->
                         _state.update { it.copy(errorBanner = "Reply could not be published: ${err.message}") }
                     }
             }
+        }
+    }
+
+    // --- Bluesky Post-Level Features (1:1 Parity with Web PWA) ---
+    fun openProfile(pubkeyHex: String?) {
+        val pk = pubkeyHex?.trim()?.lowercase()?.ifBlank { null } ?: myPubkeyHex.ifBlank { "self" }
+        _state.update { it.copy(profileTargetPubkey = pk, profileTab = "posts", activeView = HorizonView.PROFILE) }
+    }
+
+    fun setProfileTab(tab: String) {
+        if (tab in setOf("posts", "bookmarks", "lists")) {
+            _state.update { it.copy(profileTab = tab) }
+        }
+    }
+
+    fun startQuotePost(post: SocialPost) {
+        if (!requireSignedIn("Sign in or create an account to quote posts.")) return
+        _state.update { it.copy(composerQuotePost = post) }
+    }
+
+    fun clearComposerQuote() {
+        _state.update { it.copy(composerQuotePost = null) }
+    }
+
+    fun setComposerGate(gate: PostInteractionGate) {
+        _state.update { it.copy(composerGate = gate) }
+    }
+
+    fun revealMutedPost(postId: String) {
+        _state.update { it.copy(revealedMutedPostIds = it.revealedMutedPostIds + postId.lowercase()) }
+    }
+
+    fun getCurrentPubkeyHex(): String = myPubkeyHex
+
+    fun toggleBookmark(postId: String) {
+        if (!requireSignedIn("Sign in to bookmark posts.")) return
+        val pid = postId.lowercase()
+        if (!isHex64(pid)) return
+        val wasSaved = pid in _state.value.bookmarkedPostIds
+        if (!wasSaved && _state.value.bookmarkedPostIds.size >= MAX_BOOKMARKS) {
+            _state.update { it.copy(statusToast = "Bookmark limit reached (500)") }
+            return
+        }
+        val updated = if (wasSaved) _state.value.bookmarkedPostIds - pid else _state.value.bookmarkedPostIds + pid
+        writeJsonStringList("bookmarked_post_ids", updated)
+        _state.update {
+            it.copy(
+                bookmarkedPostIds = updated,
+                statusToast = if (wasSaved) "Bookmark removed" else "Saved to Bookmarks"
+            )
+        }
+        if (myPubkeyHex.isNotBlank()) {
+            val ts = maxOf(wallClockMs() / 1000L, bookmarksUpdatedAt + 1L)
+            bookmarksUpdatedAt = ts
+            vault.putString("bookmarks_updated_at", ts.toString())
+            ioScope.launch(ioDispatcher) {
+                val arr = JSONArray().apply { updated.take(MAX_BOOKMARKS).forEach { put(it) } }
+                val payload = JSONObject().put("ids", arr).toString()
+                engineRepo.nip44EncryptSelf(myPubkeyHex, payload).onSuccess { ct ->
+                    signEventWithGuardianOrVault(10003, emptyList(), ct, nowUtc = ts)
+                        .onSuccess { publishOrQueueSignedEvent(it) }
+                }
+            }
+        }
+    }
+
+    fun togglePinPost(postId: String) {
+        if (!requireSignedIn("Sign in to pin posts.")) return
+        val pid = postId.lowercase()
+        val pk = myPubkeyHex.ifBlank { "self" }
+        val nextPin = if (_state.value.pinnedPostByPubkey[pk] == pid) null else pid
+        val ts = maxOf(wallClockMs() / 1000L, pinUpdatedAt + 1L)
+        pinUpdatedAt = ts
+        vault.putString("pin_updated_at", ts.toString())
+        _state.update { s ->
+            val next = s.pinnedPostByPubkey.toMutableMap()
+            if (nextPin != null) next[pk] = nextPin else next.remove(pk)
+            writePinnedPostsMap(next)
+            s.copy(
+                pinnedPostByPubkey = next,
+                statusToast = if (nextPin != null) "Pinned to your profile" else "Unpinned from your profile"
+            )
+        }
+        if (isHex64(pid)) {
+            ioScope.launch(ioDispatcher) {
+                val tags = if (nextPin != null) listOf(listOf("e", nextPin)) else emptyList()
+                signEventWithGuardianOrVault(10001, tags, "", nowUtc = ts)
+                    .onSuccess { publishOrQueueSignedEvent(it) }
+            }
+        }
+    }
+
+    private fun publishEncryptedMutes(threads: Set<String>, words: List<String>) {
+        writeJsonStringList("muted_thread_ids", threads)
+        writeJsonStringList("muted_words_json", words)
+        if (myPubkeyHex.isBlank()) return
+        val ts = maxOf(wallClockMs() / 1000L, mutesUpdatedAt + 1L)
+        mutesUpdatedAt = ts
+        vault.putString("mutes_updated_at", ts.toString())
+        ioScope.launch(ioDispatcher) {
+            val tArr = JSONArray().apply { threads.take(MAX_MUTED_THREADS).forEach { put(it) } }
+            val wArr = JSONArray().apply { words.take(MAX_MUTED_WORDS).forEach { put(it) } }
+            val payload = JSONObject().put("threads", tArr).put("words", wArr).toString()
+            engineRepo.nip44EncryptSelf(myPubkeyHex, payload).onSuccess { ct ->
+                signEventWithGuardianOrVault(10000, emptyList(), ct, nowUtc = ts)
+                    .onSuccess { publishOrQueueSignedEvent(it) }
+            }
+        }
+    }
+
+    fun toggleMuteThread(postId: String) {
+        if (!requireSignedIn("Sign in to mute threads.")) return
+        val pid = postId.lowercase()
+        val cur = _state.value.mutedThreadIds
+        val next = if (pid in cur) cur - pid else (cur + pid).toList().takeLast(MAX_MUTED_THREADS).toSet()
+        _state.update {
+            it.copy(
+                mutedThreadIds = next,
+                statusToast = if (pid in cur) "Thread unmuted" else "Thread muted"
+            )
+        }
+        publishEncryptedMutes(next, _state.value.mutedWords)
+    }
+
+    fun addMutedWord(rawWord: String) {
+        if (!requireSignedIn("Sign in to mute words.")) return
+        val word = normalizeMuteWord(rawWord)
+        if (word.isEmpty()) return
+        val cur = _state.value.mutedWords
+        if (word in cur || cur.size >= MAX_MUTED_WORDS) return
+        val next = cur + word
+        _state.update { it.copy(mutedWords = next, statusToast = "Muted \"$word\"") }
+        publishEncryptedMutes(_state.value.mutedThreadIds, next)
+    }
+
+    fun removeMutedWord(word: String) {
+        val next = _state.value.mutedWords.filterNot { it == word }
+        _state.update { it.copy(mutedWords = next) }
+        publishEncryptedMutes(_state.value.mutedThreadIds, next)
+    }
+
+    fun saveUserList(name: String, members: List<String> = emptyList(), existingDTag: String? = null) {
+        if (!requireSignedIn("Sign in to create lists.")) return
+        val cleanName = name.trim().take(48)
+        if (cleanName.isEmpty()) return
+        val dTag = existingDTag ?: slugifyListId(cleanName)
+        if (_state.value.userLists.size >= MAX_USER_LISTS && dTag !in _state.value.userLists) return
+        val cleanMembers = members.filter { isHex64(it) }.map { it.lowercase() }.distinct().take(MAX_MEMBERS_PER_LIST)
+        val ts = wallClockMs() / 1000L
+        val listObj = UserPeopleList(dTag, cleanName, cleanMembers, ts)
+        _state.update { it.copy(userLists = it.userLists + (dTag to listObj), statusToast = "List \"$cleanName\" saved") }
+        publishEncryptedUserList(listObj, deleted = false)
+    }
+
+    fun deleteUserList(dTag: String) {
+        val existing = _state.value.userLists[dTag] ?: return
+        _state.update { it.copy(userLists = it.userLists - dTag, statusToast = "List deleted") }
+        publishEncryptedUserList(existing.copy(updatedAt = wallClockMs() / 1000L), deleted = true)
+    }
+
+    private fun publishEncryptedUserList(list: UserPeopleList, deleted: Boolean) {
+        if (myPubkeyHex.isBlank()) return
+        ioScope.launch(ioDispatcher) {
+            val mArr = JSONArray().apply { list.members.forEach { put(it) } }
+            val payload = JSONObject()
+                .put("name", list.name)
+                .put("members", mArr)
+                .put("deleted", deleted)
+                .toString()
+            engineRepo.nip44EncryptSelf(myPubkeyHex, payload).onSuccess { ct ->
+                signEventWithGuardianOrVault(30000, listOf(listOf("d", list.dTag)), ct, nowUtc = list.updatedAt)
+                    .onSuccess { publishOrQueueSignedEvent(it) }
+            }
+        }
+    }
+
+    fun savePostInteractionGate(postId: String, draft: PostInteractionGate) {
+        val pid = postId.lowercase()
+        if (!isHex64(pid)) return
+        val selectedLists = draft.allowedListDTags.filter { it.isNotBlank() }.take(MAX_ALLOWED_LIST_D_TAGS)
+        val salt = if (draft.replyMode == "restricted") {
+            val buf = ByteArray(16)
+            secureRandom.nextBytes(buf)
+            buf.joinToString("") { "%02x".format(it) }
+        } else ""
+        val hashes = linkedSetOf<String>()
+        if (draft.replyMode == "restricted") {
+            if (draft.allowFollowing) {
+                _state.value.followingPubkeys.filter { isHex64(it) }.forEach {
+                    hashes.add(sha256PostActorHash(pid, it, salt))
+                }
+            }
+            selectedLists.forEach { dt ->
+                _state.value.userLists[dt]?.members?.filter { isHex64(it) }?.forEach {
+                    hashes.add(sha256PostActorHash(pid, it, salt))
+                }
+            }
+        }
+        val truncatedWarning = hashes.size > MAX_ALLOWED_PUBKEY_HASHES
+        val prevTs = _state.value.postGates[pid]?.updatedAt ?: 0L
+        val ts = maxOf(wallClockMs() / 1000L, prevTs + 1L)
+        synchronized(authorGateListsLock) {
+            if (selectedLists.isNotEmpty()) authorGateLists[pid] = selectedLists else authorGateLists.remove(pid)
+            persistAuthorGateListsLocked()
+        }
+        val gate = draft.copy(
+            postId = pid,
+            authorPubkey = myPubkeyHex.lowercase(),
+            updatedAt = ts,
+            allowLists = selectedLists.isNotEmpty(),
+            gateSalt = salt,
+            allowedListDTags = selectedLists,
+            allowedPubkeyHashes = hashes.sorted().take(MAX_ALLOWED_PUBKEY_HASHES)
+        )
+        val toastMsg = if (truncatedWarning) {
+            "Only the first 500 allowed people were included in this post gate."
+        } else {
+            "Interaction settings saved"
+        }
+        _state.update { it.copy(postGates = it.postGates + (pid to gate), statusToast = toastMsg) }
+        ioScope.launch(ioDispatcher) {
+            signEventWithGuardianOrVault(33891, listOf(listOf("d", pid)), gate.toJsonString(), nowUtc = ts)
+                .onSuccess { publishOrQueueSignedEvent(it) }
+        }
+    }
+
+    fun publishScopedFollowAttestation(authorPubkey: String) {
+        if (!requireSignedIn("Sign in to confirm follow.")) return
+        val target = authorPubkey.trim().lowercase()
+        if (!isHex64(target) || target == myPubkeyHex.lowercase()) return
+        _state.update {
+            val next = it.myScopedFollowAttestations + target
+            writeJsonStringList("scoped_follow_attestations", next)
+            it.copy(
+                myScopedFollowAttestations = next,
+                statusToast = "Follow confirmed — you can reply now"
+            )
+        }
+        ioScope.launch(ioDispatcher) {
+            signEventWithGuardianOrVault(33892, listOf(listOf("d", target)), "")
+                .onSuccess { publishOrQueueSignedEvent(it) }
+        }
+    }
+
+    fun deleteOwnPost(postId: String) {
+        val pid = postId.lowercase()
+        if (!isHex64(pid)) return
+        synchronized(authorGateListsLock) {
+            if (authorGateLists.remove(pid) != null) persistAuthorGateListsLocked()
+        }
+        _state.update { s ->
+            val nextBookmarks = s.bookmarkedPostIds - pid
+            if (nextBookmarks.size != s.bookmarkedPostIds.size) writeJsonStringList("bookmarked_post_ids", nextBookmarks)
+            val ownPk = myPubkeyHex.ifBlank { "self" }
+            val nextPins = if (s.pinnedPostByPubkey[ownPk] == pid) {
+                val pm = s.pinnedPostByPubkey - ownPk
+                writePinnedPostsMap(pm)
+                pm
+            } else s.pinnedPostByPubkey
+            s.copy(
+                posts = s.posts.filterNot { it.id.equals(pid, ignoreCase = true) },
+                bookmarkedPostIds = nextBookmarks,
+                pinnedPostByPubkey = nextPins,
+                postGates = s.postGates - pid,
+                focusedPostStatus = if (s.focusedPostId?.equals(pid, ignoreCase = true) == true) "This post was deleted by its author." else s.focusedPostStatus,
+                statusToast = "Post deleted"
+            )
+        }
+        ioScope.launch(ioDispatcher) {
+            signEventWithGuardianOrVault(5, listOf(listOf("e", pid)), "deleted by author")
+                .onSuccess { publishOrQueueSignedEvent(it) }
+        }
+    }
+
+    fun translatePost(post: SocialPost) {
+        val pid = post.id
+        val cur = _state.value.translatedPosts[pid]
+        if (cur != null) {
+            _state.update { s ->
+                s.copy(translatedPosts = s.translatedPosts + (pid to cur.copy(showOriginal = !cur.showOriginal)))
+            }
+            return
+        }
+        val text = post.text.trim().take(1000)
+        if (text.isEmpty()) return
+        val target = _state.value.language.substringBefore("-").lowercase().ifBlank { "en" }
+        val client = networkClient
+        if (client == null) {
+            _state.update { it.copy(statusToast = "Translation unavailable offline") }
+            return
+        }
+        _state.update { it.copy(translatingPostIds = it.translatingPostIds + pid) }
+        ioScope.launch(ioDispatcher) {
+            val reqBody = JSONObject()
+                .put("text", text)
+                .put("source", "auto")
+                .put("target", target)
+                .toString()
+            val res = client.postBoundedJson(deriveTranslateEndpoint(), reqBody)
+            res.onSuccess { raw ->
+                runCatching {
+                    val obj = JSONObject(raw)
+                    val out = obj.optString("translatedText")
+                    val src = obj.optString("detectedSource", "auto")
+                    if (obj.optBoolean("ok", false) && out.isNotBlank()) {
+                        _state.update { s ->
+                            s.copy(
+                                translatingPostIds = s.translatingPostIds - pid,
+                                translatedPosts = s.translatedPosts + (pid to PostTranslationState(out, src, target, false))
+                            )
+                        }
+                    } else {
+                        _state.update { s ->
+                            s.copy(translatingPostIds = s.translatingPostIds - pid, statusToast = "Translation unavailable right now")
+                        }
+                    }
+                }.onFailure {
+                    _state.update { s ->
+                        s.copy(translatingPostIds = s.translatingPostIds - pid, statusToast = "Translation unavailable right now")
+                    }
+                }
+            }.onFailure {
+                _state.update { s ->
+                    s.copy(translatingPostIds = s.translatingPostIds - pid, statusToast = "Translation unavailable right now")
+                }
+            }
+        }
+    }
+
+    fun sendPostViaChat(post: SocialPost, roomId: String? = null, recipientPubkey: String? = null) {
+        if (!requireSignedIn("Sign in to send posts via chat.")) return
+        val msgText = "${post.text.take(120)}\nhttps://sionhub.com/?post=${post.id.lowercase()}"
+        if (!roomId.isNullOrBlank()) {
+            sendGroupMessage(roomId, msgText)
+            _state.update { it.copy(statusToast = "Post sent to group chat") }
+        } else if (!recipientPubkey.isNullOrBlank()) {
+            sendDirectMessage(recipientPubkey, msgText)
+            _state.update { it.copy(statusToast = "Post sent via private chat") }
         }
     }
 
@@ -3376,9 +4243,15 @@ class SionHorizonController(
         synchronized(myReactionEventIds) { myReactionEventIds.clear() }
         synchronized(myRepostEventIds) { myRepostEventIds.clear() }
         synchronized(seenReactionRepostEventIds) { seenReactionRepostEventIds.clear() }
+        synchronized(pendingRepliesLock) { pendingRepliesByRoot.clear() }
+        synchronized(pendingPostGatesLock) { pendingPostGates.clear() }
+        synchronized(authorGateListsLock) { authorGateLists.clear() }
         clearBlossomImageCache()
         onClearUiCachesHook()
         privateFollowsUpdatedAt = 0L
+        bookmarksUpdatedAt = 0L
+        mutesUpdatedAt = 0L
+        pinUpdatedAt = 0L
         myPubkeyHex = ""
         onDuressWipe()
         onDuressWipeHook()
@@ -3400,6 +4273,11 @@ class SionHorizonController(
                 scraperIpConsent = false,
                 ageTier = AgeTier.MINOR_UNDER18,
                 hasPinsConfigured = false,
+                myPublicFollows = emptySet(),
+                profileTargetPubkey = null,
+                profileTab = "posts",
+                focusedPostId = null,
+                focusedPostStatus = null,
                 displayName = "Member",
                 handle = "@member",
                 errorBanner = if (wipedOk) null else "Partial wipe warning — remove app data in Android settings."

@@ -55,8 +55,14 @@ pub enum CivicEventKind {
     ZapGoal = 9041,
     /// NIP-61 Cashu P2PK Nutzap Micropayment Receipt (disabled for India INR)
     CashuNutzap = 9321,
+    /// NIP-51 Mute List (private NIP-44 self-encrypted threads + words)
+    MuteList = 10000,
+    /// NIP-51 Pin List (author pinned post event ID)
+    PinList = 10001,
     /// NIP-65 Relay List Metadata (Outbox / Inbox Gossip Routing; also replaces legacy 10051)
     RelayListMetadata = 10002,
+    /// NIP-51 Bookmark List (private NIP-44 self-encrypted post IDs)
+    BookmarkList = 10003,
     /// NIP-51 Interests List (local on-device preference list; interest *sets* are kind 30015)
     InterestList = 10015,
     /// NIP-85 Trusted Assertion Provider Declaration
@@ -117,6 +123,10 @@ pub enum CivicEventKind {
     BreakingAlertEpochMarker = 33889,
     /// SION-SPEC-05 Signed Compute Grant Notice (parameterized replaceable)
     ComputeGrantNotice = 33890,
+    /// SION-SPEC-06 Author-Signed Post Interaction Settings (`d = post_id`, reply/quote/visibility gate)
+    PostInteractionSettings = 33891,
+    /// SION-SPEC-06 Scoped Single-Author Follow Attestation (`d = author_pubkey`, proves follow without public kind:3)
+    ScopedFollowAttestation = 33892,
 }
 
 impl CivicEventKind {
@@ -154,7 +164,10 @@ impl CivicEventKind {
             5128 => Some(Self::NsiteManifest),
             9041 => Some(Self::ZapGoal),
             9321 => Some(Self::CashuNutzap),
+            10000 => Some(Self::MuteList),
+            10001 => Some(Self::PinList),
             10002 => Some(Self::RelayListMetadata),
+            10003 => Some(Self::BookmarkList),
             10015 => Some(Self::InterestList),
             10040 => Some(Self::TrustedAssertionProviders),
             10051 => Some(Self::MarmotRelayList),
@@ -182,6 +195,8 @@ impl CivicEventKind {
             33888 => Some(Self::MiniAppManifest),
             33889 => Some(Self::BreakingAlertEpochMarker),
             33890 => Some(Self::ComputeGrantNotice),
+            33891 => Some(Self::PostInteractionSettings),
+            33892 => Some(Self::ScopedFollowAttestation),
             _ => None,
         }
     }
@@ -398,6 +413,23 @@ mod sira_kinds_tests {
             Some(CivicEventKind::ComputeGrantNotice)
         );
         assert!(CivicEventKind::ComputeGrantNotice.is_parameterized_replaceable());
+        assert_eq!(CivicEventKind::from_u16(10000), Some(CivicEventKind::MuteList));
+        assert_eq!(CivicEventKind::from_u16(10001), Some(CivicEventKind::PinList));
+        assert_eq!(CivicEventKind::from_u16(10003), Some(CivicEventKind::BookmarkList));
+        assert_eq!(
+            CivicEventKind::from_u16(33891),
+            Some(CivicEventKind::PostInteractionSettings)
+        );
+        assert_eq!(
+            CivicEventKind::from_u16(33892),
+            Some(CivicEventKind::ScopedFollowAttestation)
+        );
+        assert!(CivicEventKind::PostInteractionSettings.is_parameterized_replaceable());
+        assert!(CivicEventKind::ScopedFollowAttestation.is_parameterized_replaceable());
+        assert!(!CivicEventKind::PostInteractionSettings.is_private_transport_only());
+        assert!(!CivicEventKind::PostInteractionSettings.is_immutable_accountability_record());
+        assert!(!CivicEventKind::ScopedFollowAttestation.is_private_transport_only());
+        assert!(!CivicEventKind::ScopedFollowAttestation.is_immutable_accountability_record());
     }
 
     #[test]

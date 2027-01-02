@@ -4,8 +4,30 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=54";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=54";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=55";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=55";
+import {
+  MAX_BOOKMARKS,
+  MAX_MEMBERS_PER_LIST,
+  MAX_MUTED_THREADS,
+  MAX_MUTED_WORDS,
+  MAX_REPLIES_PER_THREAD,
+  MAX_REPLY_CHARS,
+  MAX_USER_LISTS,
+  computePostActorHashHex,
+  defaultInteractionGate,
+  evaluatePostInteractionGate,
+  extractQuotedPostId,
+  matchesMutedRule,
+  normalizeMuteWord,
+  normalizeReplyRecord,
+  orderThreadReplies,
+  parseNip10ThreadRefs,
+  slugifyListId,
+  sortRepliesAscending,
+  validateAndNormalizeGate,
+} from "./post_features.js?v=55";
+export { parseNip10ThreadRefs, orderThreadReplies, evaluatePostInteractionGate };
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   SAFE_BLOSSOM_MIMES,
@@ -797,6 +819,7 @@ export function buildPostDeepLinkFilters(postId) {
   return [
     { ids: [postId] },
     { kinds: [1, 5, 6, 7], "#e": [postId], limit: 200 },
+    { kinds: [33891], "#d": [postId], limit: 5 },
   ];
 }
 
@@ -955,7 +978,9 @@ class LiveRelayClient {
   _attachSocketHandlers(ws, isPrimary) {
     ws.addEventListener("open", () => {
       if (isPrimary) this.onStatus(true);
-      ws.send(JSON.stringify(["REQ", "sion-live", { kinds: [0, 1, 3, 6, 7, 14, 443, 444, 445, 1018, 1059, 1068, 10002, 29211, 30000, 30311, 30405, 30443, 30880, 30882], limit: 200 }]));
+      ws.send(JSON.stringify(["REQ", "sion-live", { kinds: [0, 1, 5, 6, 7, 14, 443, 444, 445, 1018, 1059, 1068, 10002, 29211, 30311, 30405, 30443, 30880, 30882], limit: 250 }]));
+      ws.send(JSON.stringify(["REQ", "sion-gates", { kinds: [33891, 33892], limit: 200 }]));
+      ws.send(JSON.stringify(["REQ", "sion-lists", { kinds: [3, 10000, 10001, 10003, 30000], limit: 150 }]));
       if (this.focusedPostId && (isPrimary || this._isAdultConfirmed())) {
         this._sendFocusedPostReq(ws);
       }
@@ -1410,7 +1435,80 @@ function mountBrowserUi() {
     }
     return post.reactionCounts;
   }
-  const replyStore = loadJsonStorage("replies", {});
+  const MAX_REPLY_ROOTS = 200;
+  const MAX_PENDING_GATES = 200;
+  const rawReplyStore = loadJsonStorage("replies", {});
+  const replyStore = {};
+  if (rawReplyStore && typeof rawReplyStore === "object" && !Array.isArray(rawReplyStore)) {
+    const entries = Object.entries(rawReplyStore).slice(-MAX_REPLY_ROOTS);
+    for (const [k, list] of entries) {
+      if (!Array.isArray(list)) continue;
+      const rk = k.toLowerCase();
+      replyStore[rk] = sortRepliesAscending(
+        list.map((r) => normalizeReplyRecord(r, rk)).filter(Boolean)
+      ).slice(0, MAX_REPLIES_PER_THREAD);
+    }
+  }
+  function ensureReplyRootBucket(rootId) {
+    const rk = String(rootId || "").toLowerCase();
+    if (!Object.hasOwn(replyStore, rk)) {
+      const keys = Object.keys(replyStore);
+      if (keys.length >= MAX_REPLY_ROOTS) {
+        const dropKey = keys.find((k) => k !== String(activeDeepLinkPostId || "").toLowerCase()) || keys[0];
+        if (dropKey) delete replyStore[dropKey];
+      }
+      replyStore[rk] = [];
+    }
+    return replyStore[rk];
+  }
+  const bookmarkedIds = new Set(
+    (Array.isArray(loadJsonStorage("bookmarks", [])) ? loadJsonStorage("bookmarks", []) : [])
+      .filter((x) => isValidNostrEventId(x))
+      .slice(0, MAX_BOOKMARKS)
+  );
+  let bookmarksUpdatedAt = Number(loadJsonStorage("bookmarks_updated_at", 0)) || 0;
+  const pinnedPostByPubkey = new Map(Object.entries(loadPlainObject("pinned_posts")));
+  let pinUpdatedAt = Number(loadJsonStorage("pin_updated_at", 0)) || 0;
+  const mutedThreads = new Set(
+    (Array.isArray(loadJsonStorage("muted_threads", [])) ? loadJsonStorage("muted_threads", []) : [])
+      .filter((x) => isValidNostrEventId(x))
+      .slice(0, MAX_MUTED_THREADS)
+  );
+  let mutedWords = (Array.isArray(loadJsonStorage("muted_words", [])) ? loadJsonStorage("muted_words", []) : [])
+    .map((w) => normalizeMuteWord(w))
+    .filter(Boolean)
+    .slice(0, MAX_MUTED_WORDS);
+  let mutesUpdatedAt = Number(loadJsonStorage("mutes_updated_at", 0)) || 0;
+  const userLists = new Map(Object.entries(loadPlainObject("user_lists")));
+  const postGates = new Map();
+  for (const [pid, g] of Object.entries(loadPlainObject("post_gates"))) {
+    const norm = validateAndNormalizeGate(pid, g);
+    if (norm) postGates.set(pid.toLowerCase(), { gate: norm, authorPubkey: String(g?.authorPubkey || ""), updatedAt: Number(g?.updatedAt) || 0 });
+  }
+  const pendingPostGates = new Map(); // `${postId}:${authorPubkey}` -> { gate, authorPubkey, updatedAt }
+  const authorGateLists = new Map(); // local-only postId -> string[] (never published plaintext)
+  for (const [pid, lists] of Object.entries(loadPlainObject("author_gate_lists"))) {
+    if (isValidNostrEventId(pid) && Array.isArray(lists)) {
+      authorGateLists.set(pid.toLowerCase(), lists.filter((s) => typeof s === "string").slice(0, 20));
+    }
+  }
+  const myPublicFollows = new Set();
+  const publicFollowersOfMe = new Set();
+  const myScopedFollowAttestations = new Set(
+    (Array.isArray(loadJsonStorage("scoped_follow_attestations", [])) ? loadJsonStorage("scoped_follow_attestations", []) : [])
+      .filter((x) => isValidNostrEventId(x))
+  );
+  const translatedPosts = new Map(); // postId -> { text, source, target, showOriginal }
+  const translatingPostIds = new Set();
+  const revealedMutedIds = new Set();
+  const activeReplyTargetByPost = new Map(); // postId -> { parentId, parentPubkey, label }
+  let composerGate = defaultInteractionGate("");
+  let composerQuotePost = null;
+  let editingGatePostId = "";
+  let chatSharePost = null;
+  let pendingDeletePostId = "";
+  let profileTargetPubkey = "";
+  let profileTab = "posts";
   let pollVotes = loadJsonStorage("pollVotes", { opt1: 42, opt2: 37, voted: "" });
   let creditsBalance = Number(loadJsonStorage("credits", 120)) || 120;
 
@@ -1860,7 +1958,7 @@ function mountBrowserUi() {
     if ($("social-avatar")) $("social-avatar").textContent = signedIn ? ini : "S";
     if ($("profile-name")) $("profile-name").value = profile.name || "";
     if ($("profile-handle")) $("profile-handle").value = profile.handle || "";
-    for (const id of ["btn-menu-lock", "btn-menu-switch-account", "btn-menu-signout", "btn-vault-switch-account", "btn-vault-signout"]) {
+    for (const id of ["btn-menu-lock", "btn-menu-switch-account", "btn-menu-signout", "btn-vault-switch-account", "btn-vault-signout", "btn-menu-profile", "btn-menu-muted-words"]) {
       if ($(id)) $(id).hidden = !signedIn;
     }
     if (signedIn && $("guest-post-banner")) $("guest-post-banner").hidden = true;
@@ -2015,7 +2113,7 @@ function mountBrowserUi() {
   }
 
   function switchView(nextView) {
-    const allowed = ["feed", "explore", "apps", "civic-fix", "polls", "bazaar", "node", "chat", "official-desk"];
+    const allowed = ["feed", "explore", "apps", "civic-fix", "polls", "bazaar", "node", "chat", "official-desk", "profile"];
     if (!allowed.includes(nextView)) return false;
     const flagId = VIEW_TO_FLAG[nextView];
     if (flagId && !isFeatureEnabled(flagId)) {
@@ -2050,7 +2148,9 @@ function mountBrowserUi() {
       node: "Phone Node",
       chat: "Messages",
       "official-desk": "Official Desk",
+      profile: "Profile",
     };
+    if (nextView === "profile") renderProfileView();
     if ($("mobile-view-title")) $("mobile-view-title").textContent = VIEW_TITLES[nextView] || "SiON";
     if ($("btn-mobile-fab")) $("btn-mobile-fab").hidden = nextView !== "feed";
     if (nextView === "bazaar") {
@@ -2452,11 +2552,71 @@ function mountBrowserUi() {
     }
     card.dataset.postId = post.id;
 
+    const gateRecord = postGates.get(String(post.id || "").toLowerCase());
+    const activeGate = gateRecord?.gate || null;
+    const isOwnPost = Boolean(profile.pubkeyHex && post.pubkey === profile.pubkeyHex);
+    const gateEval = evaluatePostInteractionGate(post, activeGate, profile.pubkeyHex, {
+      signedIn: isSignedIn(),
+      viewerFollowsAuthor: following.has(post.pubkey),
+      isPublicFollower: myPublicFollows.has(post.pubkey),
+      hasScopedFollowAttestation: myScopedFollowAttestations.has(post.pubkey),
+      actorHash: isSignedIn() && profile.pubkeyHex
+        ? sha256Hex(
+            activeGate?.gate_salt
+              ? `${activeGate.gate_salt.toLowerCase()}:${String(post.id || "").toLowerCase()}:${profile.pubkeyHex.toLowerCase()}`
+              : `${String(post.id || "").toLowerCase()}:${profile.pubkeyHex.toLowerCase()}`
+          )
+        : "",
+    });
+
+    if (!gateEval.visibleToViewer && !isOwnPost) {
+      card.classList.add("post-card-locked");
+      const lockMsg = document.createElement("p");
+      lockMsg.className = "micro-muted";
+      lockMsg.textContent = "This post is only visible to signed-in SiON members.";
+      const signInBtn = document.createElement("button");
+      signInBtn.type = "button";
+      signInBtn.className = "btn-horizon-primary btn-compact";
+      signInBtn.textContent = "Sign In to View";
+      signInBtn.addEventListener("click", () => requireSignedIn("Sign in to view this post."));
+      card.append(lockMsg, signInBtn);
+      return card;
+    }
+
+    const isMutedPost = !isOwnPost && !revealedMutedIds.has(post.id) && (
+      mutedThreads.has(String(post.id || "").toLowerCase()) ||
+      matchesMutedRule(post.text, mutedWords)
+    );
+    if (isMutedPost && options.isSpotlight) {
+      const mMsg = document.createElement("p");
+      mMsg.className = "micro-muted";
+      mMsg.textContent = "This post matches a muted word or thread.";
+      const revealBtn = document.createElement("button");
+      revealBtn.type = "button";
+      revealBtn.className = "btn-back-pill btn-compact";
+      revealBtn.textContent = "Show anyway";
+      revealBtn.addEventListener("click", () => {
+        revealedMutedIds.add(post.id);
+        renderFocusedPost();
+      });
+      card.append(mMsg, revealBtn);
+      return card;
+    }
+
+    if (options.isPinned) {
+      const pinBadge = document.createElement("div");
+      pinBadge.className = "post-pinned-badge";
+      pinBadge.textContent = "Pinned";
+      card.appendChild(pinBadge);
+    }
+
     const head = document.createElement("div");
     head.className = "post-head";
 
-    const authorRow = document.createElement("div");
-    authorRow.className = "post-author-row";
+    const authorRow = document.createElement("button");
+    authorRow.type = "button";
+    authorRow.className = "post-author-row post-author-btn";
+    authorRow.addEventListener("click", () => openProfile(post.pubkey));
     const av = document.createElement("div");
     av.className = "user-avatar-sm";
     av.textContent = initialsOf(post.authorName);
@@ -2476,6 +2636,7 @@ function mountBrowserUi() {
     const isFollowed = following.has(post.pubkey);
     followBtn.className = "follow-pill-btn" + (isFollowed ? " following" : "");
     followBtn.textContent = isFollowed ? t(lang, "followingBtn") : t(lang, "followBtn");
+    followBtn.hidden = isOwnPost;
     followBtn.addEventListener("click", async () => {
       if (!requireSignedIn("Sign in or create an account to follow neighbors.")) return;
       if (following.has(post.pubkey)) following.delete(post.pubkey);
@@ -2484,6 +2645,7 @@ function mountBrowserUi() {
       renderFocusedPost();
       renderSocialFeed();
       renderExploreFeed();
+      if (activeView === "profile") renderProfileView();
       publishEncryptedPrivateFollows().catch(() => null);
     });
 
@@ -2514,6 +2676,67 @@ function mountBrowserUi() {
         }
       }
       card.appendChild(p);
+    }
+
+    // Inline Translation result (plain textContent only — zero XSS risk)
+    const trState = translatedPosts.get(post.id);
+    if (translatingPostIds.has(post.id)) {
+      const trLoading = document.createElement("p");
+      trLoading.className = "post-translation-box micro-muted";
+      trLoading.textContent = "Translating...";
+      card.appendChild(trLoading);
+    } else if (trState && !trState.showOriginal) {
+      const trBox = document.createElement("div");
+      trBox.className = "post-translation-box";
+      const trHead = document.createElement("div");
+      trHead.className = "post-translation-head";
+      const trLabel = document.createElement("small");
+      trLabel.className = "micro-muted";
+      trLabel.textContent = `Translated from ${trState.source || "auto"} (${trState.engine || "private"})`;
+      const trToggle = document.createElement("button");
+      trToggle.type = "button";
+      trToggle.className = "btn-link-subtle";
+      trToggle.textContent = "Show original";
+      trToggle.addEventListener("click", () => {
+        trState.showOriginal = true;
+        scheduleRender({ focused: true, social: true, explore: true });
+      });
+      trHead.append(trLabel, trToggle);
+      const trBody = document.createElement("p");
+      trBody.className = "post-body";
+      trBody.textContent = trState.text;
+      trBox.append(trHead, trBody);
+      card.appendChild(trBox);
+    }
+
+    // Embedded Quote Card (strictly depth cap = 1)
+    if (post.quotedPostId && !options.isQuoteEmbed) {
+      const qTarget = socialPosts.find((sp) => sp.id === post.quotedPostId);
+      const qCard = document.createElement("div");
+      qCard.className = "quoted-post-card";
+      if (qTarget) {
+        const qHead = document.createElement("div");
+        qHead.className = "quoted-post-head";
+        const qAuth = document.createElement("strong");
+        qAuth.textContent = qTarget.authorName;
+        const qHdl = document.createElement("small");
+        qHdl.className = "micro-muted";
+        qHdl.textContent = qTarget.handle;
+        qHead.append(qAuth, qHdl);
+        const qBody = document.createElement("p");
+        qBody.className = "post-quote-body";
+        qBody.textContent = String(qTarget.text || "").slice(0, 280);
+        qCard.append(qHead, qBody);
+        qCard.addEventListener("click", () => {
+          openSharedPostSpotlight(qTarget.id);
+        });
+      } else {
+        const qMissing = document.createElement("small");
+        qMissing.className = "micro-muted";
+        qMissing.textContent = `Quoted post (${post.quotedPostId.slice(0, 10)}…)`;
+        qCard.appendChild(qMissing);
+      }
+      card.appendChild(qCard);
     }
 
     const rawImgFallback = sanitizeMediaDataUrl(post.imageDataUrl, "image");
@@ -2699,55 +2922,71 @@ function mountBrowserUi() {
     actionsRow.setAttribute("role", "group");
     actionsRow.setAttribute("aria-label", "Post actions");
 
-    const replies = Array.isArray(replyStore[post.id]) ? replyStore[post.id] : [];
+    const rawReplies = Array.isArray(replyStore[post.id]) ? replyStore[post.id] : [];
+    const orderedReplies = orderThreadReplies(post, rawReplies);
     const replyToggle = document.createElement("button");
     replyToggle.type = "button";
     replyToggle.className = "post-act-btn";
     replyToggle.setAttribute("aria-label", t(lang, "replyBtn"));
     replyToggle.appendChild(createIconSvg("comment"));
-    replyToggle.appendChild(document.createTextNode(String(replies.length)));
+    replyToggle.appendChild(document.createTextNode(String(orderedReplies.length)));
 
     const isReposted = repostedIds.has(post.id);
     const repostBtn = document.createElement("button");
     repostBtn.type = "button";
     repostBtn.className = "post-act-btn" + (isReposted ? " is-reposted" : "");
-    repostBtn.setAttribute("aria-pressed", isReposted ? "true" : "false");
-    repostBtn.setAttribute("aria-label", t(lang, isReposted ? "undoRepostBtn" : "repostBtn"));
-    repostBtn.title = t(lang, isReposted ? "undoRepostBtn" : "repostBtn");
+    repostBtn.setAttribute("aria-label", "Repost or quote");
+    repostBtn.title = "Repost or quote";
     repostBtn.appendChild(createIconSvg("repost"));
     repostBtn.appendChild(document.createTextNode(String(post.reposts)));
-    repostBtn.addEventListener("click", async () => {
-      if (!requireSignedIn("Sign in or create an account to repost.")) return;
-      if (repostedIds.has(post.id)) {
-        const prevEvId = repostEventIds[post.id];
-        repostedIds.delete(post.id);
-        delete repostEventIds[post.id];
-        seenRepostByActor.delete(`${post.id}:${profile.pubkeyHex}`);
-        if (prevEvId) reactionEventMeta.delete(prevEvId);
-        post.reposts = Math.max(0, (Number(post.reposts) || 0) - 1);
-        saveJsonStorage("reposted", Array.from(repostedIds));
-        saveJsonStorage("repostEventIds", repostEventIds);
-        renderFocusedPost();
-        renderSocialFeed();
-        renderExploreFeed();
-        if (prevEvId && typeof prevEvId === "string" && /^[0-9a-f]{64}$/i.test(prevEvId)) {
-          const delEv = await signWithGuardianOrLocal(5, [["e", prevEvId]], "undo repost");
-          await relay.publish(delEv);
-        }
-      } else {
-        const ev = await signWithGuardianOrLocal(6, [["e", post.id]], "");
-        repostedIds.add(post.id);
-        repostEventIds[post.id] = ev.id;
-        setBoundedMap(seenRepostByActor, `${post.id}:${profile.pubkeyHex}`, ev.id);
-        setBoundedMap(reactionEventMeta, ev.id, { type: "repost", postId: post.id, pubkey: profile.pubkeyHex });
-        post.reposts = (Number(post.reposts) || 0) + 1;
-        saveJsonStorage("reposted", Array.from(repostedIds));
-        saveJsonStorage("repostEventIds", repostEventIds);
-        renderFocusedPost();
-        renderSocialFeed();
-        renderExploreFeed();
-        await relay.publish(ev);
-      }
+    repostBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openPostActionMenu(repostBtn, [
+        {
+          label: isReposted ? t(lang, "undoRepostBtn") : t(lang, "repostBtn"),
+          onSelect: async () => {
+            if (!requireSignedIn("Sign in or create an account to repost.")) return;
+            if (repostedIds.has(post.id)) {
+              const prevEvId = repostEventIds[post.id];
+              repostedIds.delete(post.id);
+              delete repostEventIds[post.id];
+              seenRepostByActor.delete(`${post.id}:${profile.pubkeyHex}`);
+              if (prevEvId) reactionEventMeta.delete(prevEvId);
+              post.reposts = Math.max(0, (Number(post.reposts) || 0) - 1);
+              saveJsonStorage("reposted", Array.from(repostedIds));
+              saveJsonStorage("repostEventIds", repostEventIds);
+              renderFocusedPost();
+              renderSocialFeed();
+              renderExploreFeed();
+              if (prevEvId && typeof prevEvId === "string" && /^[0-9a-f]{64}$/i.test(prevEvId)) {
+                const delEv = await signWithGuardianOrLocal(5, [["e", prevEvId]], "undo repost");
+                await relay.publish(delEv);
+              }
+            } else {
+              const ev2 = await signWithGuardianOrLocal(6, [["e", post.id]], "");
+              repostedIds.add(post.id);
+              repostEventIds[post.id] = ev2.id;
+              setBoundedMap(seenRepostByActor, `${post.id}:${profile.pubkeyHex}`, ev2.id);
+              setBoundedMap(reactionEventMeta, ev2.id, { type: "repost", postId: post.id, pubkey: profile.pubkeyHex });
+              post.reposts = (Number(post.reposts) || 0) + 1;
+              saveJsonStorage("reposted", Array.from(repostedIds));
+              saveJsonStorage("repostEventIds", repostEventIds);
+              renderFocusedPost();
+              renderSocialFeed();
+              renderExploreFeed();
+              await relay.publish(ev2);
+            }
+          },
+        },
+        {
+          label: gateEval.canQuote ? "Quote post" : "Quote posts disabled",
+          disabled: !gateEval.canQuote,
+          onSelect: () => {
+            if (!requireSignedIn("Sign in or create an account to quote posts.")) return;
+            startQuotePost(post);
+          },
+        },
+      ]);
     });
 
     const reactTrigger = document.createElement("button");
@@ -2792,97 +3031,306 @@ function mountBrowserUi() {
     });
 
     actionsRow.append(replyToggle, repostBtn, reactTrigger);
+    // Bookmark toggle button (private NIP-51 kind:10003)
+    const isBookmarked = bookmarkedIds.has(String(post.id || "").toLowerCase());
+    const bookmarkBtn = document.createElement("button");
+    bookmarkBtn.type = "button";
+    bookmarkBtn.className = "post-act-btn" + (isBookmarked ? " is-bookmarked" : "");
+    bookmarkBtn.setAttribute("aria-pressed", isBookmarked ? "true" : "false");
+    bookmarkBtn.setAttribute("aria-label", isBookmarked ? "Remove bookmark" : "Bookmark post");
+    bookmarkBtn.title = isBookmarked ? "Bookmarked" : "Bookmark";
+    bookmarkBtn.appendChild(createSvgPaths([
+      "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z",
+    ], isBookmarked));
+    bookmarkBtn.addEventListener("click", async () => {
+      if (!requireSignedIn("Sign in to bookmark posts.")) return;
+      await toggleBookmarkPost(post.id);
+    });
+    actionsRow.appendChild(bookmarkBtn);
+
     if (isValidNostrEventId(post.id)) {
+      // Share Menu (Screenshot 1: Send via chat, Share via..., Copy link to post, conditional note)
       const shareBtn = document.createElement("button");
       shareBtn.type = "button";
       shareBtn.className = "post-act-btn";
-      shareBtn.setAttribute("aria-label", "Share post link");
-      const shSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-      shSvg.setAttribute("width", "17");
-      shSvg.setAttribute("height", "17");
-      shSvg.setAttribute("viewBox", "0 0 24 24");
-      shSvg.setAttribute("fill", "none");
-      shSvg.setAttribute("stroke", "currentColor");
-      shSvg.setAttribute("stroke-width", "2");
-      shSvg.setAttribute("stroke-linecap", "round");
-      shSvg.setAttribute("stroke-linejoin", "round");
-      shSvg.setAttribute("aria-hidden", "true");
-      for (const d of ["M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8", "m16 6-4-4-4 4", "M12 2v13"]) {
-        const sp = document.createElementNS("http://www.w3.org/2000/svg", "path");
-        sp.setAttribute("d", d);
-        shSvg.appendChild(sp);
-      }
-      shareBtn.appendChild(shSvg);
-      shareBtn.addEventListener("click", async () => {
+      shareBtn.setAttribute("aria-label", "Share post");
+      shareBtn.setAttribute("aria-haspopup", "menu");
+      shareBtn.title = "Share";
+      shareBtn.appendChild(createSvgPaths([
+        "M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8",
+        "m16 6-4-4-4 4",
+        "M12 2v13",
+      ], false));
+      shareBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
         const url = `${location.origin}/?post=${post.id}`;
-        try {
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(url);
-            showToast("Post link copied");
-          } else {
-            showToast(url);
-          }
-        } catch {
-          showToast(url);
-        }
+        const items = [
+          {
+            label: "Send via chat",
+            onSelect: () => {
+              if (!requireSignedIn("Sign in to send posts via chat.")) return;
+              openSendViaChatDialog(post);
+            },
+          },
+          {
+            label: "Share via...",
+            onSelect: async () => {
+              if (navigator.share) {
+                try {
+                  await navigator.share({ title: `${post.authorName} on SiON`, text: String(post.text || "").slice(0, 160), url });
+                  return;
+                } catch (err) {
+                  if (err?.name === "AbortError") return;
+                }
+              }
+              await copyTextWithFallback(url, "Post link copied");
+            },
+          },
+          { separator: true },
+          {
+            label: "Copy link to post",
+            onSelect: () => copyTextWithFallback(url, "Post link copied"),
+          },
+        ];
+        const footerNote = activeGate?.logged_in_only
+          ? "Note: This post is only visible to logged-in users."
+          : "";
+        openPostActionMenu(shareBtn, items, footerNote);
       });
       actionsRow.appendChild(shareBtn);
     }
+
+    // Overflow More Menu (•••): Translate, Copy text, Pin, Mute thread, Mute words, Interaction settings, Delete
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "post-act-btn";
+    moreBtn.setAttribute("aria-label", "More post actions");
+    moreBtn.setAttribute("aria-haspopup", "menu");
+    moreBtn.title = "More";
+    moreBtn.textContent = "•••";
+    moreBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const postIdLow = String(post.id || "").toLowerCase();
+      const isPinned = isOwnPost && pinnedPostByPubkey.get(profile.pubkeyHex) === postIdLow;
+      const isThreadMuted = mutedThreads.has(postIdLow);
+      const isTranslated = Boolean(trState && !trState.showOriginal);
+      const items = [
+        {
+          label: isTranslated ? "Show original" : "Translate",
+          onSelect: () => translatePostText(post),
+        },
+        {
+          label: "Copy post text",
+          onSelect: () => copyTextWithFallback(String(post.text || ""), "Post text copied"),
+        },
+      ];
+      if (isOwnPost) {
+        items.push({ separator: true });
+        items.push({
+          label: isPinned ? "Unpin from your profile" : "Pin to your profile",
+          onSelect: () => togglePinPost(post.id),
+        });
+        items.push({
+          label: "Edit interaction settings",
+          onSelect: () => openInteractionSettingsDialog(post.id),
+        });
+      }
+      items.push({ separator: true });
+      items.push({
+        label: isThreadMuted ? "Unmute thread" : "Mute thread",
+        onSelect: () => {
+          if (!requireSignedIn("Sign in to mute threads.")) return;
+          toggleMuteThread(post.id);
+        },
+      });
+      items.push({
+        label: "Mute words & tags",
+        onSelect: () => {
+          if (!requireSignedIn("Sign in to manage muted words.")) return;
+          openMutedWordsDialog();
+        },
+      });
+      if (isOwnPost && isValidNostrEventId(post.id)) {
+        items.push({ separator: true });
+        items.push({
+          label: "Delete post",
+          danger: true,
+          onSelect: () => openDeletePostDialog(post.id),
+        });
+      }
+      openPostActionMenu(moreBtn, items);
+    });
+    actionsRow.appendChild(moreBtn);
     if (options.deferred) card.classList.add("feed-deferred");
     card.appendChild(actionsRow);
+
+    if (activeGate && activeGate.reply_mode !== "anyone") {
+      const gatePill = document.createElement("button");
+      gatePill.type = "button";
+      gatePill.className = "post-gate-status-pill";
+      gatePill.textContent = gateEval.label;
+      if (isOwnPost) {
+        gatePill.addEventListener("click", () => openInteractionSettingsDialog(post.id));
+      } else {
+        gatePill.disabled = true;
+      }
+      card.appendChild(gatePill);
+    }
 
     const replyArea = document.createElement("div");
     replyArea.hidden = !options.expandReplies;
 
     const replyList = document.createElement("div");
     replyList.className = "reply-list";
-    for (const r of replies) {
+    for (const node of orderedReplies) {
+      const r = node.reply;
       const item = document.createElement("div");
-      item.className = "reply-item";
+      item.className = "reply-thread-card" + (node.nested ? " reply-nested" : "");
+
+      const railCol = document.createElement("div");
+      railCol.className = "reply-rail-col";
+      const rAv = document.createElement("span");
+      rAv.className = "reply-mini-avatar";
+      rAv.textContent = initialsOf(r.author || "N");
+      railCol.appendChild(rAv);
+      if (node.hasRailBelow) {
+        const railLine = document.createElement("span");
+        railLine.className = "reply-rail";
+        railLine.setAttribute("aria-hidden", "true");
+        railCol.appendChild(railLine);
+      }
+
+      const bodyCol = document.createElement("div");
+      bodyCol.className = "reply-body-col";
+      const meta = document.createElement("div");
+      meta.className = "reply-meta";
       const strong = document.createElement("strong");
-      strong.textContent = r.author + ": ";
-      item.append(strong, document.createTextNode(r.text));
+      strong.textContent = r.author || "Neighbor";
+      const timeSpan = document.createElement("span");
+      timeSpan.className = "micro-muted";
+      timeSpan.textContent = r.createdAt ? formatRelativeTime(r.createdAt) : "";
+      const childReplyBtn = document.createElement("button");
+      childReplyBtn.type = "button";
+      childReplyBtn.className = "btn-link-subtle reply-child-btn";
+      childReplyBtn.textContent = "Reply";
+      childReplyBtn.disabled = !gateEval.canReply && !gateEval.needsFollowProof;
+      childReplyBtn.addEventListener("click", () => {
+        if (!requireSignedIn("Sign in or create an account to reply.")) return;
+        activeReplyTargetByPost.set(post.id, {
+          parentId: r.id,
+          parentPubkey: r.pubkey || post.pubkey,
+          label: r.author || "Neighbor",
+        });
+        replyArea.hidden = false;
+        renderFocusedPost();
+        renderSocialFeed();
+      });
+      meta.append(strong, timeSpan, childReplyBtn);
+
+      const body = document.createElement("p");
+      body.className = "reply-body";
+      body.textContent = String(r.text || "");
+      bodyCol.append(meta, body);
+
+      item.append(railCol, bodyCol);
       replyList.appendChild(item);
     }
 
-    const replyBox = document.createElement("div");
-    replyBox.className = "reply-box";
-    const rInput = document.createElement("input");
-    rInput.type = "text";
-    rInput.className = "horizon-input";
-    rInput.maxLength = 240;
-    rInput.placeholder = t(lang, "replyPlaceholder");
-    const rSend = document.createElement("button");
-    rSend.type = "button";
-    rSend.className = "btn-secondary-sm";
-    rSend.textContent = t(lang, "sendReply");
-    rSend.addEventListener("click", async () => {
-      if (!requireSignedIn("Sign in or create an account to comment or reply.")) return;
-      const txt = rInput.value.trim();
-      if (!txt) return;
-      const rTags = [["e", post.id, "", "reply"], ["author", profile.name]];
-      if (/^[0-9a-f]{64}$/i.test(post.pubkey || "")) {
-        rTags.push(["p", post.pubkey]);
+    const activeTarget = activeReplyTargetByPost.get(post.id);
+    if (activeTarget) {
+      const targetChip = document.createElement("div");
+      targetChip.className = "reply-target-chip";
+      const chipTxt = document.createElement("span");
+      chipTxt.textContent = `Replying to ${activeTarget.label}`;
+      const clearChip = document.createElement("button");
+      clearChip.type = "button";
+      clearChip.className = "chip-clear-btn";
+      clearChip.setAttribute("aria-label", "Cancel replying to specific comment");
+      clearChip.textContent = "×";
+      clearChip.addEventListener("click", () => {
+        activeReplyTargetByPost.delete(post.id);
+        renderFocusedPost();
+        renderSocialFeed();
+      });
+      targetChip.append(chipTxt, clearChip);
+      replyArea.appendChild(targetChip);
+    }
+
+    if (!gateEval.canReply) {
+      const lockBox = document.createElement("div");
+      lockBox.className = "reply-locked-note micro-muted";
+      lockBox.textContent = gateEval.replyReason;
+      if (gateEval.needsFollowProof) {
+        const attestBtn = document.createElement("button");
+        attestBtn.type = "button";
+        attestBtn.className = "btn-secondary-sm";
+        attestBtn.textContent = "Confirm you follow to reply";
+        attestBtn.addEventListener("click", async () => {
+          if (!requireSignedIn("Sign in to confirm follow.")) return;
+          await publishScopedFollowAttestation(post.pubkey);
+          renderFocusedPost();
+          renderSocialFeed();
+        });
+        lockBox.appendChild(attestBtn);
       }
-      const replyEv = await signWithGuardianOrLocal(1, rTags, txt);
-      if (!replyStore[post.id]) replyStore[post.id] = [];
-      if (!replyStore[post.id].some((r) => r.id && r.id === replyEv.id)) {
-        replyStore[post.id].push({ id: replyEv.id, pubkey: replyEv.pubkey, author: profile.name, text: txt });
-        saveJsonStorage("replies", replyStore);
-      }
-      renderFocusedPost();
-      renderSocialFeed();
-      seenEventIds.add(replyEv.id);
-      await relay.publish(replyEv);
-    });
-    rInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        rSend.click();
-      }
-    });
-    replyBox.append(rInput, rSend);
-    replyArea.append(replyList, replyBox);
+      replyArea.append(replyList, lockBox);
+    } else {
+      const replyBox = document.createElement("div");
+      replyBox.className = "reply-box";
+      const rInput = document.createElement("input");
+      rInput.type = "text";
+      rInput.className = "horizon-input";
+      rInput.maxLength = MAX_REPLY_CHARS;
+      rInput.placeholder = activeTarget ? `Reply to ${activeTarget.label}...` : t(lang, "replyPlaceholder");
+      const rSend = document.createElement("button");
+      rSend.type = "button";
+      rSend.className = "btn-secondary-sm";
+      rSend.textContent = t(lang, "sendReply");
+      rSend.addEventListener("click", async () => {
+        if (!requireSignedIn("Sign in or create an account to comment or reply.")) return;
+        const txt = rInput.value.trim().slice(0, MAX_REPLY_CHARS);
+        if (!txt) return;
+        const curTarget = activeReplyTargetByPost.get(post.id);
+        const targetParent = (curTarget?.parentId && isValidNostrEventId(curTarget.parentId)) ? curTarget.parentId : post.id;
+        const targetPubkey = (curTarget?.parentPubkey && isValidNostrEventId(curTarget.parentPubkey)) ? curTarget.parentPubkey : post.pubkey;
+        const rTags = [["e", post.id, "", "root"]];
+        if (targetParent !== post.id) {
+          rTags.push(["e", targetParent, "", "reply"]);
+        }
+        if (/^[0-9a-f]{64}$/i.test(targetPubkey || "")) {
+          rTags.push(["p", targetPubkey]);
+        }
+        rTags.push(["author", profile.name]);
+        const replyEv = await signWithGuardianOrLocal(1, rTags, txt);
+        const rk = post.id.toLowerCase();
+        const bucket = ensureReplyRootBucket(rk);
+        if (!bucket.some((r) => r.id && r.id === replyEv.id)) {
+          bucket.push({
+            id: replyEv.id,
+            pubkey: replyEv.pubkey,
+            author: profile.name,
+            text: txt,
+            createdAt: Number(replyEv.created_at) || Math.floor(Date.now() / 1000),
+            parentId: targetParent.toLowerCase(),
+          });
+          replyStore[rk] = sortRepliesAscending(bucket).slice(0, MAX_REPLIES_PER_THREAD);
+          saveJsonStorage("replies", replyStore);
+        }
+        activeReplyTargetByPost.delete(post.id);
+        renderFocusedPost();
+        renderSocialFeed();
+        seenEventIds.add(replyEv.id);
+        await relay.publish(replyEv);
+      });
+      rInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          rSend.click();
+        }
+      });
+      replyBox.append(rInput, rSend);
+      replyArea.append(replyList, replyBox);
+    }
 
     replyToggle.addEventListener("click", () => {
       replyArea.hidden = !replyArea.hidden;
@@ -2900,8 +3348,17 @@ function mountBrowserUi() {
     const currentWard = getSelectedWardRecord();
     const areaPrefix = (currentWard.ward?.id || currentWard.id || "").split("-").slice(0, 3).join("-");
     const filtered = socialPosts.filter((p) => {
-      if (feedFilter === "following") return following.has(p.pubkey) || p.pubkey === profile.pubkeyHex;
-      if (feedFilter === "area") return !areaPrefix || (p.wardId && p.wardId.startsWith(areaPrefix)) || p.pubkey === profile.pubkeyHex;
+      const isOwn = Boolean(profile.pubkeyHex && p.pubkey === profile.pubkeyHex);
+      const pidLow = String(p.id || "").toLowerCase();
+      if (!isOwn && (mutedThreads.has(pidLow) || matchesMutedRule(p.text, mutedWords))) {
+        return false;
+      }
+      const gate = postGates.get(pidLow)?.gate;
+      if (!isOwn && (gate?.logged_in_only || p.loggedInOnly) && !isSignedIn()) {
+        return false;
+      }
+      if (feedFilter === "following") return following.has(p.pubkey) || isOwn;
+      if (feedFilter === "area") return !areaPrefix || (p.wardId && p.wardId.startsWith(areaPrefix)) || isOwn;
       return true;
     });
 
@@ -2950,6 +3407,11 @@ function mountBrowserUi() {
     const q = activeSearch.trim().toLowerCase();
     if (q.length >= 2 && !serverSearchCache.has(q)) triggerServerSearch(q);
     const localMatches = socialPosts.filter((p) => {
+      const isOwn = Boolean(profile.pubkeyHex && p.pubkey === profile.pubkeyHex);
+      const pidLow = String(p.id || "").toLowerCase();
+      if (!isOwn && (mutedThreads.has(pidLow) || matchesMutedRule(p.text, mutedWords))) return false;
+      const gate = postGates.get(pidLow)?.gate;
+      if (!isOwn && (gate?.logged_in_only || p.loggedInOnly) && !isSignedIn()) return false;
       if (!q) return true;
       return (p.text + " " + p.authorName + " " + p.wardLabel).toLowerCase().includes(q);
     });
@@ -2960,6 +3422,12 @@ function mountBrowserUi() {
       for (const r of cached.results) {
         if (!r || !/^[0-9a-f]{64}$/i.test(String(r.id || "")) || !/^[0-9a-f]{64}$/i.test(String(r.pubkey || ""))) continue;
         if (r.sig && !verifyNip01Event(r)) continue;
+        const rIdLow = String(r.id).toLowerCase();
+        const rOwn = Boolean(profile.pubkeyHex && String(r.pubkey).toLowerCase() === profile.pubkeyHex.toLowerCase());
+        const rText = String(r.content || "").slice(0, 4000);
+        if (!rOwn && (mutedThreads.has(rIdLow) || matchesMutedRule(rText, mutedWords))) continue;
+        const rGate = postGates.get(rIdLow)?.gate;
+        if (!rOwn && (rGate?.logged_in_only || r.logged_in_only) && !isSignedIn()) continue;
         if (seen.has(r.id)) continue;
         seen.add(r.id);
         matched.push({
@@ -2969,7 +3437,7 @@ function mountBrowserUi() {
           handle: "@" + String(r.pubkey || "anon").slice(0, 8),
           wardId: "",
           wardLabel: "",
-          text: String(r.content || "").slice(0, 4000),
+          text: rText,
           createdAt: Number(r.created_at) || 0,
           likes: 0,
           reposts: 0,
@@ -3658,21 +4126,25 @@ function mountBrowserUi() {
         pendingDeletions.delete(evDelKey);
         return;
       }
-      const eTags = (ev.tags || []).filter((tg) => tg[0] === "e" && /^[0-9a-f]{64}$/i.test(tg[1] || ""));
-      const replyTag = eTags.find((tg) => tg[3] === "reply")
-        || eTags.find((tg) => tg[3] === "root")
-        || eTags.find((tg) => !tg[3]);
-      const replyTargetId = replyTag ? replyTag[1] : "";
-      if (replyTargetId && ev.id !== activeDeepLinkPostId) {
+      const { rootId, parentId } = parseNip10ThreadRefs(ev.tags);
+      if (rootId && ev.id !== activeDeepLinkPostId) {
         if (duressWiped) return;
-        const key = replyTargetId.toLowerCase();
-        if (!Object.hasOwn(replyStore, key)) replyStore[key] = [];
-        if (replyStore[key].some((r) => r.id && r.id === ev.id)) return;
-        if (replyStore[key].length >= 50) return;
+        const evIdLow = String(ev.id || "").toLowerCase();
+        if (rootId === evIdLow || parentId === evIdLow) return;
+        const bucket = ensureReplyRootBucket(rootId);
+        if (bucket.some((r) => r.id && r.id.toLowerCase() === evIdLow)) return;
         const rAuthor = authorProfiles.get(ev.pubkey)?.name || parseTagValue(ev.tags, "author") || "Neighbor " + ev.pubkey.slice(0, 5);
-        replyStore[key].push({ id: ev.id, pubkey: ev.pubkey, author: rAuthor, text: String(ev.content || "").slice(0, 240) });
+        bucket.push({
+          id: evIdLow,
+          pubkey: ev.pubkey,
+          author: rAuthor,
+          text: String(ev.content || "").slice(0, MAX_REPLY_CHARS),
+          createdAt: Number(ev.created_at) || 0,
+          parentId: parentId || rootId,
+        });
+        replyStore[rootId] = sortRepliesAscending(bucket).slice(0, MAX_REPLIES_PER_THREAD);
         saveJsonStorage("replies", replyStore);
-        if (key === activeDeepLinkPostId) scheduleRender({ focused: true, social: true });
+        if (rootId === activeDeepLinkPostId) scheduleRender({ focused: true, social: true });
         else scheduleRender({ social: true });
         return;
       }
@@ -3691,6 +4163,14 @@ function mountBrowserUi() {
           mimeType: String(tg[2] || ""),
           filename: sanitizeAttachmentFilename(tg[3] || "attachment"),
         }));
+      const mentionedPubkeys = (Array.isArray(ev.tags) ? ev.tags : [])
+        .filter((tg) => Array.isArray(tg) && tg[0] === "p" && tg[3] !== "quote" && isValidNostrEventId(tg[1]))
+        .map((tg) => String(tg[1]).toLowerCase())
+        .slice(0, 64);
+      const quotedPostId = extractQuotedPostId(ev.tags);
+      const loggedInOnly = (Array.isArray(ev.tags) ? ev.tags : []).some(
+        (tg) => Array.isArray(tg) && tg[0] === "sion-visibility" && tg[1] === "logged_in"
+      );
       const post = {
         id: ev.id,
         pubkey: ev.pubkey,
@@ -3706,11 +4186,26 @@ function mountBrowserUi() {
         quarantinedMedia,
         audioDataUrl,
         mediaAttachments,
+        mentionedPubkeys,
+        quotedPostId,
+        loggedInOnly,
         isAiGenerated: (ev.tags || []).some((tg) => tg[0] === "sgi" && tg[1] === "ai-generated"),
       };
       socialPosts.unshift(post);
       if (socialPosts.length > 500) socialPosts.length = 500;
       if (duressWiped) return;
+      const postKey = `${ev.id.toLowerCase()}:${ev.pubkey.toLowerCase()}`;
+      if (pendingPostGates.has(postKey)) {
+        const pg = pendingPostGates.get(postKey);
+        const curG = postGates.get(ev.id.toLowerCase());
+        if (!curG || pg.updatedAt > curG.updatedAt) {
+          postGates.set(ev.id.toLowerCase(), pg);
+          persistPostGates();
+        }
+        for (const k of Array.from(pendingPostGates.keys())) {
+          if (k.startsWith(ev.id.toLowerCase() + ":")) pendingPostGates.delete(k);
+        }
+      }
       if (pendingPostActions.has(ev.id)) {
         const queued = pendingPostActions.get(ev.id);
         pendingPostActions.delete(ev.id);
@@ -3824,12 +4319,35 @@ function mountBrowserUi() {
       if (duressWiped || ($("app-shell") && $("app-shell").hidden)) return;
       // Honor author-matching NIP-09 Undo for social posts, replies, reactions & reposts (never accountability issues!)
       const delIds = (ev.tags || []).filter((tg) => tg[0] === "e" && tg[1]).map((tg) => tg[1]);
+      for (const tg of ev.tags || []) {
+        if (tg[0] === "a" && typeof tg[1] === "string" && tg[1].startsWith("33892:")) {
+          const parts = tg[1].split(":");
+          const owner = String(parts[1] || "").toLowerCase();
+          const target = String(parts[2] || "").toLowerCase();
+          if (owner === ev.pubkey.toLowerCase() && isValidNostrEventId(target)) {
+            if (owner === profile.pubkeyHex?.toLowerCase()) {
+              myScopedFollowAttestations.delete(target);
+              saveJsonStorage("scoped_follow_attestations", Array.from(myScopedFollowAttestations));
+            } else if (target === profile.pubkeyHex?.toLowerCase()) {
+              publicFollowersOfMe.delete(owner);
+            }
+          }
+        }
+      }
       let changed = false;
       let repliesChanged = false;
       for (const delId of delIds) {
+        const delLow = String(delId).toLowerCase();
         const postIdx = socialPosts.findIndex((p) => p.id === delId && p.pubkey === ev.pubkey);
         if (postIdx !== -1) {
           socialPosts.splice(postIdx, 1);
+          if (bookmarkedIds.delete(delLow)) saveJsonStorage("bookmarks", Array.from(bookmarkedIds));
+          if (pinnedPostByPubkey.get(ev.pubkey.toLowerCase()) === delLow) {
+            pinnedPostByPubkey.delete(ev.pubkey.toLowerCase());
+            saveJsonStorage("pinned_posts", Object.fromEntries(pinnedPostByPubkey));
+          }
+          if (postGates.delete(delLow)) persistPostGates();
+          if (authorGateLists.delete(delLow)) saveJsonStorage("author_gate_lists", Object.fromEntries(authorGateLists));
           if (delId === activeDeepLinkPostId) {
             deepLinkState = "not_found";
             deepLinkStatusText = "This post was deleted by its author.";
@@ -3909,15 +4427,155 @@ function mountBrowserUi() {
       return;
     }
 
-    if (ev.kind === 3 && ev.pubkey === profile.pubkeyHex) {
-      if (privateFollowsUpdatedAt > 0) return;
-      for (const tg of ev.tags || []) {
-        if (tg[0] === "p" && /^[0-9a-f]{64}$/i.test(tg[1] || "")) {
-          following.add(tg[1].toLowerCase());
-        }
+    if (ev.kind === 3) {
+      if (profile.pubkeyHex && ev.pubkey !== profile.pubkeyHex) {
+        const followsMe = (ev.tags || []).some((tg) => tg[0] === "p" && String(tg[1] || "").toLowerCase() === profile.pubkeyHex.toLowerCase());
+        if (followsMe) publicFollowersOfMe.add(ev.pubkey.toLowerCase());
+        else publicFollowersOfMe.delete(ev.pubkey.toLowerCase());
+        return;
       }
-      saveJsonStorage("following", Array.from(following));
-      renderSocialFeed();
+      if (ev.pubkey === profile.pubkeyHex) {
+        myPublicFollows.clear();
+        for (const tg of ev.tags || []) {
+          if (tg[0] === "p" && /^[0-9a-f]{64}$/i.test(tg[1] || "")) {
+            myPublicFollows.add(tg[1].toLowerCase());
+          }
+        }
+        if (privateFollowsUpdatedAt > 0) return;
+        for (const pk of myPublicFollows) following.add(pk);
+        saveJsonStorage("following", Array.from(following));
+        renderSocialFeed();
+      }
+      return;
+    }
+
+    if (ev.kind === 10000 && ev.pubkey === profile.pubkeyHex) {
+      const evTs = Number(ev.created_at || 0);
+      if (evTs > mutesUpdatedAt && ev.content) {
+        try {
+          const parsed = decryptSelfJson(ev.content);
+          if (parsed && typeof parsed === "object") {
+            mutedThreads.clear();
+            for (const id of (Array.isArray(parsed.threads) ? parsed.threads : []).slice(0, MAX_MUTED_THREADS)) {
+              if (isValidNostrEventId(id)) mutedThreads.add(id.toLowerCase());
+            }
+            mutedWords = (Array.isArray(parsed.words) ? parsed.words : [])
+              .map((w) => normalizeMuteWord(w))
+              .filter(Boolean)
+              .slice(0, MAX_MUTED_WORDS);
+            mutesUpdatedAt = evTs;
+            saveJsonStorage("muted_threads", Array.from(mutedThreads));
+            saveJsonStorage("muted_words", mutedWords);
+            saveJsonStorage("mutes_updated_at", mutesUpdatedAt);
+            scheduleRender({ focused: true, social: true, explore: true });
+          }
+        } catch {}
+      }
+      return;
+    }
+
+    if (ev.kind === 10001 && isValidNostrEventId(ev.pubkey)) {
+      const evTs = Number(ev.created_at || 0);
+      if (ev.pubkey === profile.pubkeyHex && evTs <= pinUpdatedAt) return;
+      const pinId = (ev.tags || []).find((tg) => tg[0] === "e" && isValidNostrEventId(tg[1]))?.[1]?.toLowerCase() || "";
+      if (pinId) pinnedPostByPubkey.set(ev.pubkey.toLowerCase(), pinId);
+      else pinnedPostByPubkey.delete(ev.pubkey.toLowerCase());
+      if (ev.pubkey === profile.pubkeyHex) {
+        pinUpdatedAt = evTs;
+        saveJsonStorage("pin_updated_at", pinUpdatedAt);
+      }
+      saveJsonStorage("pinned_posts", Object.fromEntries(pinnedPostByPubkey));
+      if (activeView === "profile") renderProfileView();
+      return;
+    }
+
+    if (ev.kind === 10003 && ev.pubkey === profile.pubkeyHex) {
+      const evTs = Number(ev.created_at || 0);
+      if (evTs > bookmarksUpdatedAt && ev.content) {
+        try {
+          const parsed = decryptSelfJson(ev.content);
+          if (Array.isArray(parsed?.ids)) {
+            bookmarkedIds.clear();
+            for (const id of parsed.ids.slice(0, MAX_BOOKMARKS)) {
+              if (isValidNostrEventId(id)) bookmarkedIds.add(id.toLowerCase());
+            }
+            bookmarksUpdatedAt = evTs;
+            saveJsonStorage("bookmarks", Array.from(bookmarkedIds));
+            saveJsonStorage("bookmarks_updated_at", bookmarksUpdatedAt);
+            scheduleRender({ focused: true, social: true, explore: true });
+            if (activeView === "profile") renderProfileView();
+          }
+        } catch {}
+      }
+      return;
+    }
+
+    if (ev.kind === 33891) {
+      const dTag = String(parseTagValue(ev.tags, "d") || "").trim().toLowerCase();
+      if (!isValidNostrEventId(dTag)) return;
+      const evTs = Number(ev.created_at || 0);
+      const authorLow = ev.pubkey.toLowerCase();
+      try {
+        const parsed = validateAndNormalizeGate(dTag, JSON.parse(ev.content || "{}"));
+        if (!parsed) return;
+        const knownPost = socialPosts.find((p) => p.id.toLowerCase() === dTag);
+        if (!knownPost) {
+          const pKey = `${dTag}:${authorLow}`;
+          const prevPending = pendingPostGates.get(pKey);
+          if (!prevPending || evTs > prevPending.updatedAt) {
+            if (!pendingPostGates.has(pKey) && pendingPostGates.size >= MAX_PENDING_GATES) {
+              const oldest = pendingPostGates.keys().next().value;
+              if (oldest !== undefined) pendingPostGates.delete(oldest);
+            }
+            pendingPostGates.set(pKey, { gate: parsed, authorPubkey: authorLow, updatedAt: evTs });
+          }
+          return;
+        }
+        if (knownPost.pubkey.toLowerCase() !== authorLow) return;
+        const prev = postGates.get(dTag);
+        if (prev && (prev.authorPubkey !== authorLow || evTs <= prev.updatedAt)) return;
+        postGates.set(dTag, { gate: parsed, authorPubkey: authorLow, updatedAt: evTs });
+        persistPostGates();
+        scheduleRender({ focused: true, social: true, explore: true });
+      } catch {}
+      return;
+    }
+
+    if (ev.kind === 33892 && profile.pubkeyHex) {
+      const targetPk = String(parseTagValue(ev.tags, "d") || "").trim().toLowerCase();
+      if (ev.pubkey.toLowerCase() === profile.pubkeyHex.toLowerCase() && isValidNostrEventId(targetPk)) {
+        myScopedFollowAttestations.add(targetPk);
+        saveJsonStorage("scoped_follow_attestations", Array.from(myScopedFollowAttestations));
+      } else if (targetPk === profile.pubkeyHex.toLowerCase() && isValidNostrEventId(ev.pubkey)) {
+        publicFollowersOfMe.add(ev.pubkey.toLowerCase());
+      }
+      return;
+    }
+
+    if (ev.kind === 30000 && ev.pubkey === profile.pubkeyHex && String(parseTagValue(ev.tags, "d") || "").startsWith("sion-list:")) {
+      const dTag = String(parseTagValue(ev.tags, "d") || "");
+      const evTs = Number(ev.created_at || 0);
+      const prev = userLists.get(dTag);
+      if (prev && evTs <= (Number(prev.updatedAt) || 0)) return;
+      if (ev.content) {
+        try {
+          const dec = decryptSelfJson(ev.content);
+          if (dec && typeof dec === "object" && typeof dec.name === "string") {
+            if (dec.deleted) {
+              userLists.delete(dTag);
+            } else if (userLists.size < MAX_USER_LISTS || userLists.has(dTag)) {
+              userLists.set(dTag, {
+                dTag,
+                name: String(dec.name).trim().slice(0, 48),
+                members: (Array.isArray(dec.members) ? dec.members : []).filter((m) => isValidNostrEventId(m)).map((m) => m.toLowerCase()).slice(0, MAX_MEMBERS_PER_LIST),
+                updatedAt: evTs,
+              });
+            }
+            saveJsonStorage("user_lists", Object.fromEntries(userLists));
+            if (activeView === "profile") renderProfileView();
+          }
+        } catch {}
+      }
       return;
     }
 
@@ -4332,7 +4990,8 @@ function mountBrowserUi() {
     });
   }
 
-  async function signWithGuardianOrLocal(kind, tags, content) {
+  async function signWithGuardianOrLocal(kind, tags, content, createdAtOverride = 0) {
+    const signTs = Number(createdAtOverride) > 0 ? Math.floor(Number(createdAtOverride)) : nowSec();
     // 1. Browser Extension Signer (NIP-07 window.nostr) — fail closed if missing or invalid
     if (loadJsonStorage("use_nip07", false)) {
       if (!window.nostr || typeof window.nostr.signEvent !== "function") {
@@ -4340,7 +4999,7 @@ function mountBrowserUi() {
         showToast(msg);
         throw new Error(msg);
       }
-      const signed = await window.nostr.signEvent({ kind, created_at: nowSec(), tags, content });
+      const signed = await window.nostr.signEvent({ kind, created_at: signTs, tags, content });
       if (!verifyExternalSignedEvent(signed, profile.pubkeyHex)) {
         const msg = "Browser signer returned an invalid signature.";
         showToast(msg);
@@ -4352,7 +5011,7 @@ function mountBrowserUi() {
     const bunkerCfg = loadJsonStorage("nip46_bunker", null);
     if (bunkerCfg && bunkerCfg.pubkeyHex) {
       try {
-        return await signEventWithNip46Bunker(bunkerCfg, { kind, created_at: nowSec(), tags, content });
+        return await signEventWithNip46Bunker(bunkerCfg, { kind, created_at: signTs, tags, content });
       } catch (e) {
         const msg = errText(e) || "External signer could not sign this action.";
         showToast(msg);
@@ -4369,7 +5028,7 @@ function mountBrowserUi() {
         });
         const begun = engineCall({
           op: "frostr_remote_sign_begin",
-          created_at: nowSec(),
+          created_at: signTs,
           kind,
           tags,
           content,
@@ -4394,7 +5053,7 @@ function mountBrowserUi() {
     }
     // 3b. Unlocked Rust vault signing for metadata/privacy events when local secretKeyHex is scrubbed
     if (engine && loadJsonStorage("vault_snapshot", "") && (kind === 0 || kind === 443 || kind === 444 || kind === 445 || kind === 30000)) {
-      return engineCall({ op: "sign_privacy_event", kind, tags, content, now_utc: nowSec() }).signed_event;
+      return engineCall({ op: "sign_privacy_event", kind, tags, content, now_utc: signTs }).signed_event;
     }
     // 4. Local secret key (fail closed if scrubbed/locked)
     if (!/^[0-9a-f]{64}$/i.test(profile.secretKeyHex || "")) {
@@ -4404,7 +5063,7 @@ function mountBrowserUi() {
     }
     return signNip01Event(profile.secretKeyHex, {
       kind,
-      created_at: nowSec(),
+      created_at: signTs,
       tags,
       content,
     });
@@ -5162,6 +5821,16 @@ function mountBrowserUi() {
     }
     if (dm.audioDataUrl) tags.push(["audio", dm.audioDataUrl]);
     if ($("social-ai-flag")?.checked) tags.push(["sgi", "ai-generated"]);
+    if (composerQuotePost && isValidNostrEventId(composerQuotePost.id)) {
+      tags.push(["q", composerQuotePost.id, "", composerQuotePost.pubkey || ""]);
+      if (isValidNostrEventId(composerQuotePost.pubkey)) tags.push(["p", composerQuotePost.pubkey, "", "quote"]);
+    }
+    if (composerGate.logged_in_only) {
+      tags.push(["sion-visibility", "logged_in"]);
+    }
+
+    const pendingGate = { ...composerGate };
+    const hasCustomGate = pendingGate.reply_mode !== "anyone" || pendingGate.allow_quotes === false || pendingGate.logged_in_only;
 
     const ev = await signWithGuardianOrLocal(1, tags, text);
     ingestNostrEvent(ev);
@@ -5169,8 +5838,15 @@ function mountBrowserUi() {
     if ($("social-ai-flag")) $("social-ai-flag").checked = false;
     draftMedia.social = { imageDataUrl: "", imageSha: "", audioDataUrl: "", extraAttachments: [] };
     updateAttachmentRow("social");
+    composerQuotePost = null;
+    if ($("social-quote-preview")) $("social-quote-preview").hidden = true;
+    composerGate = defaultInteractionGate("");
+    refreshComposerInteractionLabel();
     if ($("social-composer-form")) $("social-composer-form").hidden = true;
     await relay.publish(ev);
+    if (hasCustomGate) {
+      await publishPostInteractionGate(ev.id, pendingGate);
+    }
     showToast("Published to Feed");
   });
 
@@ -7448,6 +8124,30 @@ function mountBrowserUi() {
     for (const k of Object.keys(myReactionEventIds)) delete myReactionEventIds[k];
     likedIds.clear();
     repostedIds.clear();
+    bookmarkedIds.clear();
+    mutedThreads.clear();
+    mutedWords = [];
+    userLists.clear();
+    postGates.clear();
+    pendingPostGates.clear();
+    authorGateLists.clear();
+    pinnedPostByPubkey.clear();
+    myPublicFollows.clear();
+    publicFollowersOfMe.clear();
+    myScopedFollowAttestations.clear();
+    translatedPosts.clear();
+    translatingPostIds.clear();
+    revealedMutedIds.clear();
+    activeReplyTargetByPost.clear();
+    composerQuotePost = null;
+    composerGate = defaultInteractionGate("");
+    editingGatePostId = "";
+    chatSharePost = null;
+    pendingDeletePostId = "";
+    profileTargetPubkey = "";
+    profileTab = "posts";
+    activeView = "feed";
+    activeDeepLinkPostId = null;
     seenReactionByActor.clear();
     seenRepostByActor.clear();
     seenMeTooByActor.clear();
@@ -7493,6 +8193,9 @@ function mountBrowserUi() {
       "guardian_npub", "guardian_enrolled", "vault_snapshot",
       "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07", "handled_welcomes",
       "private_follows_updated_at", "beta_opt_in", "local_sk_vault",
+      "bookmarks", "bookmarks_updated_at", "pinned_posts", "pin_updated_at",
+      "muted_threads", "muted_words", "mutes_updated_at", "user_lists",
+      "post_gates", "author_gate_lists", "scoped_follow_attestations",
       "liked", "reposted", "repostEventIds", "myReactionEventIds", "node_limits", "alert_prefs", "pollVotes", "credits", "contrib", "p2p_code", "prefs",
     ]) {
       localStorage.removeItem(STORAGE_PREFIX + k);
@@ -7891,6 +8594,9 @@ function mountBrowserUi() {
       "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07",
       "backup_words_confirmed", "has_duress_pin",
       "handled_welcomes", "private_follows_updated_at", "beta_opt_in",
+      "bookmarks", "bookmarks_updated_at", "pinned_posts", "pin_updated_at",
+      "muted_threads", "muted_words", "mutes_updated_at", "user_lists",
+      "post_gates", "author_gate_lists", "scoped_follow_attestations",
       "liked", "reposted", "repostEventIds", "myReactionEventIds",
       "pollVotes", "credits", "contrib", "p2p_code",
     ]) {
@@ -7906,6 +8612,33 @@ function mountBrowserUi() {
     guardianEnrolled = false;
     privateFollowsUpdatedAt = 0;
     betaOptIn = false;
+    bookmarkedIds.clear();
+    bookmarksUpdatedAt = 0;
+    pinnedPostByPubkey.clear();
+    pinUpdatedAt = 0;
+    mutedThreads.clear();
+    mutedWords = [];
+    mutesUpdatedAt = 0;
+    userLists.clear();
+    postGates.clear();
+    pendingPostGates.clear();
+    authorGateLists.clear();
+    myPublicFollows.clear();
+    publicFollowersOfMe.clear();
+    myScopedFollowAttestations.clear();
+    translatedPosts.clear();
+    translatingPostIds.clear();
+    revealedMutedIds.clear();
+    activeReplyTargetByPost.clear();
+    composerQuotePost = null;
+    composerGate = defaultInteractionGate("");
+    editingGatePostId = "";
+    chatSharePost = null;
+    pendingDeletePostId = "";
+    profileTargetPubkey = "";
+    profileTab = "posts";
+    activeView = "feed";
+    activeDeepLinkPostId = null;
     if (Array.isArray(socialPosts)) socialPosts.length = 0;
     if (Array.isArray(stories)) stories.length = 0;
     if (Array.isArray(civicIssues)) civicIssues.length = 0;
@@ -9253,10 +9986,950 @@ function mountBrowserUi() {
       }
       betaOptIn = Boolean(betaToggleEl.checked);
       saveJsonStorage("beta_opt_in", betaOptIn);
-      refreshRemoteFlags().catch(() => null);
+  refreshRemoteFlags().catch(() => null);
       showToast(betaOptIn ? "Joined Beta features" : "Left Beta features");
     });
   }
+  // --- Bluesky Post-Level Features & Profile View Helpers ---
+  function createSvgPaths(paths, filled = false) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", "17");
+    svg.setAttribute("height", "17");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", filled ? "currentColor" : "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const d of paths) {
+      const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      p.setAttribute("d", d);
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  async function copyTextWithFallback(text, okMsg = "Copied") {
+    const str = String(text || "");
+    if (!str) return false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(str);
+        showToast(okMsg);
+        return true;
+      }
+    } catch {}
+    const prev = document.activeElement;
+    const ta = document.createElement("textarea");
+    ta.value = str;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } finally {
+      ta.remove();
+      try { prev?.focus?.({ preventScroll: true }); } catch {}
+    }
+    showToast(ok ? okMsg : "Copy failed");
+    return ok;
+  }
+
+  let activePostMenuEl = null;
+  let activePostMenuAnchor = null;
+  function closePostActionMenu(restoreFocus = false) {
+    if (!activePostMenuEl) return;
+    try {
+      if (typeof activePostMenuEl.hidePopover === "function") activePostMenuEl.hidePopover();
+    } catch {}
+    activePostMenuEl.remove();
+    const prev = activePostMenuAnchor;
+    activePostMenuEl = null;
+    activePostMenuAnchor = null;
+    if (restoreFocus) {
+      try { prev?.focus?.(); } catch {}
+    }
+  }
+
+  function openPostActionMenu(anchorEl, items, footerNote = "") {
+    if (activePostMenuAnchor === anchorEl) {
+      closePostActionMenu(true);
+      return;
+    }
+    closePostActionMenu(false);
+    const pop = document.createElement("div");
+    pop.className = "post-action-menu-popover";
+    pop.setAttribute("popover", "auto");
+
+    const group = document.createElement("div");
+    group.className = "post-action-menu-list";
+    group.setAttribute("focusgroup", "menu nomemory");
+    if (!("focusGroup" in HTMLElement.prototype)) {
+      group.setAttribute("role", "menu");
+    }
+    for (const item of items) {
+      if (item.separator) {
+        const hr = document.createElement("hr");
+        hr.className = "post-menu-sep";
+        hr.setAttribute("aria-hidden", "true");
+        group.appendChild(hr);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "post-menu-item" + (item.danger ? " is-danger" : "");
+      if (!("focusGroup" in HTMLElement.prototype)) {
+        btn.setAttribute("role", "menuitem");
+      }
+      btn.disabled = Boolean(item.disabled);
+      btn.textContent = item.label;
+      btn.addEventListener("click", async () => {
+        closePostActionMenu(true);
+        if (!item.disabled && typeof item.onSelect === "function") {
+          await item.onSelect();
+        }
+      });
+      group.appendChild(btn);
+    }
+    pop.appendChild(group);
+
+    if (footerNote) {
+      const note = document.createElement("p");
+      note.className = "post-menu-footer-note";
+      note.textContent = footerNote;
+      pop.appendChild(note);
+    }
+
+    pop.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePostActionMenu(true);
+        return;
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+      const btns = Array.from(group.querySelectorAll("button")).filter((b) => !b.disabled);
+      if (btns.length === 0) return;
+      const cur = btns.indexOf(document.activeElement);
+      const next = e.key === "Home" ? 0 : e.key === "End" ? btns.length - 1 : (cur + (e.key === "ArrowUp" ? -1 : 1) + btns.length) % btns.length;
+      e.preventDefault();
+      btns[next].focus({ preventScroll: true });
+    });
+    pop.addEventListener("toggle", (ev) => {
+      if (ev.newState === "closed" && activePostMenuEl === pop) {
+        pop.remove();
+        activePostMenuEl = null;
+        activePostMenuAnchor = null;
+      }
+    });
+
+    document.body.appendChild(pop);
+    activePostMenuEl = pop;
+    activePostMenuAnchor = anchorEl;
+    try {
+      if (typeof pop.showPopover === "function") pop.showPopover();
+    } catch {}
+    const rect = anchorEl.getBoundingClientRect();
+    const popW = Math.min(pop.offsetWidth || 240, window.innerWidth - 16);
+    const popH = pop.offsetHeight || 180;
+    const top = (rect.bottom + popH + 8 > window.innerHeight) ? Math.max(8, rect.top - popH - 6) : Math.max(8, rect.bottom + 6);
+    const left = Math.min(window.innerWidth - popW - 8, Math.max(8, rect.right - popW));
+    pop.style.position = "fixed";
+    pop.style.inset = "auto";
+    pop.style.margin = "0";
+    pop.style.top = `${top}px`;
+    pop.style.left = `${left}px`;
+  }
+
+  function encryptSelfJson(obj) {
+    const plaintext = JSON.stringify(obj);
+    if (profile.secretKeyHex && profile.pubkeyHex) {
+      const convKey = nip44ConversationKey(profile.secretKeyHex, profile.pubkeyHex);
+      return nip44EncryptV2(convKey, plaintext);
+    }
+    if (engine && profile.pubkeyHex) {
+      const out = engineCall({ op: "nip44_encrypt_dm", recipient_xonly_pk_hex: profile.pubkeyHex, plaintext });
+      return out?.ciphertext_b64 || "";
+    }
+    throw new Error("Encryption unavailable");
+  }
+
+  function decryptSelfJson(ciphertext) {
+    if (profile.secretKeyHex && profile.pubkeyHex) {
+      const convKey = nip44ConversationKey(profile.secretKeyHex, profile.pubkeyHex);
+      return JSON.parse(nip44DecryptV2(convKey, ciphertext));
+    }
+    if (engine && profile.pubkeyHex) {
+      const out = engineCall({ op: "nip44_decrypt_dm", sender_xonly_pk_hex: profile.pubkeyHex, payload_b64: ciphertext });
+      return JSON.parse(out?.plaintext || "{}");
+    }
+    throw new Error("Decryption unavailable");
+  }
+
+  function persistPostGates() {
+    const obj = {};
+    for (const [k, v] of postGates.entries()) {
+      obj[k] = { ...v.gate, authorPubkey: v.authorPubkey, updatedAt: v.updatedAt };
+    }
+    saveJsonStorage("post_gates", obj);
+  }
+
+  async function publishEncryptedBookmarks() {
+    if (!isSignedIn()) return;
+    try {
+      const ct = encryptSelfJson({ ids: Array.from(bookmarkedIds).slice(0, MAX_BOOKMARKS) });
+      const ts = Math.max(nowSec(), bookmarksUpdatedAt + 1);
+      bookmarksUpdatedAt = ts;
+      saveJsonStorage("bookmarks_updated_at", ts);
+      const ev = await signWithGuardianOrLocal(10003, [], ct, ts);
+      seenEventIds.add(ev.id);
+      await relay.publish(ev);
+    } catch {}
+  }
+
+  async function toggleBookmarkPost(postId) {
+    const pid = String(postId || "").toLowerCase();
+    if (!isValidNostrEventId(pid)) return;
+    if (bookmarkedIds.has(pid)) {
+      bookmarkedIds.delete(pid);
+      showToast("Bookmark removed");
+    } else {
+      if (bookmarkedIds.size >= MAX_BOOKMARKS) {
+        showToast("Bookmark limit reached (500)");
+        return;
+      }
+      bookmarkedIds.add(pid);
+      showToast("Saved to Bookmarks");
+    }
+    saveJsonStorage("bookmarks", Array.from(bookmarkedIds));
+    scheduleRender({ focused: true, social: true, explore: true });
+    if (activeView === "profile") renderProfileView();
+    await publishEncryptedBookmarks();
+  }
+
+  async function togglePinPost(postId) {
+    if (!isSignedIn() || !profile.pubkeyHex) return;
+    const pid = String(postId || "").toLowerCase();
+    const curPin = pinnedPostByPubkey.get(profile.pubkeyHex) || "";
+    const nextPin = curPin === pid ? "" : pid;
+    if (nextPin) pinnedPostByPubkey.set(profile.pubkeyHex, nextPin);
+    else pinnedPostByPubkey.delete(profile.pubkeyHex);
+    const ts = Math.max(nowSec(), pinUpdatedAt + 1);
+    pinUpdatedAt = ts;
+    saveJsonStorage("pin_updated_at", ts);
+    saveJsonStorage("pinned_posts", Object.fromEntries(pinnedPostByPubkey));
+    showToast(nextPin ? "Pinned to your profile" : "Unpinned from your profile");
+    if (activeView === "profile") renderProfileView();
+    const tags = nextPin ? [["e", nextPin]] : [];
+    try {
+      const ev = await signWithGuardianOrLocal(10001, tags, "", ts);
+      seenEventIds.add(ev.id);
+      await relay.publish(ev);
+    } catch {}
+  }
+
+  async function publishEncryptedMutes() {
+    if (!isSignedIn()) return;
+    try {
+      const ct = encryptSelfJson({
+        threads: Array.from(mutedThreads).slice(0, MAX_MUTED_THREADS),
+        words: mutedWords.slice(0, MAX_MUTED_WORDS),
+      });
+      const ts = Math.max(nowSec(), mutesUpdatedAt + 1);
+      mutesUpdatedAt = ts;
+      saveJsonStorage("mutes_updated_at", ts);
+      const ev = await signWithGuardianOrLocal(10000, [], ct, ts);
+      seenEventIds.add(ev.id);
+      await relay.publish(ev);
+    } catch {}
+  }
+
+  async function toggleMuteThread(postId) {
+    const pid = String(postId || "").toLowerCase();
+    if (!isValidNostrEventId(pid)) return;
+    if (mutedThreads.has(pid)) {
+      mutedThreads.delete(pid);
+      showToast("Thread unmuted");
+    } else {
+      if (mutedThreads.size >= MAX_MUTED_THREADS) {
+        const oldest = mutedThreads.values().next().value;
+        if (oldest) mutedThreads.delete(oldest);
+      }
+      mutedThreads.add(pid);
+      showToast("Thread muted");
+    }
+    saveJsonStorage("muted_threads", Array.from(mutedThreads));
+    scheduleRender({ focused: true, social: true, explore: true });
+    await publishEncryptedMutes();
+  }
+
+  async function publishEncryptedUserList(listObj, deleted = false) {
+    if (!isSignedIn()) return;
+    try {
+      const ct = encryptSelfJson({
+        name: listObj.name,
+        members: listObj.members.slice(0, MAX_MEMBERS_PER_LIST),
+        deleted: Boolean(deleted),
+      });
+      const ev = await signWithGuardianOrLocal(30000, [["d", listObj.dTag]], ct);
+      seenEventIds.add(ev.id);
+      await relay.publish(ev);
+    } catch {}
+  }
+
+  async function publishScopedFollowAttestation(authorPubkey) {
+    const target = String(authorPubkey || "").toLowerCase();
+    if (!isValidNostrEventId(target) || target === profile.pubkeyHex?.toLowerCase()) return;
+    try {
+      const ev = await signWithGuardianOrLocal(33892, [["d", target]], "");
+      myScopedFollowAttestations.add(target);
+      saveJsonStorage("scoped_follow_attestations", Array.from(myScopedFollowAttestations));
+      seenEventIds.add(ev.id);
+      await relay.publish(ev);
+      showToast("Follow confirmed — you can reply now");
+    } catch (err) {
+      showToast(errText(err));
+    }
+  }
+
+  async function publishPostInteractionGate(postId, gateDraft) {
+    const pid = String(postId || "").toLowerCase();
+    if (!isValidNostrEventId(pid)) return;
+    const prevRec = postGates.get(pid);
+    const selectedLists = Array.isArray(gateDraft.allowed_list_d_tags)
+      ? gateDraft.allowed_list_d_tags.filter((s) => typeof s === "string").slice(0, 20)
+      : [];
+    let gateSalt = "";
+    if (gateDraft.reply_mode === "restricted") {
+      const saltBytes = new Uint8Array(16);
+      crypto.getRandomValues(saltBytes);
+      gateSalt = Array.from(saltBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    const hashes = new Set();
+    if (gateDraft.reply_mode === "restricted") {
+      if (gateDraft.allow_following) {
+        for (const pk of following) {
+          if (isValidNostrEventId(pk)) hashes.add(await computePostActorHashHex(pid, pk, gateSalt));
+        }
+      }
+      for (const dt of selectedLists) {
+        const list = userLists.get(dt);
+        if (!list) continue;
+        for (const pk of list.members || []) {
+          if (isValidNostrEventId(pk)) hashes.add(await computePostActorHashHex(pid, pk, gateSalt));
+        }
+      }
+    }
+    if (hashes.size > 500) {
+      showToast("Only the first 500 allowed people were included in this post gate.");
+    }
+    const payload = validateAndNormalizeGate(pid, {
+      v: 1,
+      post_id: pid,
+      reply_mode: gateDraft.reply_mode || "anyone",
+      allow_followers: Boolean(gateDraft.allow_followers),
+      allow_following: Boolean(gateDraft.allow_following),
+      allow_mentioned: Boolean(gateDraft.allow_mentioned),
+      allow_lists: selectedLists.length > 0,
+      gate_salt: gateSalt,
+      allowed_pubkey_hashes: Array.from(hashes).sort().slice(0, 500),
+      allow_quotes: gateDraft.allow_quotes !== false,
+      logged_in_only: Boolean(gateDraft.logged_in_only),
+    });
+    if (!payload) return;
+    if (selectedLists.length > 0) authorGateLists.set(pid, selectedLists);
+    else authorGateLists.delete(pid);
+    saveJsonStorage("author_gate_lists", Object.fromEntries(authorGateLists));
+    const ts = Math.max(nowSec(), (Number(prevRec?.updatedAt) || 0) + 1);
+    const ev = await signWithGuardianOrLocal(33891, [["d", pid]], JSON.stringify(payload), ts);
+    postGates.set(pid, { gate: payload, authorPubkey: profile.pubkeyHex.toLowerCase(), updatedAt: Number(ev.created_at) || ts });
+    persistPostGates();
+    seenEventIds.add(ev.id);
+    await relay.publish(ev);
+    scheduleRender({ focused: true, social: true, explore: true });
+    showToast("Interaction settings saved");
+  }
+
+  async function translatePostText(post) {
+    const pid = post.id;
+    const existing = translatedPosts.get(pid);
+    if (existing && !existing.showOriginal) {
+      existing.showOriginal = true;
+      scheduleRender({ focused: true, social: true, explore: true });
+      return;
+    }
+    if (existing && existing.showOriginal) {
+      existing.showOriginal = false;
+      scheduleRender({ focused: true, social: true, explore: true });
+      return;
+    }
+    const text = String(post.text || "").trim().slice(0, 1000);
+    if (!text) return;
+    const target = String(prefs.lang || "en-IN").split("-")[0].toLowerCase() || "en";
+    translatingPostIds.add(pid);
+    scheduleRender({ focused: true, social: true, explore: true });
+    try {
+      // Progressive enhancement: try on-device Translator API when available in browser
+      if (typeof globalThis.Translator === "function" || typeof globalThis.Translator?.create === "function") {
+        try {
+          const detector = typeof globalThis.LanguageDetector?.create === "function"
+            ? await globalThis.LanguageDetector.create()
+            : null;
+          let srcLang = "auto";
+          if (detector) {
+            const det = await detector.detect(text);
+            if (Array.isArray(det) && det[0]?.detectedLanguage) srcLang = det[0].detectedLanguage;
+          }
+          if (srcLang !== "auto" && srcLang !== target) {
+            const tr = await globalThis.Translator.create({ sourceLanguage: srcLang, targetLanguage: target });
+            const out = await tr.translate(text);
+            if (typeof out === "string" && out.trim()) {
+              translatedPosts.set(pid, { text: out, source: srcLang, target, engine: "on-device", showOriginal: false });
+              translatingPostIds.delete(pid);
+              scheduleRender({ focused: true, social: true, explore: true });
+              return;
+            }
+          }
+        } catch {}
+      }
+      // Cross-browser private fallback via self-hosted LibreTranslate (/api/translate)
+      const resp = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, source: "auto", target }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.ok || !data?.translatedText) {
+        showToast(data?.error || "Translation unavailable right now");
+      } else {
+        translatedPosts.set(pid, {
+          text: String(data.translatedText),
+          source: String(data.detectedSource || "auto"),
+          target,
+          engine: "private",
+          showOriginal: false,
+        });
+      }
+    } catch {
+      showToast("Translation unavailable right now");
+    } finally {
+      translatingPostIds.delete(pid);
+      scheduleRender({ focused: true, social: true, explore: true });
+    }
+  }
+
+  function startQuotePost(post) {
+    composerQuotePost = post;
+    if ($("social-quote-author")) $("social-quote-author").textContent = `${post.authorName} (${post.handle})`;
+    if ($("social-quote-text")) $("social-quote-text").textContent = String(post.text || "").slice(0, 180);
+    if ($("social-quote-preview")) $("social-quote-preview").hidden = false;
+    if ($("social-composer-form")) $("social-composer-form").hidden = false;
+    switchView("feed");
+    $("social-text")?.focus?.();
+  }
+
+  function openSharedPostSpotlight(postId) {
+    if (!isValidNostrEventId(postId)) return;
+    activeDeepLinkPostId = postId;
+    deepLinkState = "loading";
+    switchView("feed");
+    renderFocusedPost();
+    try { relay.requestPostById(postId); } catch {}
+  }
+
+  function refreshComposerInteractionLabel() {
+    const btn = $("btn-composer-interaction");
+    if (!btn) return;
+    const lbl = composerGate.reply_mode === "anyone"
+      ? "Anyone can reply"
+      : composerGate.reply_mode === "nobody"
+        ? "Nobody can reply"
+        : "Replies restricted";
+    btn.textContent = `${lbl}${composerGate.allow_quotes === false ? " · No quotes" : ""} ▾`;
+  }
+
+  function openInteractionSettingsDialog(postId = "") {
+    if (!requireSignedIn("Sign in to configure post interaction settings.")) return;
+    editingGatePostId = postId ? String(postId).toLowerCase() : "";
+    const cur = editingGatePostId
+      ? (postGates.get(editingGatePostId)?.gate || defaultInteractionGate(editingGatePostId))
+      : composerGate;
+
+    if ($("int-reply-anyone")) $("int-reply-anyone").checked = cur.reply_mode !== "nobody";
+    if ($("int-reply-nobody")) $("int-reply-nobody").checked = cur.reply_mode === "nobody";
+    if ($("int-allow-followers")) $("int-allow-followers").checked = Boolean(cur.allow_followers);
+    if ($("int-allow-following")) $("int-allow-following").checked = Boolean(cur.allow_following);
+    if ($("int-allow-mentioned")) $("int-allow-mentioned").checked = Boolean(cur.allow_mentioned);
+    if ($("int-allow-quotes")) $("int-allow-quotes").checked = cur.allow_quotes !== false;
+    if ($("int-logged-in-only")) $("int-logged-in-only").checked = Boolean(cur.logged_in_only);
+
+    const listBox = $("int-lists-container");
+    if (listBox) {
+      listBox.textContent = "";
+      if (userLists.size === 0) {
+        const empty = document.createElement("small");
+        empty.className = "micro-muted";
+        empty.textContent = "No lists yet. Create one below.";
+        listBox.appendChild(empty);
+      } else {
+        const savedLists = editingGatePostId
+          ? (authorGateLists.get(editingGatePostId) || [])
+          : (cur.allowed_list_d_tags || []);
+        for (const list of userLists.values()) {
+          const lbl = document.createElement("label");
+          lbl.className = "interaction-check-card";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.value = list.dTag;
+          cb.checked = savedLists.includes(list.dTag);
+          const span = document.createElement("span");
+          span.textContent = `${list.name} (${(list.members || []).length})`;
+          lbl.append(cb, span);
+          listBox.appendChild(lbl);
+        }
+      }
+    }
+    const dlg = $("interaction-settings-dialog");
+    if (dlg && typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+  }
+
+  function openSendViaChatDialog(post) {
+    chatSharePost = post;
+    const shareText = `${String(post.text || "").slice(0, 120)}\n${location.origin}/?post=${post.id}`;
+    if ($("send-chat-preview")) $("send-chat-preview").textContent = shareText;
+    const wrap = $("send-chat-targets");
+    if (wrap) {
+      wrap.textContent = "";
+      for (const r of chatRooms.values()) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-back-pill";
+        btn.textContent = `Group: ${r.room_id}`;
+        btn.addEventListener("click", async () => {
+          try {
+            const frame = engineCall({ op: "encrypt_marmot_message", room_id: r.room_id, plaintext_utf8: shareText });
+            const msgEv = await signWithGuardianOrLocal(445, [["h", r.blinded_h_tag]], JSON.stringify(frame));
+            seenEventIds.add(msgEv.id);
+            await relay.publish(msgEv);
+            pushChatMessage(r.room_id, "You", shareText, true);
+            showToast(`Sent to ${r.room_id}`);
+            $("send-via-chat-dialog")?.close?.();
+          } catch (err) {
+            showToast(errText(err));
+          }
+        });
+        wrap.appendChild(btn);
+      }
+      for (const peer of onlineChatPeers.values()) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-back-pill";
+        btn.textContent = `DM: ${String(peer.author || "Member").slice(0, 32)}`;
+        btn.addEventListener("click", async () => {
+          if ($("send-chat-recipient")) $("send-chat-recipient").value = peer.pubkey;
+          $("form-send-chat-direct")?.requestSubmit?.();
+        });
+        wrap.appendChild(btn);
+      }
+      if (wrap.children.length === 0) {
+        const hint = document.createElement("small");
+        hint.className = "micro-muted";
+        hint.textContent = "Enter a neighbor's @handle or ID below.";
+        wrap.appendChild(hint);
+      }
+    }
+    const dlg = $("send-via-chat-dialog");
+    if (dlg && typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+  }
+
+  function renderMutedWordsDialog() {
+    const wordsEl = $("muted-words-list");
+    if (wordsEl) {
+      wordsEl.textContent = "";
+      if (mutedWords.length === 0) {
+        const empty = document.createElement("small");
+        empty.className = "micro-muted";
+        empty.textContent = "No muted words or tags yet.";
+        wordsEl.appendChild(empty);
+      }
+      for (const w of mutedWords) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "trend-chip";
+        chip.textContent = `${w} ×`;
+        chip.addEventListener("click", async () => {
+          mutedWords = mutedWords.filter((x) => x !== w);
+          saveJsonStorage("muted_words", mutedWords);
+          renderMutedWordsDialog();
+          scheduleRender({ focused: true, social: true, explore: true });
+          await publishEncryptedMutes();
+        });
+        wordsEl.appendChild(chip);
+      }
+    }
+    const thEl = $("muted-threads-list");
+    if (thEl) {
+      thEl.textContent = "";
+      if (mutedThreads.size === 0) {
+        const empty = document.createElement("small");
+        empty.className = "micro-muted";
+        empty.textContent = "No muted threads.";
+        thEl.appendChild(empty);
+      }
+      for (const tid of mutedThreads) {
+        const row = document.createElement("div");
+        row.className = "muted-thread-row";
+        const post = socialPosts.find((p) => p.id.toLowerCase() === tid);
+        const lbl = document.createElement("span");
+        lbl.className = "micro-muted";
+        lbl.textContent = post ? `${post.authorName}: ${post.text.slice(0, 48)}` : `Thread ${tid.slice(0, 12)}…`;
+        const unBtn = document.createElement("button");
+        unBtn.type = "button";
+        unBtn.className = "btn-back-pill btn-compact";
+        unBtn.textContent = "Unmute";
+        unBtn.addEventListener("click", async () => {
+          await toggleMuteThread(tid);
+          renderMutedWordsDialog();
+        });
+        row.append(lbl, unBtn);
+        thEl.appendChild(row);
+      }
+    }
+  }
+
+  function openMutedWordsDialog() {
+    renderMutedWordsDialog();
+    const dlg = $("muted-words-dialog");
+    if (dlg && typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+  }
+
+  function openDeletePostDialog(postId) {
+    pendingDeletePostId = String(postId || "").toLowerCase();
+    const dlg = $("delete-post-dialog");
+    if (dlg && typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+  }
+
+  function openProfile(pubkeyHex) {
+    const pk = String(pubkeyHex || profile.pubkeyHex || "").toLowerCase();
+    if (!pk) return;
+    profileTargetPubkey = pk;
+    profileTab = "posts";
+    switchView("profile");
+  }
+
+  function renderProfileView() {
+    const pk = profileTargetPubkey || String(profile.pubkeyHex || "").toLowerCase();
+    const isMe = Boolean(profile.pubkeyHex && pk === profile.pubkeyHex.toLowerCase());
+    const meta = isMe
+      ? { name: profile.name || "Member", handle: profile.handle || "@neighbor" }
+      : (authorProfiles.get(pk) || { name: `Member ${pk.slice(0, 6)}`, handle: `@${pk.slice(0, 8)}` });
+    if ($("profile-hero-avatar")) $("profile-hero-avatar").textContent = initialsOf(meta.name);
+    if ($("profile-hero-name")) $("profile-hero-name").textContent = meta.name;
+    if ($("profile-hero-handle")) $("profile-hero-handle").textContent = meta.handle;
+    if ($("profile-view-heading")) $("profile-view-heading").textContent = isMe ? "My Profile" : meta.name;
+    if ($("btn-profile-edit")) $("btn-profile-edit").hidden = !isMe;
+    const followBtn = $("btn-profile-follow");
+    if (followBtn) {
+      followBtn.hidden = isMe;
+      const isF = following.has(pk);
+      followBtn.classList.toggle("following", isF);
+      followBtn.textContent = isF ? t(prefs.lang || "en-IN", "followingBtn") : t(prefs.lang || "en-IN", "followBtn");
+      followBtn.onclick = async () => {
+        if (!requireSignedIn("Sign in to follow neighbors.")) return;
+        if (following.has(pk)) following.delete(pk);
+        else following.add(pk);
+        saveJsonStorage("following", Array.from(following));
+        renderProfileView();
+        publishEncryptedPrivateFollows().catch(() => null);
+      };
+    }
+    if ($("profile-tab-bookmarks")) $("profile-tab-bookmarks").hidden = !isMe;
+    if ($("profile-tab-lists")) $("profile-tab-lists").hidden = !isMe;
+    if (!isMe && profileTab !== "posts") profileTab = "posts";
+
+    for (const btn of document.querySelectorAll("[data-profile-tab]")) {
+      btn.classList.toggle("active", btn.dataset.profileTab === profileTab);
+    }
+    const postsPanel = $("profile-posts-panel");
+    const bmPanel = $("profile-bookmarks-panel");
+    const listsPanel = $("profile-lists-panel");
+    if (postsPanel) postsPanel.hidden = profileTab !== "posts";
+    if (bmPanel) bmPanel.hidden = profileTab !== "bookmarks";
+    if (listsPanel) listsPanel.hidden = profileTab !== "lists";
+
+    if (profileTab === "posts" && postsPanel) {
+      postsPanel.textContent = "";
+      const pinnedId = pinnedPostByPubkey.get(pk) || "";
+      const authored = socialPosts.filter((p) => String(p.pubkey || "").toLowerCase() === pk);
+      const pinned = pinnedId ? authored.find((p) => p.id.toLowerCase() === pinnedId) : null;
+      const rest = pinned ? authored.filter((p) => p.id.toLowerCase() !== pinnedId) : authored;
+      if (pinned) postsPanel.appendChild(buildSocialPostCard(pinned, { isPinned: true }));
+      for (const p of rest.slice(0, 40)) postsPanel.appendChild(buildSocialPostCard(p));
+      if (!pinned && rest.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "horizon-card micro-muted";
+        empty.textContent = "No posts yet.";
+        postsPanel.appendChild(empty);
+      }
+    } else if (profileTab === "bookmarks" && bmPanel) {
+      bmPanel.textContent = "";
+      const saved = socialPosts.filter((p) => bookmarkedIds.has(String(p.id || "").toLowerCase()));
+      for (const p of saved) bmPanel.appendChild(buildSocialPostCard(p));
+      if (saved.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "horizon-card micro-muted";
+        empty.textContent = "No bookmarked posts yet.";
+        bmPanel.appendChild(empty);
+      }
+    } else if (profileTab === "lists") {
+      const host = $("profile-lists-items");
+      if (host) {
+        host.textContent = "";
+        for (const list of userLists.values()) {
+          const card = document.createElement("div");
+          card.className = "horizon-card vault-stack";
+          const head = document.createElement("div");
+          head.className = "dialog-head";
+          const st = document.createElement("strong");
+          st.textContent = `${list.name} (${(list.members || []).length})`;
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn-back-pill btn-compact popover-danger-item";
+          delBtn.textContent = "Delete";
+          delBtn.addEventListener("click", async () => {
+            userLists.delete(list.dTag);
+            saveJsonStorage("user_lists", Object.fromEntries(userLists));
+            renderProfileView();
+            await publishEncryptedUserList(list, true);
+          });
+          head.append(st, delBtn);
+          const addForm = document.createElement("form");
+          addForm.className = "reply-box";
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "horizon-input";
+          inp.placeholder = "Add @handle or 64-hex pubkey";
+          const addBtn = document.createElement("button");
+          addBtn.type = "submit";
+          addBtn.className = "btn-secondary-sm";
+          addBtn.textContent = "Add";
+          addForm.append(inp, addBtn);
+          addForm.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const pk2 = await resolveRecipientPubkeyHex(inp.value.trim());
+            if (!pk2) { showToast("Enter a valid @handle or 64-hex ID"); return; }
+            if (!list.members.includes(pk2) && list.members.length < MAX_MEMBERS_PER_LIST) {
+              list.members.push(pk2);
+              list.updatedAt = nowSec();
+              saveJsonStorage("user_lists", Object.fromEntries(userLists));
+              inp.value = "";
+              renderProfileView();
+              await publishEncryptedUserList(list, false);
+            }
+          });
+          const chipWrap = document.createElement("div");
+          chipWrap.className = "chip-wrap";
+          for (const mPk of list.members || []) {
+            const mName = authorProfiles.get(mPk)?.name || mPk.slice(0, 10);
+            const chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "trend-chip";
+            chip.textContent = `${mName} ×`;
+            chip.addEventListener("click", async () => {
+              list.members = list.members.filter((x) => x !== mPk);
+              list.updatedAt = nowSec();
+              saveJsonStorage("user_lists", Object.fromEntries(userLists));
+              renderProfileView();
+              await publishEncryptedUserList(list, false);
+            });
+            chipWrap.appendChild(chip);
+          }
+          card.append(head, addForm, chipWrap);
+          host.appendChild(card);
+        }
+      }
+    }
+  }
+
+  // Wire new Bluesky post-feature buttons & dialogs
+  $("btn-menu-profile")?.addEventListener("click", () => {
+    try { $("header-menu-popover")?.hidePopover?.(); } catch {}
+    openProfile(profile.pubkeyHex);
+  });
+  $("btn-menu-muted-words")?.addEventListener("click", () => {
+    try { $("header-menu-popover")?.hidePopover?.(); } catch {}
+    openMutedWordsDialog();
+  });
+  $("btn-open-muted-from-acct")?.addEventListener("click", () => {
+    $("vault-dialog")?.close?.();
+    openMutedWordsDialog();
+  });
+  $("btn-profile-edit")?.addEventListener("click", () => $("vault-dialog")?.showModal?.());
+  $("btn-profile-back")?.addEventListener("click", () => switchView("feed"));
+  for (const btn of document.querySelectorAll("[data-profile-tab]")) {
+    btn.addEventListener("click", () => {
+      profileTab = btn.dataset.profileTab || "posts";
+      renderProfileView();
+    });
+  }
+  $("form-create-list")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!requireSignedIn("Sign in to create lists.")) return;
+    const name = ($("input-new-list-name")?.value || "").trim().slice(0, 48);
+    if (!name) return;
+    if (userLists.size >= MAX_USER_LISTS) { showToast("List limit reached (50)"); return; }
+    const dTag = slugifyListId(name);
+    const listObj = { dTag, name, members: [], updatedAt: nowSec() };
+    userLists.set(dTag, listObj);
+    saveJsonStorage("user_lists", Object.fromEntries(userLists));
+    $("input-new-list-name").value = "";
+    renderProfileView();
+    await publishEncryptedUserList(listObj, false);
+    showToast(`List "${name}" created`);
+  });
+
+  $("btn-composer-interaction")?.addEventListener("click", () => openInteractionSettingsDialog(""));
+  $("btn-social-clear-quote")?.addEventListener("click", () => {
+    composerQuotePost = null;
+    if ($("social-quote-preview")) $("social-quote-preview").hidden = true;
+  });
+  $("btn-close-interaction")?.addEventListener("click", () => $("interaction-settings-dialog")?.close?.());
+  $("btn-int-quick-create-list")?.addEventListener("click", () => {
+    $("interaction-settings-dialog")?.close?.();
+    profileTargetPubkey = String(profile.pubkeyHex || "").toLowerCase();
+    profileTab = "lists";
+    switchView("profile");
+  });
+  $("form-interaction-settings")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const isNobody = Boolean($("int-reply-nobody")?.checked);
+    const allowFollowers = Boolean($("int-allow-followers")?.checked);
+    const allowFollowing = Boolean($("int-allow-following")?.checked);
+    const allowMentioned = Boolean($("int-allow-mentioned")?.checked);
+    const selectedLists = Array.from(document.querySelectorAll("#int-lists-container input[type=checkbox]:checked")).map((cb) => cb.value);
+    const hasRestricted = allowFollowers || allowFollowing || allowMentioned || selectedLists.length > 0;
+    const reply_mode = isNobody ? "nobody" : hasRestricted ? "restricted" : "anyone";
+    const draft = {
+      v: 1,
+      post_id: editingGatePostId,
+      reply_mode,
+      allow_followers: allowFollowers,
+      allow_following: allowFollowing,
+      allow_mentioned: allowMentioned,
+      allowed_list_d_tags: selectedLists,
+      allowed_pubkey_hashes: [],
+      allow_quotes: Boolean($("int-allow-quotes")?.checked),
+      logged_in_only: Boolean($("int-logged-in-only")?.checked),
+    };
+    $("interaction-settings-dialog")?.close?.();
+    if (editingGatePostId) {
+      await publishPostInteractionGate(editingGatePostId, draft);
+      editingGatePostId = "";
+    } else {
+      composerGate = draft;
+      refreshComposerInteractionLabel();
+    }
+  });
+  for (const id of ["int-allow-followers", "int-allow-following", "int-allow-mentioned"]) {
+    $(id)?.addEventListener("change", () => {
+      if ($(id).checked && $("int-reply-anyone")) $("int-reply-anyone").checked = true;
+    });
+  }
+  $("int-reply-nobody")?.addEventListener("change", () => {
+    if ($("int-reply-nobody").checked) {
+      for (const id of ["int-allow-followers", "int-allow-following", "int-allow-mentioned"]) {
+        if ($(id)) $(id).checked = false;
+      }
+      for (const cb of document.querySelectorAll("#int-lists-container input[type=checkbox]")) {
+        cb.checked = false;
+      }
+    }
+  });
+
+  $("btn-close-send-chat")?.addEventListener("click", () => $("send-via-chat-dialog")?.close?.());
+  $("form-send-chat-direct")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!chatSharePost) return;
+    const raw = ($("send-chat-recipient")?.value || "").trim();
+    const toPk = await resolveRecipientPubkeyHex(raw);
+    if (!toPk || !engine) { showToast("Enter a valid @handle or 64-hex ID"); return; }
+    const shareText = `${String(chatSharePost.text || "").slice(0, 120)}\n${location.origin}/?post=${chatSharePost.id}`;
+    try {
+      const wrapped = engineCall({
+        op: "nip17_wrap_dm",
+        sender_sk_hex: profile.secretKeyHex,
+        recipient_xonly_pk_hex: toPk,
+        plaintext: shareText,
+        now_utc: nowSec(),
+      });
+      seenEventIds.add(wrapped.gift_wrap.id);
+      await relay.publish(wrapped.gift_wrap);
+      appendDmMessage("You", shareText);
+      $("send-via-chat-dialog")?.close?.();
+      showToast("Post sent via private chat");
+    } catch (err) {
+      showToast(errText(err));
+    }
+  });
+
+  $("btn-close-muted-words")?.addEventListener("click", () => $("muted-words-dialog")?.close?.());
+  $("form-add-muted-word")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const word = normalizeMuteWord($("input-muted-word")?.value || "");
+    if (!word) return;
+    if (!mutedWords.includes(word) && mutedWords.length < MAX_MUTED_WORDS) {
+      mutedWords.push(word);
+      saveJsonStorage("muted_words", mutedWords);
+      $("input-muted-word").value = "";
+      renderMutedWordsDialog();
+      scheduleRender({ focused: true, social: true, explore: true });
+      await publishEncryptedMutes();
+      showToast(`Muted "${word}"`);
+    }
+  });
+
+  $("delete-post-dialog")?.addEventListener("close", async () => {
+    const dlg = $("delete-post-dialog");
+    const rv = dlg?.returnValue || "";
+    if (dlg) dlg.returnValue = "";
+    const targetId = pendingDeletePostId;
+    pendingDeletePostId = "";
+    if (rv !== "delete" || !isValidNostrEventId(targetId)) return;
+    try {
+      const delEv = await signWithGuardianOrLocal(5, [["e", targetId]], "deleted by author");
+      seenEventIds.add(delEv.id);
+      const idx = socialPosts.findIndex((p) => p.id.toLowerCase() === targetId);
+      if (idx !== -1) socialPosts.splice(idx, 1);
+      bookmarkedIds.delete(targetId);
+      saveJsonStorage("bookmarks", Array.from(bookmarkedIds));
+      if (activeDeepLinkPostId === targetId) {
+        deepLinkState = "not_found";
+        deepLinkStatusText = "This post was deleted by its author.";
+      }
+      scheduleRender({ focused: true, social: true, explore: true });
+      if (activeView === "profile") renderProfileView();
+      await relay.publish(delEv);
+      showToast("Post deleted");
+    } catch (err) {
+      showToast(errText(err));
+    }
+  });
+
+  // MWG light-dismiss fallback for <dialog closedby="any"> on browsers without closedBy
+  if (typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e, dialog); });
+      dialog.addEventListener("pointerup", (e) => { if (pressedOutside && outside(e, dialog)) dialog.close(); });
+    }
+  }
+
   refreshRemoteFlags().catch(() => null);
   setInterval(() => { if (!document.hidden) refreshRemoteFlags().catch(() => null); }, 60000);
 

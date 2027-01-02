@@ -13,7 +13,14 @@
 //!   rejects duplicate reporter nullifiers, validates witness/vote public keys & signatures,
 //!   and enforces optional `WARD_ADMIN_REGISTER_PUBKEYS` on officer transitions.
 
+pub mod interaction_gate;
 pub mod state_db;
+
+use interaction_gate::{
+    compute_post_actor_hash, extract_all_e_tag_ids, extract_nip10_root_id, extract_quote_post_ids,
+    extract_valid_p_tags, is_lower_hex64, PostInteractionGate, MAX_MENTIONED_PUBKEYS_PER_POST,
+    MAX_PUBLIC_FOLLOWS_PER_AUTHOR,
+};
 
 use civic_accountability_engine::prelude::SignedDepartmentKeyRegistry;
 use civic_accountability_engine::verify_embedded_accountability_proofs_strict;
@@ -117,6 +124,12 @@ pub struct CivicStrfryPolicyEngine {
     /// In-memory `kind:3883` nonce & monotonic timestamp fallback when `db` is `None`.
     kind3883_nonces: HashMap<String, i64>,
     kind3883_monotonic: HashMap<(String, String), i64>,
+    /// In-memory fallback stores for post interaction gates (`kind: 33891`) and follows.
+    post_authors: HashMap<String, (String, Vec<String>)>,
+    post_gates: HashMap<String, (String, i64, PostInteractionGate)>,
+    public_follows: HashMap<String, (i64, HashSet<String>)>,
+    scoped_follows: HashMap<(String, String), (String, i64)>,
+    reply_roots: HashMap<String, String>,
     /// Optional SQLite backing store surviving relay restarts (`UC-23`).
     db: Option<PolicyStateDb>,
 }
@@ -777,11 +790,43 @@ impl CivicStrfryPolicyEngine {
                                 );
                             }
                         }
+                        if self
+                            .delete_scoped_follow_by_event(
+                                &ev.pubkey.to_ascii_lowercase(),
+                                &target_norm,
+                            )
+                            .is_err()
+                        {
+                            return StrfryPluginOutput::reject(
+                                ev.id.clone(),
+                                "policy state store error deleting follow attestation",
+                            );
+                        }
                     }
                 }
                 if tag.first().map(String::as_str) == Some("a") {
                     if let Some(coord) = tag.get(1) {
-                        if let Some((kind_prefix, _)) = coord.split_once(':') {
+                        let mut parts = coord.splitn(3, ':');
+                        if let (Some(kind_prefix), Some(owner_pk), Some(d_val)) =
+                            (parts.next(), parts.next(), parts.next())
+                        {
+                            if kind_prefix == "33892"
+                                && owner_pk.eq_ignore_ascii_case(&ev.pubkey)
+                                && is_lower_hex64(&d_val.to_ascii_lowercase())
+                            {
+                                if self
+                                    .delete_scoped_follow_by_pair(
+                                        &ev.pubkey.to_ascii_lowercase(),
+                                        &d_val.to_ascii_lowercase(),
+                                    )
+                                    .is_err()
+                                {
+                                    return StrfryPluginOutput::reject(
+                                        ev.id.clone(),
+                                        "policy state store error deleting follow attestation",
+                                    );
+                                }
+                            }
                             if !kind_prefix.is_empty()
                                 && kind_prefix.bytes().all(|b| b.is_ascii_digit())
                                 && !kind_prefix.starts_with('0')
@@ -802,6 +847,282 @@ impl CivicStrfryPolicyEngine {
                 }
             }
             return StrfryPluginOutput::accept(ev.id.clone());
+        }
+
+        // 3b. Track public NIP-02 contact lists (`kind: 3`) for "Your followers" gate evaluation
+        if ev.kind == CivicEventKind::ContactList.as_u16() {
+            let follower = ev.pubkey.to_ascii_lowercase();
+            let follows = extract_valid_p_tags(&ev.tags, MAX_PUBLIC_FOLLOWS_PER_AUTHOR, false);
+            if self
+                .replace_public_follows(&follower, &follows, ev.created_at)
+                .is_err()
+            {
+                return StrfryPluginOutput::reject(
+                    ev.id.clone(),
+                    "policy state store error updating contact list",
+                );
+            }
+            return StrfryPluginOutput::accept(ev.id.clone());
+        }
+
+        // 3c. Scoped single-author follow attestation (`kind: 33892`)
+        if ev.kind == CivicEventKind::ScopedFollowAttestation.as_u16() {
+            let Some(d_tag) = Self::find_tag_val(&ev.tags, "d") else {
+                return StrfryPluginOutput::reject(
+                    ev.id.clone(),
+                    "kind:33892 requires 'd' tag set to author pubkey",
+                );
+            };
+            let target_author = d_tag.trim();
+            if !is_lower_hex64(target_author) {
+                return StrfryPluginOutput::reject(
+                    ev.id.clone(),
+                    "kind:33892 'd' tag must be 64-char lowercase hex pubkey",
+                );
+            }
+            let follower = ev.pubkey.to_ascii_lowercase();
+            if target_author == follower {
+                return StrfryPluginOutput::reject(
+                    ev.id.clone(),
+                    "kind:33892 cannot attest following yourself",
+                );
+            }
+            if self
+                .put_scoped_follow_attestation(&follower, target_author, &ev.id, ev.created_at)
+                .is_err()
+            {
+                return StrfryPluginOutput::reject(
+                    ev.id.clone(),
+                    "policy state store error storing follow attestation",
+                );
+            }
+            return StrfryPluginOutput::accept(ev.id.clone());
+        }
+
+        // 3d. Editable post interaction settings (`kind: 33891`, author-only & monotonic)
+        if ev.kind == CivicEventKind::PostInteractionSettings.as_u16() {
+            let Some(d_tag) = Self::find_tag_val(&ev.tags, "d") else {
+                return StrfryPluginOutput::reject(
+                    ev.id.clone(),
+                    "kind:33891 requires 'd' tag set to post_id",
+                );
+            };
+            let post_id = d_tag.trim();
+            let gate = match PostInteractionGate::parse_and_validate(post_id, &ev.content) {
+                Ok(g) => g,
+                Err(msg) => return StrfryPluginOutput::reject(ev.id.clone(), msg),
+            };
+            let actor = ev.pubkey.to_ascii_lowercase();
+            match self.get_post_author(post_id) {
+                Ok(Some((author_pk, _))) if author_pk != actor => {
+                    return StrfryPluginOutput::reject(
+                        ev.id.clone(),
+                        "only the original post author can modify interaction settings",
+                    );
+                }
+                Ok(None) => {
+                    return StrfryPluginOutput::reject(
+                        ev.id.clone(),
+                        "unknown post_id: publish root post before interaction settings",
+                    );
+                }
+                Err(_) => {
+                    return StrfryPluginOutput::reject(
+                        ev.id.clone(),
+                        "policy state store error checking post author",
+                    );
+                }
+                Ok(Some(_)) => {}
+            }
+            match self.get_post_gate(post_id) {
+                Ok(Some((gate_author, prev_ts, _))) => {
+                    if gate_author != actor {
+                        return StrfryPluginOutput::reject(
+                            ev.id.clone(),
+                            "kind:33891 author does not match existing gate owner",
+                        );
+                    }
+                    if ev.created_at <= prev_ts {
+                        return StrfryPluginOutput::reject(
+                            ev.id.clone(),
+                            "kind:33891 downgrade replay rejected (non-increasing created_at)",
+                        );
+                    }
+                }
+                Err(_) => {
+                    return StrfryPluginOutput::reject(
+                        ev.id.clone(),
+                        "policy state store error checking existing gate",
+                    );
+                }
+                Ok(None) => {}
+            }
+            if self
+                .put_post_gate(post_id, &actor, ev.created_at, &gate, &ev.content)
+                .is_err()
+            {
+                return StrfryPluginOutput::reject(
+                    ev.id.clone(),
+                    "policy state store error persisting post interaction gate",
+                );
+            }
+            return StrfryPluginOutput::accept(ev.id.clone());
+        }
+
+        // 3e. Enforce post interaction settings (`kind: 33891`) on `kind: 1` replies & quotes (fail-closed)
+        if ev.kind == CivicEventKind::TextNote.as_u16() {
+            let actor = ev.pubkey.to_ascii_lowercase();
+            for quoted_id in extract_quote_post_ids(&ev.tags) {
+                match self.get_post_gate(&quoted_id) {
+                    Ok(Some((gate_author, _, gate))) => {
+                        if !gate.allow_quotes && actor != gate_author {
+                            return StrfryPluginOutput::reject(
+                                ev.id.clone(),
+                                "quote posts disabled by post author",
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        return StrfryPluginOutput::reject(
+                            ev.id.clone(),
+                            "policy state store error checking quote gate",
+                        );
+                    }
+                }
+            }
+            let all_e_ids = extract_all_e_tag_ids(&ev.tags);
+            if !all_e_ids.is_empty() {
+                let mut targets_to_check = Vec::new();
+                for eid in &all_e_ids {
+                    if !targets_to_check.contains(eid) {
+                        targets_to_check.push(eid.clone());
+                    }
+                    match self.get_reply_root(eid) {
+                        Ok(Some(resolved)) => {
+                            if !targets_to_check.contains(&resolved) {
+                                targets_to_check.push(resolved);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            return StrfryPluginOutput::reject(
+                                ev.id.clone(),
+                                "policy state store error resolving reply root",
+                            );
+                        }
+                    }
+                }
+                for target_id in &targets_to_check {
+                    match self.get_post_gate(target_id) {
+                        Ok(Some((gate_author, _, gate))) => {
+                            if actor != gate_author {
+                                match gate.reply_mode.as_str() {
+                                    "nobody" => {
+                                        return StrfryPluginOutput::reject(
+                                            ev.id.clone(),
+                                            "replies disabled by post author",
+                                        );
+                                    }
+                                    "restricted" => {
+                                        let actor_hash = compute_post_actor_hash(
+                                            &gate.gate_salt,
+                                            target_id,
+                                            &actor,
+                                        );
+                                        let hash_allowed =
+                                            gate.allowed_pubkey_hashes.contains(&actor_hash);
+                                        let mentioned_ok = if gate.allow_mentioned {
+                                            match self.get_post_author(target_id) {
+                                                Ok(Some((_, mentions))) => {
+                                                    mentions.contains(&actor)
+                                                }
+                                                Ok(None) => false,
+                                                Err(_) => {
+                                                    return StrfryPluginOutput::reject(
+                                                        ev.id.clone(),
+                                                        "policy state store error checking mentions",
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            false
+                                        };
+                                        let following_or_list_ok =
+                                            (gate.allow_following || gate.allow_lists)
+                                                && hash_allowed;
+                                        let followers_ok = if gate.allow_followers {
+                                            hash_allowed
+                                                || match self.has_public_or_scoped_follow(
+                                                    &actor,
+                                                    &gate_author,
+                                                ) {
+                                                    Ok(v) => v,
+                                                    Err(_) => {
+                                                        return StrfryPluginOutput::reject(
+                                                            ev.id.clone(),
+                                                            "policy state store error checking follow status",
+                                                        );
+                                                    }
+                                                }
+                                        } else {
+                                            false
+                                        };
+                                        if !mentioned_ok && !following_or_list_ok && !followers_ok {
+                                            return StrfryPluginOutput::reject(
+                                                ev.id.clone(),
+                                                "reply restricted by post interaction settings",
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            return StrfryPluginOutput::reject(
+                                ev.id.clone(),
+                                "policy state store error checking reply gate",
+                            );
+                        }
+                    }
+                }
+                let primary_root = extract_nip10_root_id(&ev.tags)
+                    .and_then(|r| {
+                        self.get_reply_root(&r)
+                            .ok()
+                            .flatten()
+                            .or(Some(r))
+                    })
+                    .unwrap_or_else(|| targets_to_check[0].clone());
+                if self
+                    .put_reply_root(&ev.id.to_ascii_lowercase(), &primary_root)
+                    .is_err()
+                {
+                    return StrfryPluginOutput::reject(
+                        ev.id.clone(),
+                        "policy state store error recording reply root",
+                    );
+                }
+            } else {
+                let mentions =
+                    extract_valid_p_tags(&ev.tags, MAX_MENTIONED_PUBKEYS_PER_POST, true);
+                if self
+                    .put_post_author(
+                        &ev.id.to_ascii_lowercase(),
+                        &actor,
+                        &mentions,
+                        ev.created_at,
+                    )
+                    .is_err()
+                {
+                    return StrfryPluginOutput::reject(
+                        ev.id.clone(),
+                        "policy state store error recording post author",
+                    );
+                }
+            }
         }
 
         // 4a. Record `kind: 1068` poll ward binding when present
@@ -1314,6 +1635,213 @@ impl CivicStrfryPolicyEngine {
             .and_then(|t| t.get(1))
             .map(String::as_str)
     }
+
+    fn get_post_author(&self, post_id: &str) -> Result<Option<(String, Vec<String>)>, String> {
+        if let Some(ref d) = self.db {
+            return d.get_post_author(post_id);
+        }
+        Ok(self.post_authors.get(post_id).cloned())
+    }
+
+    fn put_post_author(
+        &mut self,
+        post_id: &str,
+        author_pubkey: &str,
+        mentions: &[String],
+        created_at: i64,
+    ) -> Result<(), String> {
+        if let Some(ref d) = self.db {
+            d.put_post_author(post_id, author_pubkey, mentions, created_at)?;
+            if self.post_authors.len() >= MAX_POLICY_CACHE_ENTRIES
+                && !self.post_authors.contains_key(post_id)
+            {
+                self.post_authors.clear();
+            }
+        } else if self.post_authors.len() >= MAX_POLICY_CACHE_ENTRIES
+            && !self.post_authors.contains_key(post_id)
+        {
+            return Err("in-memory post_authors capacity reached".to_string());
+        }
+        self.post_authors
+            .entry(post_id.to_string())
+            .or_insert_with(|| (author_pubkey.to_string(), mentions.to_vec()));
+        Ok(())
+    }
+
+    fn get_post_gate(
+        &self,
+        post_id: &str,
+    ) -> Result<Option<(String, i64, PostInteractionGate)>, String> {
+        if let Some(ref d) = self.db {
+            return match d.get_post_gate(post_id)? {
+                None => Ok(None),
+                Some((author, ts, raw)) => {
+                    let parsed = PostInteractionGate::parse_and_validate(post_id, &raw)?;
+                    Ok(Some((author, ts, parsed)))
+                }
+            };
+        }
+        Ok(self.post_gates.get(post_id).cloned())
+    }
+
+    fn put_post_gate(
+        &mut self,
+        post_id: &str,
+        author_pubkey: &str,
+        updated_at: i64,
+        gate: &PostInteractionGate,
+        raw_json: &str,
+    ) -> Result<(), String> {
+        if let Some(ref d) = self.db {
+            d.put_post_gate(post_id, author_pubkey, updated_at, raw_json)?;
+            if self.post_gates.len() >= MAX_POLICY_CACHE_ENTRIES
+                && !self.post_gates.contains_key(post_id)
+            {
+                self.post_gates.clear();
+            }
+        } else if self.post_gates.len() >= MAX_POLICY_CACHE_ENTRIES
+            && !self.post_gates.contains_key(post_id)
+        {
+            return Err("in-memory post_gates capacity reached".to_string());
+        }
+        self.post_gates.insert(
+            post_id.to_string(),
+            (author_pubkey.to_string(), updated_at, gate.clone()),
+        );
+        Ok(())
+    }
+
+    fn replace_public_follows(
+        &mut self,
+        follower: &str,
+        follows: &[String],
+        updated_at: i64,
+    ) -> Result<(), String> {
+        if let Some(ref d) = self.db {
+            d.replace_public_follows(follower, follows, updated_at)?;
+            if self.public_follows.len() >= MAX_POLICY_CACHE_ENTRIES
+                && !self.public_follows.contains_key(follower)
+            {
+                self.public_follows.clear();
+            }
+        } else if self.public_follows.len() >= MAX_POLICY_CACHE_ENTRIES
+            && !self.public_follows.contains_key(follower)
+        {
+            return Err("in-memory public_follows capacity reached".to_string());
+        }
+        if let Some((prev_ts, _)) = self.public_follows.get(follower) {
+            if updated_at < *prev_ts {
+                return Ok(());
+            }
+        }
+        self.public_follows.insert(
+            follower.to_string(),
+            (updated_at, follows.iter().cloned().collect()),
+        );
+        Ok(())
+    }
+
+    fn put_scoped_follow_attestation(
+        &mut self,
+        follower: &str,
+        author: &str,
+        event_id: &str,
+        updated_at: i64,
+    ) -> Result<(), String> {
+        if let Some(ref d) = self.db {
+            d.put_scoped_follow_attestation(follower, author, event_id, updated_at)?;
+            if self.scoped_follows.len() >= MAX_POLICY_CACHE_ENTRIES
+                && !self
+                    .scoped_follows
+                    .contains_key(&(follower.to_string(), author.to_string()))
+            {
+                self.scoped_follows.clear();
+            }
+        } else if self.scoped_follows.len() >= MAX_POLICY_CACHE_ENTRIES
+            && !self
+                .scoped_follows
+                .contains_key(&(follower.to_string(), author.to_string()))
+        {
+            return Err("in-memory scoped_follows capacity reached".to_string());
+        }
+        let key = (follower.to_string(), author.to_string());
+        if let Some((_, prev_ts)) = self.scoped_follows.get(&key) {
+            if updated_at < *prev_ts {
+                return Ok(());
+            }
+        }
+        self.scoped_follows
+            .insert(key, (event_id.to_string(), updated_at));
+        Ok(())
+    }
+
+    fn delete_scoped_follow_by_event(
+        &mut self,
+        follower: &str,
+        event_id: &str,
+    ) -> Result<(), String> {
+        if let Some(ref d) = self.db {
+            d.delete_scoped_follow_by_event(follower, event_id)?;
+        }
+        self.scoped_follows
+            .retain(|(f, _), (eid, _)| !(f == follower && eid == event_id));
+        Ok(())
+    }
+
+    fn delete_scoped_follow_by_pair(
+        &mut self,
+        follower: &str,
+        author: &str,
+    ) -> Result<(), String> {
+        if let Some(ref d) = self.db {
+            d.delete_scoped_follow_by_pair(follower, author)?;
+        }
+        self.scoped_follows
+            .remove(&(follower.to_string(), author.to_string()));
+        Ok(())
+    }
+
+    fn get_reply_root(&self, event_id: &str) -> Result<Option<String>, String> {
+        if let Some(ref d) = self.db {
+            return d.get_reply_root(event_id);
+        }
+        Ok(self.reply_roots.get(event_id).cloned())
+    }
+
+    fn put_reply_root(&mut self, event_id: &str, root_id: &str) -> Result<(), String> {
+        if let Some(ref d) = self.db {
+            d.put_reply_root(event_id, root_id)?;
+            if self.reply_roots.len() >= MAX_POLICY_CACHE_ENTRIES
+                && !self.reply_roots.contains_key(event_id)
+            {
+                self.reply_roots.clear();
+            }
+        } else if self.reply_roots.len() >= MAX_POLICY_CACHE_ENTRIES
+            && !self.reply_roots.contains_key(event_id)
+        {
+            return Err("in-memory reply_roots capacity reached".to_string());
+        }
+        self.reply_roots
+            .entry(event_id.to_string())
+            .or_insert_with(|| root_id.to_string());
+        Ok(())
+    }
+
+    fn has_public_or_scoped_follow(&self, follower: &str, author: &str) -> Result<bool, String> {
+        if let Some(ref d) = self.db {
+            return d.has_public_or_scoped_follow(follower, author);
+        }
+        if self
+            .public_follows
+            .get(follower)
+            .is_some_and(|(_, set)| set.contains(author))
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .scoped_follows
+            .contains_key(&(follower.to_string(), author.to_string())))
+    }
 }
 
 fn is_hex_len(s: &str, expected_chars: usize) -> bool {
@@ -1393,5 +1921,266 @@ mod publisher_backdate_tests {
             authed: None,
         });
         assert_eq!(res_old.action, "reject");
+    }
+
+    fn mk_req(event: civic_ffi_core::nostr_event::Nip01SignedEvent, now: i64) -> StrfryPluginInput {
+        StrfryPluginInput {
+            msg_type: "new".into(),
+            event,
+            received_at: now,
+            source_type: "IP4".into(),
+            source_info: "127.0.0.1".into(),
+            authed: None,
+        }
+    }
+
+    #[test]
+    fn post_interaction_gates_enforce_author_only_monotonic_reply_and_quote() {
+        let now = 1_798_883_227_i64;
+        let sk_a = SigningKey::from_slice(&[0x41_u8; 32]).unwrap();
+        let pk_a = hex::encode(sk_a.verifying_key().to_bytes());
+        let sk_b = SigningKey::from_slice(&[0x42_u8; 32]).unwrap();
+        let pk_b = hex::encode(sk_b.verifying_key().to_bytes());
+        let sk_c = SigningKey::from_slice(&[0x43_u8; 32]).unwrap();
+        let pk_c = hex::encode(sk_c.verifying_key().to_bytes());
+
+        let mut engine = CivicStrfryPolicyEngine::default();
+
+        // Author A posts root mentioning B
+        let root_a = sign_ephemeral_nip01_event(
+            &sk_a,
+            now,
+            1,
+            vec![vec!["p".into(), pk_b.clone()]],
+            "Root post".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(root_a.clone(), now)).action, "accept");
+
+        // Self-attack #1: Attacker B tries to hijack A's gate -> REJECTED
+        let hijack = serde_json::json!({
+            "v": 1, "post_id": root_a.id, "reply_mode": "anyone", "allow_quotes": true
+        })
+        .to_string();
+        let ev_hijack = sign_ephemeral_nip01_event(
+            &sk_b,
+            now + 1,
+            33891,
+            vec![vec!["d".into(), root_a.id.clone()]],
+            hijack,
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(ev_hijack, now + 1)).action, "reject");
+
+        // Author A locks replies to "nobody" and disables quotes
+        let lock_gate = serde_json::json!({
+            "v": 1, "post_id": root_a.id, "reply_mode": "nobody", "allow_quotes": false
+        })
+        .to_string();
+        let ev_lock = sign_ephemeral_nip01_event(
+            &sk_a,
+            now + 5,
+            33891,
+            vec![vec!["d".into(), root_a.id.clone()]],
+            lock_gate,
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(ev_lock, now + 5)).action, "accept");
+
+        // Self-attack #1b: Downgrade replay with older timestamp -> REJECTED
+        let old_gate = serde_json::json!({
+            "v": 1, "post_id": root_a.id, "reply_mode": "anyone", "allow_quotes": true
+        })
+        .to_string();
+        let ev_old = sign_ephemeral_nip01_event(
+            &sk_a,
+            now + 2,
+            33891,
+            vec![vec!["d".into(), root_a.id.clone()]],
+            old_gate,
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(ev_old, now + 6)).action, "reject");
+
+        // Self-attack #1c: Front-run kind:33891 for unknown post -> REJECTED
+        let unknown_post = "a".repeat(64);
+        let ev_frontrun = sign_ephemeral_nip01_event(
+            &sk_b,
+            now,
+            33891,
+            vec![vec!["d".into(), unknown_post.clone()]],
+            serde_json::json!({"v":1,"post_id":unknown_post,"reply_mode":"nobody"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(ev_frontrun, now)).action, "reject");
+
+        // Self-attack #1d: Equal-timestamp downgrade replay -> REJECTED
+        let ev_eq = sign_ephemeral_nip01_event(
+            &sk_a,
+            now + 5,
+            33891,
+            vec![vec!["d".into(), root_a.id.clone()]],
+            serde_json::json!({"v":1,"post_id":root_a.id,"reply_mode":"anyone","allow_quotes":true}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(ev_eq, now + 6)).action, "reject");
+
+        // B reply rejected under "nobody"; decoy-root bypass rejected; A self-reply allowed; C quote rejected
+        let reply_b = sign_ephemeral_nip01_event(
+            &sk_b,
+            now + 7,
+            1,
+            vec![vec!["e".into(), root_a.id.clone(), "".into(), "root".into()]],
+            "nope".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_b, now + 7)).action, "reject");
+
+        let reply_decoy = sign_ephemeral_nip01_event(
+            &sk_b,
+            now + 7,
+            1,
+            vec![
+                vec!["e".into(), "b".repeat(64), "".into(), "root".into()],
+                vec!["e".into(), root_a.id.clone(), "".into(), "reply".into()],
+            ],
+            "decoy bypass".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_decoy, now + 7)).action, "reject");
+
+        let reply_a = sign_ephemeral_nip01_event(
+            &sk_a,
+            now + 7,
+            1,
+            vec![vec!["e".into(), root_a.id.clone(), "".into(), "root".into()]],
+            "self-thread".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_a.clone(), now + 7)).action, "accept");
+
+        // Child reply targeting A's reply WITHOUT root tag still hits root_a's gate -> REJECTED
+        let reply_child_bypass = sign_ephemeral_nip01_event(
+            &sk_b,
+            now + 8,
+            1,
+            vec![vec!["e".into(), reply_a.id.clone()]],
+            "child bypass".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_child_bypass, now + 8)).action, "reject");
+
+        let quote_c = sign_ephemeral_nip01_event(
+            &sk_c,
+            now + 7,
+            1,
+            vec![vec!["q".into(), root_a.id.clone()]],
+            "quoting".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(quote_c, now + 7)).action, "reject");
+
+        // Author A updates gate to restricted: mentioned + followers + salted hashed list member C (zero plaintext list slugs)
+        let salt = "0123456789abcdef0123456789abcdef";
+        let hash_c = compute_post_actor_hash(salt, &root_a.id, &pk_c);
+        let rest_gate = serde_json::json!({
+            "v": 1,
+            "post_id": root_a.id,
+            "reply_mode": "restricted",
+            "allow_followers": true,
+            "allow_mentioned": true,
+            "allow_lists": true,
+            "gate_salt": salt,
+            "allowed_pubkey_hashes": [hash_c],
+            "allow_quotes": true
+        })
+        .to_string();
+        let ev_rest = sign_ephemeral_nip01_event(
+            &sk_a,
+            now + 10,
+            33891,
+            vec![vec!["d".into(), root_a.id.clone()]],
+            rest_gate,
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(ev_rest, now + 10)).action, "accept");
+
+        // B (mentioned) allowed; C (in salted hash allowlist) allowed; new D rejected until scoped follow attestation
+        let reply_b2 = sign_ephemeral_nip01_event(
+            &sk_b,
+            now + 11,
+            1,
+            vec![vec!["e".into(), root_a.id.clone(), "".into(), "root".into()]],
+            "mentioned ok".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_b2, now + 11)).action, "accept");
+
+        let reply_c2 = sign_ephemeral_nip01_event(
+            &sk_c,
+            now + 11,
+            1,
+            vec![vec!["e".into(), root_a.id.clone(), "".into(), "root".into()]],
+            "list ok".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_c2, now + 11)).action, "accept");
+
+        let sk_d = SigningKey::from_slice(&[0x44_u8; 32]).unwrap();
+        let reply_d_no = sign_ephemeral_nip01_event(
+            &sk_d,
+            now + 11,
+            1,
+            vec![vec!["e".into(), root_a.id.clone(), "".into(), "root".into()]],
+            "stranger".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_d_no, now + 11)).action, "reject");
+
+        // D publishes kind:33892 scoped follow attestation for A -> reply allowed!
+        let att_d = sign_ephemeral_nip01_event(
+            &sk_d,
+            now + 12,
+            33892,
+            vec![vec!["d".into(), pk_a.clone()]],
+            "".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(att_d, now + 12)).action, "accept");
+        let reply_d_ok = sign_ephemeral_nip01_event(
+            &sk_d,
+            now + 13,
+            1,
+            vec![vec!["e".into(), root_a.id.clone(), "".into(), "root".into()]],
+            "follower ok".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_d_ok, now + 13)).action, "accept");
+
+        // Deleting kind:33892 via `a` tag removes attestation -> reply rejected again
+        let pk_d = hex::encode(sk_d.verifying_key().to_bytes());
+        let del_att = sign_ephemeral_nip01_event(
+            &sk_d,
+            now + 14,
+            5,
+            vec![vec!["a".into(), format!("33892:{pk_d}:{pk_a}")]],
+            "unfollow".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(del_att, now + 14)).action, "accept");
+        let reply_d_after = sign_ephemeral_nip01_event(
+            &sk_d,
+            now + 15,
+            1,
+            vec![vec!["e".into(), root_a.id.clone(), "".into(), "root".into()]],
+            "after unfollow".into(),
+        )
+        .unwrap();
+        assert_eq!(engine.evaluate_request(&mk_req(reply_d_after, now + 15)).action, "reject");
+
+        assert_ne!(
+            compute_post_actor_hash(salt, &root_a.id, &pk_c),
+            compute_post_actor_hash("fedcba9876543210fedcba9876543210", &root_a.id, &pk_c)
+        );
     }
 }

@@ -45,6 +45,10 @@ pub struct SeoIndex {
     base_url: String,
     posts: BTreeMap<String, SeoPost>,
     profiles: BTreeMap<String, SeoProfile>,
+    logged_in_only_posts: BTreeMap<String, i64>,
+    gate_timestamps: BTreeMap<String, (String, i64)>,
+    pending_gates: BTreeMap<(String, String), (i64, bool)>,
+    deleted_posts: BTreeMap<String, i64>,
     next_doc_id: u32,
     doc_to_post: BTreeMap<u32, String>,
     post_to_doc: BTreeMap<String, u32>,
@@ -59,6 +63,10 @@ impl SeoIndex {
             base_url: sanitize_base_url(&base_url.into()),
             posts: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            logged_in_only_posts: BTreeMap::new(),
+            gate_timestamps: BTreeMap::new(),
+            pending_gates: BTreeMap::new(),
+            deleted_posts: BTreeMap::new(),
             next_doc_id: 1,
             doc_to_post: BTreeMap::new(),
             post_to_doc: BTreeMap::new(),
@@ -242,9 +250,10 @@ impl SeoIndex {
     }
 
     /// Verifies BIP-340 signature + event ID and indexes strictly public `kind: 0`
-    /// profile metadata and `kind: 1` root posts (replies and encrypted kinds are skipped).
+    /// profile metadata and `kind: 1` root posts, while honoring `kind: 5` author
+    /// deletions and `kind: 33891` `logged_in_only` exclusions.
     pub fn ingest_event(&mut self, ev: &Nip01SignedEvent) -> bool {
-        if ev.kind != 0 && ev.kind != 1 {
+        if !matches!(ev.kind, 0 | 1 | 5 | 33891) {
             return false;
         }
         if !is_hex64_lower(&ev.id) || !is_hex64_lower(&ev.pubkey) {
@@ -256,7 +265,153 @@ impl SeoIndex {
         match ev.kind {
             0 => self.ingest_profile(ev),
             1 => self.ingest_post(ev),
+            5 => self.ingest_deletion(ev),
+            33891 => self.ingest_gate(ev),
             _ => false,
+        }
+    }
+
+    fn ingest_deletion(&mut self, ev: &Nip01SignedEvent) -> bool {
+        let mut removed = false;
+        for t in &ev.tags {
+            if t.first().map(String::as_str) == Some("e") {
+                if let Some(target_id) = t.get(1) {
+                    let norm = target_id.trim().to_ascii_lowercase();
+                    if !is_hex64_lower(&norm) {
+                        continue;
+                    }
+                    if self.posts.get(&norm).is_some_and(|p| p.pubkey == ev.pubkey) {
+                        self.posts.remove(&norm);
+                        self.remove_post_tokens(&norm);
+                        if self.deleted_posts.len() >= MAX_SEO_POSTS
+                            && !self.deleted_posts.contains_key(&norm)
+                        {
+                            if let Some(oldest) = self
+                                .deleted_posts
+                                .iter()
+                                .min_by_key(|(k, ts)| (**ts, *k))
+                                .map(|(k, _)| k.clone())
+                            {
+                                self.deleted_posts.remove(&oldest);
+                            }
+                        }
+                        self.deleted_posts.insert(norm, ev.created_at);
+                        removed = true;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    fn ingest_gate(&mut self, ev: &Nip01SignedEvent) -> bool {
+        let Some(d_tag) = ev
+            .tags
+            .iter()
+            .find(|t| t.first().map(String::as_str) == Some("d"))
+            .and_then(|t| t.get(1))
+        else {
+            return false;
+        };
+        let post_id = d_tag.trim();
+        if !is_hex64_lower(post_id) || ev.content.len() > 16_384 {
+            return false;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(&ev.content) else {
+            return false;
+        };
+        if parsed.get("v").and_then(Value::as_u64) != Some(1) {
+            return false;
+        }
+        if parsed.get("post_id").and_then(Value::as_str) != Some(post_id) {
+            return false;
+        }
+        let mode_ok = parsed
+            .get("reply_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| matches!(m, "anyone" | "nobody" | "restricted"));
+        if !mode_ok {
+            return false;
+        }
+        let logged_in_only = parsed
+            .get("logged_in_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if let Some(existing) = self.posts.get(post_id) {
+            if existing.pubkey != ev.pubkey {
+                return false;
+            }
+            if let Some((owner, prev_ts)) = self.gate_timestamps.get(post_id) {
+                if owner != &ev.pubkey || ev.created_at <= *prev_ts {
+                    return false;
+                }
+            }
+            self.apply_verified_gate(post_id, &ev.pubkey, ev.created_at, logged_in_only);
+            return true;
+        }
+
+        // Unknown post: buffer out-of-order gate strictly keyed by (post_id, pubkey)
+        // so an attacker CANNOT front-run or evict real authors' flags.
+        let pkey = (post_id.to_string(), ev.pubkey.clone());
+        if let Some((prev_ts, _)) = self.pending_gates.get(&pkey) {
+            if ev.created_at <= *prev_ts {
+                return false;
+            }
+        } else if self.pending_gates.len() >= MAX_SEO_POSTS {
+            if let Some(oldest) = self
+                .pending_gates
+                .iter()
+                .min_by_key(|(k, (ts, _))| (*ts, *k))
+                .map(|(k, _)| k.clone())
+            {
+                self.pending_gates.remove(&oldest);
+            }
+        }
+        self.pending_gates.insert(pkey, (ev.created_at, logged_in_only));
+        false
+    }
+
+    fn apply_verified_gate(
+        &mut self,
+        post_id: &str,
+        owner: &str,
+        created_at: i64,
+        logged_in_only: bool,
+    ) {
+        if self.gate_timestamps.len() >= MAX_SEO_POSTS && !self.gate_timestamps.contains_key(post_id)
+        {
+            if let Some(oldest) = self
+                .gate_timestamps
+                .iter()
+                .min_by_key(|(k, (_, ts))| (*ts, *k))
+                .map(|(k, _)| k.clone())
+            {
+                self.gate_timestamps.remove(&oldest);
+            }
+        }
+        self.gate_timestamps
+            .insert(post_id.to_string(), (owner.to_string(), created_at));
+        if logged_in_only {
+            if self.logged_in_only_posts.len() >= MAX_SEO_POSTS
+                && !self.logged_in_only_posts.contains_key(post_id)
+            {
+                if let Some(oldest) = self
+                    .logged_in_only_posts
+                    .iter()
+                    .min_by_key(|(k, ts)| (**ts, *k))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.logged_in_only_posts.remove(&oldest);
+                }
+            }
+            self.logged_in_only_posts
+                .insert(post_id.to_string(), created_at);
+            if self.posts.remove(post_id).is_some() {
+                self.remove_post_tokens(post_id);
+            }
+        } else {
+            self.logged_in_only_posts.remove(post_id);
         }
     }
 
@@ -307,12 +462,34 @@ impl SeoIndex {
     }
 
     fn ingest_post(&mut self, ev: &Nip01SignedEvent) -> bool {
-        // Skip replies (any event referencing another event with an "e" tag).
+        // Skip replies (any event referencing another event with an "e" tag)
+        // and any post explicitly restricted to logged-in users.
         let is_reply = ev
             .tags
             .iter()
             .any(|t| t.first().map(String::as_str) == Some("e"));
         if is_reply {
+            return false;
+        }
+        if self.deleted_posts.contains_key(&ev.id) {
+            return false;
+        }
+        let marked_logged_in = ev.tags.iter().any(|t| {
+            t.first().map(String::as_str) == Some("sion-visibility")
+                && t.get(1).map(String::as_str) == Some("logged_in")
+        });
+        let pending_gate = self
+            .pending_gates
+            .remove(&(ev.id.clone(), ev.pubkey.clone()));
+        if let Some((gts, hidden)) = pending_gate {
+            self.apply_verified_gate(&ev.id, &ev.pubkey, gts, hidden);
+            if hidden {
+                return false;
+            }
+        }
+        if marked_logged_in || self.logged_in_only_posts.contains_key(&ev.id) {
+            self.logged_in_only_posts
+                .insert(ev.id.clone(), ev.created_at);
             return false;
         }
         let trimmed = ev.content.trim();
@@ -770,6 +947,120 @@ mod tests {
         let before_postings = idx.total_postings;
         idx.remove_post_tokens(&sample_id);
         assert!(idx.total_postings < before_postings);
+    }
+
+    #[test]
+    fn logged_in_only_and_kind5_deletion_exclude_from_seo_and_search() {
+        let mut idx = SeoIndex::new("https://sionhub.com");
+        let sk_a = test_sk(31);
+        let sk_b = test_sk(32);
+
+        // Post marked sion-visibility=logged_in is never indexed
+        let priv_post = sign_ephemeral_nip01_event(
+            &sk_a,
+            1_766_900_000,
+            1,
+            vec![vec!["sion-visibility".into(), "logged_in".into()]],
+            "Secret logged-in post alpha".into(),
+        )
+        .unwrap();
+        assert!(!idx.ingest_event(&priv_post));
+        assert!(idx.render_post_html(&priv_post.id).is_none());
+        assert_eq!(idx.search_json("alpha", 10)["results"].as_array().unwrap().len(), 0);
+
+        // Public post indexed, then hidden via author kind:33891 logged_in_only=true
+        let pub_post = sign_ephemeral_nip01_event(
+            &sk_a,
+            1_766_900_001,
+            1,
+            vec![],
+            "Public beta post".into(),
+        )
+        .unwrap();
+        assert!(idx.ingest_event(&pub_post));
+        assert!(idx.render_post_html(&pub_post.id).is_some());
+
+        // Non-author gate attempt ignored
+        let hijack = sign_ephemeral_nip01_event(
+            &sk_b,
+            1_766_900_002,
+            33891,
+            vec![vec!["d".into(), pub_post.id.clone()]],
+            serde_json::json!({"v":1,"post_id":pub_post.id,"reply_mode":"anyone","logged_in_only":true}).to_string(),
+        )
+        .unwrap();
+        assert!(!idx.ingest_event(&hijack));
+        assert!(idx.render_post_html(&pub_post.id).is_some());
+
+        // Author gate removes post from SEO & search
+        let hide = sign_ephemeral_nip01_event(
+            &sk_a,
+            1_766_900_003,
+            33891,
+            vec![vec!["d".into(), pub_post.id.clone()]],
+            serde_json::json!({"v":1,"post_id":pub_post.id,"reply_mode":"anyone","logged_in_only":true}).to_string(),
+        )
+        .unwrap();
+        assert!(idx.ingest_event(&hide));
+        assert!(idx.render_post_html(&pub_post.id).is_none());
+        assert_eq!(idx.search_json("beta", 10)["results"].as_array().unwrap().len(), 0);
+
+        // Author kind:5 removes public post; non-author kind:5 ignored
+        let pub2 = sign_ephemeral_nip01_event(
+            &sk_a,
+            1_766_900_004,
+            1,
+            vec![],
+            "Public gamma post".into(),
+        )
+        .unwrap();
+        assert!(idx.ingest_event(&pub2));
+        let fake_del = sign_ephemeral_nip01_event(
+            &sk_b,
+            1_766_900_005,
+            5,
+            vec![vec!["e".into(), pub2.id.clone()]],
+            "nope".into(),
+        )
+        .unwrap();
+        assert!(!idx.ingest_event(&fake_del));
+        assert!(idx.render_post_html(&pub2.id).is_some());
+
+        let real_del = sign_ephemeral_nip01_event(
+            &sk_a,
+            1_766_900_006,
+            5,
+            vec![vec!["e".into(), pub2.id.clone()]],
+            "delete".into(),
+        )
+        .unwrap();
+        assert!(idx.ingest_event(&real_del));
+        assert!(idx.render_post_html(&pub2.id).is_none());
+        assert_eq!(idx.search_json("gamma", 10)["results"].as_array().unwrap().len(), 0);
+        // Tombstone prevents re-indexing deleted post on replay
+        assert!(!idx.ingest_event(&pub2));
+        assert!(idx.render_post_html(&pub2.id).is_none());
+
+        // Front-run kind:33891 by attacker B BEFORE post arrives cannot hide A's post
+        let pub3 = sign_ephemeral_nip01_event(
+            &sk_a,
+            1_766_900_010,
+            1,
+            vec![],
+            "Public delta post".into(),
+        )
+        .unwrap();
+        let frontrun = sign_ephemeral_nip01_event(
+            &sk_b,
+            1_766_900_011,
+            33891,
+            vec![vec!["d".into(), pub3.id.clone()]],
+            serde_json::json!({"v":1,"post_id":pub3.id,"reply_mode":"anyone","logged_in_only":true}).to_string(),
+        )
+        .unwrap();
+        assert!(!idx.ingest_event(&frontrun));
+        assert!(idx.ingest_event(&pub3));
+        assert!(idx.render_post_html(&pub3.id).is_some());
     }
 }
 

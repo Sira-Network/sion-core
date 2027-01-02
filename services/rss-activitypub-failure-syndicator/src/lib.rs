@@ -6,6 +6,7 @@
 //! signed `Inbox` POST headers), and downloadable Section 6 / 4(1)(d) RTI `%PDF-1.4` files.
 
 pub mod seo;
+pub mod translate;
 pub mod ws_client;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};

@@ -83,6 +83,37 @@ impl PolicyStateDb {
                  jurisdiction TEXT NOT NULL,
                  max_created_at INTEGER NOT NULL,
                  PRIMARY KEY (target_id, jurisdiction)
+             );
+             CREATE TABLE IF NOT EXISTS post_authors (
+                 post_id TEXT PRIMARY KEY,
+                 author_pubkey TEXT NOT NULL,
+                 mentioned_pubkeys_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS post_interaction_gates (
+                 post_id TEXT PRIMARY KEY,
+                 author_pubkey TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 gate_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS public_follows (
+                 follower_pubkey TEXT NOT NULL,
+                 followed_pubkey TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (follower_pubkey, followed_pubkey)
+             );
+             CREATE INDEX IF NOT EXISTS idx_public_follows_followed ON public_follows(followed_pubkey);
+             CREATE TABLE IF NOT EXISTS scoped_follow_attestations (
+                 follower_pubkey TEXT NOT NULL,
+                 author_pubkey TEXT NOT NULL,
+                 event_id TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (follower_pubkey, author_pubkey)
+             );
+             CREATE INDEX IF NOT EXISTS idx_scoped_follow_event_id ON scoped_follow_attestations(event_id);
+             CREATE TABLE IF NOT EXISTS reply_roots (
+                 event_id TEXT PRIMARY KEY,
+                 root_id TEXT NOT NULL
              );",
         )
         .map_err(|e| format!("policy db schema failed: {e}"))?;
@@ -444,6 +475,230 @@ impl PolicyStateDb {
                 Err(e)
             }
         }
+    }
+
+    pub fn get_post_author(&self, post_id: &str) -> Result<Option<(String, Vec<String>)>, String> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT author_pubkey, mentioned_pubkeys_json FROM post_authors WHERE post_id = ?1",
+                params![post_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("policy db get_post_author error: {e}"))?;
+        match row {
+            None => Ok(None),
+            Some((pk, mentions_json)) => {
+                let mentions: Vec<String> = serde_json::from_str(&mentions_json).unwrap_or_default();
+                Ok(Some((pk, mentions)))
+            }
+        }
+    }
+
+    pub fn put_post_author(
+        &self,
+        post_id: &str,
+        author_pubkey: &str,
+        mentioned_pubkeys: &[String],
+        created_at: i64,
+    ) -> Result<(), String> {
+        let mentions_json =
+            serde_json::to_string(mentioned_pubkeys).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO post_authors (post_id, author_pubkey, mentioned_pubkeys_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![post_id, author_pubkey, mentions_json, created_at],
+            )
+            .map_err(|e| format!("policy db put_post_author error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_post_gate(&self, post_id: &str) -> Result<Option<(String, i64, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT author_pubkey, updated_at, gate_json FROM post_interaction_gates WHERE post_id = ?1",
+                params![post_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("policy db get_post_gate error: {e}"))
+    }
+
+    pub fn put_post_gate(
+        &self,
+        post_id: &str,
+        author_pubkey: &str,
+        updated_at: i64,
+        gate_json: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO post_interaction_gates (post_id, author_pubkey, updated_at, gate_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(post_id) DO UPDATE
+                 SET updated_at = excluded.updated_at, gate_json = excluded.gate_json
+                 WHERE post_interaction_gates.author_pubkey = excluded.author_pubkey
+                   AND excluded.updated_at > post_interaction_gates.updated_at",
+                params![post_id, author_pubkey, updated_at, gate_json],
+            )
+            .map_err(|e| format!("policy db put_post_gate error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn replace_public_follows(
+        &self,
+        follower_pubkey: &str,
+        followed_pubkeys: &[String],
+        updated_at: i64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("policy db tx begin error: {e}"))?;
+        let res = (|| -> Result<(), String> {
+            let prev: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT MAX(updated_at) FROM public_follows WHERE follower_pubkey = ?1",
+                    params![follower_pubkey],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("policy db public_follows max read error: {e}"))?;
+            if let Some(prev_ts) = prev {
+                if updated_at < prev_ts {
+                    return Ok(());
+                }
+            }
+            self.conn
+                .execute(
+                    "DELETE FROM public_follows WHERE follower_pubkey = ?1",
+                    params![follower_pubkey],
+                )
+                .map_err(|e| format!("policy db public_follows delete error: {e}"))?;
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "INSERT OR REPLACE INTO public_follows (follower_pubkey, followed_pubkey, updated_at)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(|e| format!("policy db public_follows prepare error: {e}"))?;
+            for pk in followed_pubkeys {
+                stmt.execute(params![follower_pubkey, pk, updated_at])
+                    .map_err(|e| format!("policy db public_follows insert error: {e}"))?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| format!("policy db tx commit error: {e}"))?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn has_public_or_scoped_follow(
+        &self,
+        follower_pubkey: &str,
+        author_pubkey: &str,
+    ) -> Result<bool, String> {
+        let pub_hit = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM public_follows WHERE follower_pubkey = ?1 AND followed_pubkey = ?2",
+                params![follower_pubkey, author_pubkey],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("policy db public_follows lookup error: {e}"))?;
+        if pub_hit.is_some() {
+            return Ok(true);
+        }
+        let scoped_hit = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM scoped_follow_attestations WHERE follower_pubkey = ?1 AND author_pubkey = ?2",
+                params![follower_pubkey, author_pubkey],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("policy db scoped_follow lookup error: {e}"))?;
+        Ok(scoped_hit.is_some())
+    }
+
+    pub fn put_scoped_follow_attestation(
+        &self,
+        follower_pubkey: &str,
+        author_pubkey: &str,
+        event_id: &str,
+        updated_at: i64,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO scoped_follow_attestations (follower_pubkey, author_pubkey, event_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(follower_pubkey, author_pubkey) DO UPDATE
+                 SET event_id = excluded.event_id, updated_at = excluded.updated_at
+                 WHERE excluded.updated_at >= scoped_follow_attestations.updated_at",
+                params![follower_pubkey, author_pubkey, event_id, updated_at],
+            )
+            .map_err(|e| format!("policy db put_scoped_follow_attestation error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_scoped_follow_by_event(
+        &self,
+        follower_pubkey: &str,
+        event_id: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM scoped_follow_attestations WHERE follower_pubkey = ?1 AND event_id = ?2",
+                params![follower_pubkey, event_id],
+            )
+            .map_err(|e| format!("policy db delete_scoped_follow_by_event error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_scoped_follow_by_pair(
+        &self,
+        follower_pubkey: &str,
+        author_pubkey: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM scoped_follow_attestations WHERE follower_pubkey = ?1 AND author_pubkey = ?2",
+                params![follower_pubkey, author_pubkey],
+            )
+            .map_err(|e| format!("policy db delete_scoped_follow_by_pair error: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_reply_root(&self, event_id: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT root_id FROM reply_roots WHERE event_id = ?1",
+                params![event_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("policy db get_reply_root error: {e}"))
+    }
+
+    pub fn put_reply_root(&self, event_id: &str, root_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO reply_roots (event_id, root_id) VALUES (?1, ?2)",
+                params![event_id, root_id],
+            )
+            .map_err(|e| format!("policy db put_reply_root error: {e}"))?;
+        Ok(())
     }
 }
 

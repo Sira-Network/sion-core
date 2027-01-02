@@ -2416,3 +2416,398 @@ body.air-mode-active .post-media-img {
 .signout-warn-box[hidden] {
   display: none;
 }
+
+/* --- Issue #120: NIP-10 Chained Threads & Vertical Rail --- */
+.reply-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  padding-left: 0;
+  border-left: 0;
+}
+.reply-thread-card {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+}
+.reply-nested {
+  margin-left: 20px;
+}
+.reply-rail-col {
+  width: 28px;
+  flex: 0 0 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.reply-mini-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 0.72rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.reply-rail {
+  width: 2px;
+  flex: 1 1 auto;
+  min-height: 12px;
+  margin-top: 4px;
+  background: var(--border);
+  border-radius: 999px;
+}
+.reply-body-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-bottom: 6px;
+}
+.reply-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+}
+.reply-child-btn {
+  margin-left: auto;
+  font-size: 0.78rem;
+  padding: 2px 6px;
+}
+.reply-body {
+  margin: 2px 0 0;
+  font-size: 0.9rem;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.reply-target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 2px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--text);
+}
+.reply-locked-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+/* --- Bluesky Post-Level Features (Menus, Quote, Translation, Profile, Interaction Dialog) --- */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.post-author-btn {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.post-author-btn:hover .author-name {
+  text-decoration: underline;
+}
+.post-pinned-badge {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--muted);
+  margin-bottom: -2px;
+}
+.post-act-btn.is-bookmarked {
+  color: var(--accent, #3b82f6);
+}
+.post-action-menu-popover {
+  padding: 6px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  min-width: 220px;
+  max-width: min(300px, calc(100vw - 16px));
+}
+.post-action-menu-popover:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+@supports not selector(:popover-open) {
+  .post-action-menu-popover:not(.\:popover-open) {
+    display: none;
+  }
+}
+.post-action-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.post-menu-item {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.post-menu-item:hover:not(:disabled),
+.post-menu-item:focus-visible:not(:disabled) {
+  background: var(--surface-2);
+}
+.post-menu-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.post-menu-item.is-danger {
+  color: #f87171;
+}
+.post-menu-sep {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 4px 0;
+}
+.post-menu-footer-note {
+  margin: 4px 6px 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.post-translation-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.post-translation-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.quoted-post-card {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: 12px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.quoted-composer-preview {
+  cursor: default;
+}
+.quoted-post-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.post-quote-body {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.composer-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.btn-interaction-pill {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--accent, #60a5fa);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.post-gate-status-pill {
+  align-self: flex-start;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+.post-gate-status-pill:disabled {
+  cursor: default;
+}
+.post-card-locked {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+.profile-hero-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.profile-hero-meta {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.muted-thread-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.interaction-dialog {
+  max-width: min(440px, calc(100vw - 24px));
+}
+.interaction-title {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+}
+.btn-icon-close {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.4rem;
+  cursor: pointer;
+}
+.btn-icon-close:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.interaction-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.interaction-section-label {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.interaction-segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.interaction-radio-card,
+.interaction-check-card,
+.interaction-switch-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+.interaction-radio-card:has(input:checked),
+.interaction-check-card:has(input:checked) {
+  border-color: var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 18%, var(--surface-2));
+}
+.interaction-switch-card {
+  justify-content: space-between;
+}
+.interaction-switch-subtle {
+  font-weight: 500;
+}
+.interaction-switch {
+  appearance: none;
+  width: 44px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--border);
+  position: relative;
+  flex: 0 0 44px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.interaction-switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s ease;
+}
+.interaction-switch:checked {
+  background: #2563eb;
+}
+.interaction-switch:checked::before {
+  transform: translateX(20px);
+}
+.interaction-lists-details {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 14px;
+  background: var(--surface-2);
+}
+.interaction-lists-details > summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.interaction-lists-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0 6px;
+}
+.interaction-save-btn {
+  width: 100%;
+  justify-content: center;
+  min-height: 44px;
+  border-radius: 999px;
+}
+.popover-danger-btn {
+  background: #dc2626 !important;
+  color: #fff !important;
+}

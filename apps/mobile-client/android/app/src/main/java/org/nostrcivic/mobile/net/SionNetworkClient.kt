@@ -39,6 +39,13 @@ data class RelayPostEvent(
     val pTag: String? = null,
     val roomTag: String? = null,
     val eTag: String? = null,
+    val eTags: List<List<String>> = emptyList(),
+    val pTags: List<String> = emptyList(),
+    val aTags: List<String> = emptyList(),
+    val qTag: String? = null,
+    val rootEventId: String? = null,
+    val replyEventId: String? = null,
+    val visibilityTag: String? = null,
     val civicReactionTag: String? = null,
     val optionTags: List<Pair<String, String>> = emptyList(),
     val ruleTag: String? = null,
@@ -211,8 +218,24 @@ class SionNetworkClient(
                     .put("sion-meta")
                     .put(
                         JSONObject()
-                            .put("kinds", JSONArray().put(0).put(443).put(30000))
-                            .put("limit", 100)
+                            .put("kinds", JSONArray().put(0).put(5).put(443))
+                            .put("limit", 120)
+                    )
+                val subGates = JSONArray()
+                    .put("REQ")
+                    .put("sion-gates")
+                    .put(
+                        JSONObject()
+                            .put("kinds", JSONArray().put(33891).put(33892))
+                            .put("limit", 200)
+                    )
+                val subLists = JSONArray()
+                    .put("REQ")
+                    .put("sion-lists")
+                    .put(
+                        JSONObject()
+                            .put("kinds", JSONArray().put(3).put(10000).put(10001).put(10003).put(30000))
+                            .put("limit", 150)
                     )
                 val subPriv = JSONArray()
                     .put("REQ")
@@ -224,6 +247,8 @@ class SionNetworkClient(
                     )
                 webSocket.send(subFeed.toString())
                 webSocket.send(subMeta.toString())
+                webSocket.send(subGates.toString())
+                webSocket.send(subLists.toString())
                 webSocket.send(subPriv.toString())
             }
 
@@ -276,6 +301,18 @@ class SionNetworkClient(
             .put("REQ")
             .put("sion-post")
             .put(JSONObject().put("ids", JSONArray().put(postId)).put("limit", 1))
+            .put(
+                JSONObject()
+                    .put("kinds", JSONArray().put(1).put(5).put(6).put(7))
+                    .put("#e", JSONArray().put(postId))
+                    .put("limit", 200)
+            )
+            .put(
+                JSONObject()
+                    .put("kinds", JSONArray().put(33891))
+                    .put("#d", JSONArray().put(postId))
+                    .put("limit", 5)
+            )
         return ws.send(req.toString())
     }
 
@@ -403,13 +440,18 @@ class SionNetworkClient(
             var dTag: String? = null
             var pTag: String? = null
             var roomTag: String? = null
-            var eTag: String? = null
+            val eTagsList = mutableListOf<List<String>>()
+            val pTagsList = mutableListOf<String>()
+            val aTagsList = mutableListOf<String>()
+            var qTag: String? = null
+            var visibilityTag: String? = null
             var civicReactionTag: String? = null
             val optionTags = mutableListOf<Pair<String, String>>()
             var ruleTag: String? = null
             var titleTag: String? = null
             var slaTag: Int? = null
             var gTag: String? = null
+            val hex64Re = Regex("^[0-9a-fA-F]{64}$")
             if (tags != null) {
                 for (i in 0 until tags.length()) {
                     val t = tags.optJSONArray(i) ?: continue
@@ -417,9 +459,38 @@ class SionNetworkClient(
                     when (t.optString(0)) {
                         "ward" -> ward = t.optString(1)
                         "d" -> dTag = t.optString(1)
-                        "p" -> if (pTag == null) pTag = t.optString(1)
+                        "p" -> {
+                            val pk = t.optString(1)
+                            val marker = if (t.length() > 3) t.optString(3, "") else ""
+                            if (marker != "quote") {
+                                if (pTag == null) pTag = pk
+                                if (hex64Re.matches(pk) && pTagsList.size < 64) {
+                                    val low = pk.lowercase()
+                                    if (low !in pTagsList) pTagsList.add(low)
+                                }
+                            }
+                        }
                         "room" -> roomTag = t.optString(1)
-                        "e" -> if (eTag == null) eTag = t.optString(1)
+                        "e" -> {
+                            val eid = t.optString(1)
+                            if (hex64Re.matches(eid)) {
+                                val row = (0 until t.length()).map { idx ->
+                                    if (idx == 1) eid.lowercase() else t.optString(idx, "")
+                                }
+                                eTagsList.add(row)
+                            }
+                        }
+                        "q" -> {
+                            val qid = t.optString(1)
+                            if (qTag == null && hex64Re.matches(qid)) qTag = qid.lowercase()
+                        }
+                        "a" -> {
+                            val aVal = t.optString(1).trim()
+                            if (aVal.isNotEmpty() && aTagsList.size < 64) {
+                                aTagsList.add(aVal)
+                            }
+                        }
+                        "sion-visibility" -> visibilityTag = t.optString(1)
                         "civic-reaction" -> civicReactionTag = t.optString(1)
                         "option" -> if (t.length() >= 3) optionTags.add(t.optString(1) to t.optString(2))
                         "rule" -> ruleTag = t.optString(1)
@@ -429,6 +500,8 @@ class SionNetworkClient(
                     }
                 }
             }
+            val (rootEventId, replyEventId) = org.nostrcivic.mobile.state.parseNip10ThreadRefs(eTagsList)
+            val eTag = replyEventId ?: rootEventId
             RelayPostEvent(
                 id = ev.getString("id"),
                 pubkey = ev.optString("pubkey", ""),
@@ -440,6 +513,13 @@ class SionNetworkClient(
                 pTag = pTag,
                 roomTag = roomTag,
                 eTag = eTag,
+                eTags = eTagsList,
+                pTags = pTagsList,
+                aTags = aTagsList,
+                qTag = qTag,
+                rootEventId = rootEventId,
+                replyEventId = replyEventId,
+                visibilityTag = visibilityTag,
                 civicReactionTag = civicReactionTag,
                 optionTags = optionTags,
                 ruleTag = ruleTag,

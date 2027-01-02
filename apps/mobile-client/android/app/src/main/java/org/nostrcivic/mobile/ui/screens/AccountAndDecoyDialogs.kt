@@ -48,6 +48,7 @@ fun AccountSafetyDialog(
     onEnableBiometric: (String) -> Unit = {},
     onOpenHelp: () -> Unit = {},
     onOpenAdvanced: () -> Unit = {},
+    onOpenMutedWords: () -> Unit = {},
     onToggleBetaOptIn: () -> Unit = {},
     onLockNow: () -> Unit,
     onSignOut: () -> Unit = {},
@@ -160,6 +161,9 @@ fun AccountSafetyDialog(
                         Text("Try upcoming features early", style = MaterialTheme.typography.bodySmall, color = hc.muted)
                     }
                     Switch(checked = state.betaOptIn, onCheckedChange = { onToggleBetaOptIn() })
+                }
+                OutlinedButton(onClick = onOpenMutedWords, modifier = Modifier.fillMaxWidth()) {
+                    Text("Muted Words & Threads")
                 }
                 OutlinedButton(onClick = onOpenHelp, modifier = Modifier.fillMaxWidth()) {
                     Text("How SiON Keeps You Safe")

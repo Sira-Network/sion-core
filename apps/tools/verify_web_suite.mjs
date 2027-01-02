@@ -1037,6 +1037,7 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.deepEqual(filters, [
     { ids: [validId] },
     { kinds: [1, 5, 6, 7], "#e": [validId], limit: 200 },
+    { kinds: [33891], "#d": [validId], limit: 5 },
   ]);
   assert.throws(() => buildPostDeepLinkFilters("not-a-valid-id"), RangeError);
   assert.throws(() => buildPostDeepLinkFilters(validId.toUpperCase()), RangeError);
@@ -1080,16 +1081,19 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   const appSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../web-pwa-nsite/public/app.js"), "utf8");
   assert.ok(appSrc.includes("resumeDeepLinkAfterUnlock"), "app.js must resume deep-link fetch after vault unlock");
   assert.ok(appSrc.includes("${delId}:${ev.pubkey}"), "app.js must key pendingDeletions by eventId:pubkey");
-  assert.ok(appSrc.includes("replyStore[key].some((r) => r.id && r.id === ev.id)"), "app.js must dedupe replies by event id");
+  assert.ok(
+    appSrc.includes("bucket.some((r) => r.id && r.id.toLowerCase() === evIdLow)"),
+    "app.js must dedupe replies by event id"
+  );
 
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=54'), "index.html must bump app.js?v=54");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=54'), "index.html must bump styles.css?v=54");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v54";'), "sw.js must bump CACHE_NAME to sion-web-v54");
-  assert.ok(swSrc.includes('"/app.js?v=54"') && swSrc.includes('"/styles.css?v=54"') && !swSrc.includes("?v=53"), "sw.js PRECACHE_ROUTES must use ?v=54");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=54"') && pwaHtmlSrc.includes('href="/styles.css?v=54"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=55'), "index.html must bump app.js?v=55");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=55'), "index.html must bump styles.css?v=55");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v55";'), "sw.js must bump CACHE_NAME to sion-web-v55");
+  assert.ok(swSrc.includes('"/app.js?v=55"') && swSrc.includes('"/styles.css?v=55"') && !swSrc.includes("?v=54"), "sw.js PRECACHE_ROUTES must use ?v=55");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=55"') && pwaHtmlSrc.includes('href="/styles.css?v=55"'), "index.html must use root-relative app.js/styles.css paths");
   assert.ok(appSrc.includes('if (!storedPubSpki)'), "unlockWebBiometric must fail closed when passkey_pub_spki_b64 is missing");
   assert.ok((appSrc.match(/"passkey_pub_spki_b64"/g) || []).length >= 5, "passkey_pub_spki_b64 must be saved, checked, and wiped in all cleanup paths");
   const manifestObj = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/manifest.webmanifest"), "utf8"));

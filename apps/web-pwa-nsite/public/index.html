@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0f1115" />
   <title>SION</title>
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="stylesheet" href="/styles.css?v=54" />
+  <link rel="stylesheet" href="/styles.css?v=55" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -113,6 +113,8 @@
       <button type="button" id="btn-open-account" class="popover-menu-item popover-account-cta" aria-label="Account &amp; Safety Lock">
         <span id="menu-account-label">Sign In / Join SiON</span>
       </button>
+      <button type="button" id="btn-menu-profile" class="popover-menu-item" hidden>My Profile (Posts, Bookmarks &amp; Lists)</button>
+      <button type="button" id="btn-menu-muted-words" class="popover-menu-item" hidden>Muted Words &amp; Threads</button>
       <div class="popover-divider" role="separator"></div>
       <button type="button" id="btn-theme" class="popover-toggle-item" aria-pressed="true" title="Switch Light / Dark Theme">
         <span class="popover-toggle-text">
@@ -254,10 +256,20 @@
             <span id="social-attach-pill" class="attach-chip"></span>
             <button type="button" id="btn-social-clear-attach" class="chip-clear-btn" aria-label="Remove attachment">x</button>
           </div>
-          <label class="role-pill node-toggle">
-            <input id="social-ai-flag" type="checkbox" />
-            <span>Mark as AI-generated / edited</span>
-          </label>
+          <div id="social-quote-preview" class="quoted-post-card quoted-composer-preview" hidden>
+            <div class="quoted-post-head">
+              <strong id="social-quote-author"></strong>
+              <button type="button" id="btn-social-clear-quote" class="chip-clear-btn" aria-label="Remove quoted post">×</button>
+            </div>
+            <p id="social-quote-text" class="micro-muted"></p>
+          </div>
+          <div class="composer-meta-row">
+            <button type="button" id="btn-composer-interaction" class="btn-interaction-pill" aria-haspopup="dialog">Anyone can reply ▾</button>
+            <label class="role-pill node-toggle">
+              <input id="social-ai-flag" type="checkbox" />
+              <span>Mark as AI-generated / edited</span>
+            </label>
+          </div>
           <div class="composer-actions">
             <div class="media-btn-group">
               <button type="button" id="btn-social-camera" class="media-pill-btn">Camera</button>
@@ -983,6 +995,43 @@
         </div>
       </section>
 
+      <!-- VIEW 9: LIGHTWEIGHT PROFILE (Posts + Pinned, Bookmarks, Lists) -->
+      <section id="view-profile" class="view-section" hidden>
+        <div class="miniapp-topbar">
+          <button type="button" id="btn-profile-back" class="btn-back-pill" data-view="feed">← Back</button>
+          <strong id="profile-view-heading" class="miniapp-title">Profile</strong>
+        </div>
+        <div class="horizon-card profile-hero-card">
+          <div class="profile-hero-top">
+            <div id="profile-hero-avatar" class="menu-avatar-chip menu-avatar-lg">?</div>
+            <div class="profile-hero-meta">
+              <strong id="profile-hero-name">Member</strong>
+              <small id="profile-hero-handle" class="micro-muted">@member</small>
+            </div>
+            <button type="button" id="btn-profile-follow" class="follow-pill-btn" hidden>Follow</button>
+            <button type="button" id="btn-profile-edit" class="btn-back-pill btn-compact" hidden>Edit Profile</button>
+          </div>
+          <div class="feed-subtabs profile-subtabs" role="tablist" aria-label="Profile Sections">
+            <button type="button" class="subtab-btn active" data-profile-tab="posts" id="profile-tab-posts">Posts</button>
+            <button type="button" class="subtab-btn" data-profile-tab="bookmarks" id="profile-tab-bookmarks" hidden>Bookmarks</button>
+            <button type="button" class="subtab-btn" data-profile-tab="lists" id="profile-tab-lists" hidden>Lists</button>
+          </div>
+        </div>
+        <div id="profile-posts-panel" class="feed-stack feed-stack-flat"></div>
+        <div id="profile-bookmarks-panel" class="feed-stack feed-stack-flat" hidden></div>
+        <div id="profile-lists-panel" class="vault-stack" hidden>
+          <div class="horizon-card">
+            <strong>Your People Lists</strong>
+            <p class="micro-muted">Private lists encrypted to you. Use them in "Who can reply".</p>
+            <form id="form-create-list" class="reply-box">
+              <input id="input-new-list-name" type="text" class="horizon-input" maxlength="48" placeholder="New list name (e.g., Friends, Team)" />
+              <button type="submit" class="btn-horizon-primary btn-compact">Create</button>
+            </form>
+          </div>
+          <div id="profile-lists-items" class="vault-stack"></div>
+        </div>
+      </section>
+
       <!-- VIEW 8: PRIVATE ENCRYPTED CHAT (Clean Inbox + + New Chat Modal) -->
       <section id="view-chat" class="view-section" hidden>
         <div class="miniapp-topbar">
@@ -1267,6 +1316,7 @@
       </label>
       <hr class="dialog-divider" />
       <div class="dialog-actions">
+        <button type="button" id="btn-open-muted-from-acct" class="btn-back-pill">Muted Words &amp; Threads</button>
         <button type="button" id="btn-open-help-from-acct" class="btn-back-pill">How SiON Keeps You Safe</button>
         <button type="button" id="btn-open-advanced" class="btn-back-pill">Sync, Backup &amp; Advanced</button>
       </div>
@@ -1546,9 +1596,99 @@
     </div>
   </dialog>
 
+  <!-- Post Interaction Settings Dialog (Bluesky-matching layout) -->
+  <dialog id="interaction-settings-dialog" class="horizon-dialog interaction-dialog" closedby="any" aria-labelledby="interaction-dialog-title">
+    <div class="dialog-head">
+      <h1 id="interaction-dialog-title" class="interaction-title">Post interaction settings</h1>
+      <button type="button" id="btn-close-interaction" class="btn-icon-close" aria-label="Close">×</button>
+    </div>
+    <form id="form-interaction-settings" class="interaction-form">
+      <div class="interaction-section-label">Who can reply</div>
+      <div class="interaction-segmented">
+        <label class="interaction-radio-card">
+          <input type="radio" name="reply-mode-top" id="int-reply-anyone" value="anyone" checked />
+          <span>Anyone</span>
+        </label>
+        <label class="interaction-radio-card">
+          <input type="radio" name="reply-mode-top" id="int-reply-nobody" value="nobody" />
+          <span>Nobody</span>
+        </label>
+      </div>
+      <label class="interaction-check-card">
+        <input type="checkbox" id="int-allow-followers" />
+        <span>Your followers</span>
+      </label>
+      <label class="interaction-check-card">
+        <input type="checkbox" id="int-allow-following" />
+        <span>People you follow</span>
+      </label>
+      <p class="micro-muted interaction-privacy-note">Salted hashes hide list names and prevent cross-post linking; determined observers who know a public ID may still test membership.</p>
+      <label class="interaction-check-card">
+        <input type="checkbox" id="int-allow-mentioned" />
+        <span>People you mention</span>
+      </label>
+      <details id="int-lists-details" class="interaction-lists-details">
+        <summary>Select from your lists</summary>
+        <div id="int-lists-container" class="interaction-lists-box"></div>
+        <button type="button" id="btn-int-quick-create-list" class="btn-link-subtle">+ Create a list</button>
+      </details>
+      <label class="interaction-switch-card">
+        <span><strong aria-hidden="true">❞ </strong>Allow quote posts</span>
+        <input type="checkbox" id="int-allow-quotes" class="interaction-switch" checked />
+      </label>
+      <label class="interaction-switch-card interaction-switch-subtle">
+        <span>Only visible to logged-in users<br /><small class="micro-muted">Off by default so public posts stay searchable.</small></span>
+        <input type="checkbox" id="int-logged-in-only" class="interaction-switch" />
+      </label>
+      <button type="submit" id="btn-save-interaction" class="btn-horizon-primary interaction-save-btn">Save</button>
+    </form>
+  </dialog>
+
+  <!-- Send Post Via Chat Dialog -->
+  <dialog id="send-via-chat-dialog" class="horizon-dialog" closedby="any" aria-labelledby="send-chat-title">
+    <div class="dialog-head">
+      <h1 id="send-chat-title" class="interaction-title">Send via chat</h1>
+      <button type="button" id="btn-close-send-chat" class="btn-icon-close" aria-label="Close">×</button>
+    </div>
+    <p id="send-chat-preview" class="micro-muted"></p>
+    <div id="send-chat-targets" class="vault-stack"></div>
+    <form id="form-send-chat-direct" class="reply-box">
+      <input id="send-chat-recipient" type="text" class="horizon-input" placeholder="Or enter @handle or 64-hex ID" autocomplete="off" />
+      <button type="submit" class="btn-horizon-primary btn-compact">Send</button>
+    </form>
+  </dialog>
+
+  <!-- Muted Words & Threads Dialog -->
+  <dialog id="muted-words-dialog" class="horizon-dialog" closedby="any" aria-labelledby="muted-words-title">
+    <div class="dialog-head">
+      <h1 id="muted-words-title" class="interaction-title">Mute words &amp; tags</h1>
+      <button type="button" id="btn-close-muted-words" class="btn-icon-close" aria-label="Close">×</button>
+    </div>
+    <form id="form-add-muted-word" class="reply-box">
+      <input id="input-muted-word" type="text" class="horizon-input" maxlength="64" placeholder="Word or #tag to mute" autocomplete="off" />
+      <button type="submit" class="btn-horizon-primary btn-compact">Add</button>
+    </form>
+    <div id="muted-words-list" class="chip-wrap"></div>
+    <hr class="dialog-divider" />
+    <div class="interaction-section-label">Muted threads</div>
+    <div id="muted-threads-list" class="vault-stack"></div>
+  </dialog>
+
+  <!-- Delete Post Confirmation Dialog (Cancel autofocus per MWG) -->
+  <dialog id="delete-post-dialog" class="horizon-dialog" closedby="any" aria-labelledby="delete-post-title">
+    <div class="dialog-head">
+      <h1 id="delete-post-title" class="interaction-title">Delete this post?</h1>
+    </div>
+    <p class="micro-muted">This sends a deletion request across relays and removes the post from your feed and bookmarks.</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn-back-pill" autofocus>Cancel</button>
+      <button type="submit" value="delete" class="btn-horizon-primary popover-danger-btn">Delete post</button>
+    </form>
+  </dialog>
+
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/app.js?v=54"></script>
+  <script type="module" src="/app.js?v=55"></script>
   <script src="/trust_config.js" defer></script>
   <script src="/pwa_frontier.js" defer></script>
   <script src="/unified_wave15.js" defer></script>

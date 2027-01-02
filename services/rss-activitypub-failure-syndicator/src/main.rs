@@ -2,6 +2,7 @@ use civic_async_http::{
     serve_async_http_gated, AsyncHttpResponse, AsyncHttpServerConfig, ParsedRequest,
 };
 use civic_ffi_core::nostr_event::Nip01SignedEvent;
+use rss_activitypub_failure_syndicator::translate::{post_libretranslate_internal, TranslateService};
 use rss_activitypub_failure_syndicator::ws_client::subscribe_nostr_relay;
 use rss_activitypub_failure_syndicator::FailureSyndicatorService;
 use sha2::{Digest, Sha256};
@@ -22,24 +23,29 @@ const MAX_REQS_PER_MIN: u32 = 60;
 
 #[derive(Default)]
 struct PerIpRateLimiter {
-    buckets: HashMap<IpAddr, (Instant, u32)>,
+    buckets: HashMap<(IpAddr, &'static str), (Instant, u32)>,
 }
 
 impl PerIpRateLimiter {
-    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
-        if self.buckets.len() >= MAX_RATE_BUCKETS && !self.buckets.contains_key(&ip) {
+    fn allow(&mut self, ip: IpAddr, route_bucket: &'static str, now: Instant) -> bool {
+        let key = (ip, route_bucket);
+        if self.buckets.len() >= MAX_RATE_BUCKETS && !self.buckets.contains_key(&key) {
             self.buckets
                 .retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
             if self.buckets.len() >= MAX_RATE_BUCKETS {
                 return false;
             }
         }
-        let entry = self.buckets.entry(ip).or_insert((now, 0));
+        let entry = self.buckets.entry(key).or_insert((now, 0));
         if now.duration_since(entry.0) >= Duration::from_secs(60) {
             *entry = (now, 1);
             return true;
         }
-        if entry.1 >= MAX_REQS_PER_MIN {
+        let cap = match route_bucket {
+            "translate" => 20,
+            _ => MAX_REQS_PER_MIN,
+        };
+        if entry.1 >= cap {
             return false;
         }
         entry.1 += 1;
@@ -157,6 +163,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| Sha256::digest(s.as_bytes()).into());
 
     let shared = Arc::new(Mutex::new(service));
+    let translate_url = env::var("LIBRETRANSLATE_URL")
+        .unwrap_or_else(|_| "http://sion-libretranslate:5000/translate".to_string());
+    let translator = Arc::new(Mutex::new(TranslateService::new(translate_url)));
 
     // Keep blocking WebSocket relay loop on a dedicated OS thread so Tokio blocking pool stays free.
     if let Ok(relay_url) = env::var("SYNDICATOR_RELAY_URL") {
@@ -175,7 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     serde_json::from_value::<Nip01SignedEvent>(arr[2].clone())
                                 {
                                     if let Ok(mut guard) = svc_ws.lock() {
-                                        if ev.kind == 0 || ev.kind == 1 {
+                                        if matches!(ev.kind, 0 | 1 | 5 | 33891) {
                                             let _ = guard.ingest_seo_event(&ev);
                                         } else {
                                             let _ = guard.ingest_signed_nostr_issue_event(&ev, now_unix());
@@ -209,10 +218,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let limiter = Arc::new(Mutex::new(PerIpRateLimiter::default()));
     let lim_gate = Arc::clone(&limiter);
     let svc_h = Arc::clone(&shared);
+    let tr_h = Arc::clone(&translator);
     serve_async_http_gated(
         listener,
         server_cfg,
-        move |peer_ip, _method, _route, headers, _now_utc| {
+        move |peer_ip, _method, route, headers, _now_utc| {
             let trust_proxy = peer_ip.is_loopback()
                 || matches!(peer_ip, IpAddr::V4(v4) if v4.is_private());
             let client_ip = if trust_proxy {
@@ -223,9 +233,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 peer_ip
             };
+            let clean_route = route.split('?').next().unwrap_or(route);
+            let bucket: &'static str = match clean_route {
+                "/translate" => "translate",
+                "/seo/search" => "search",
+                r if r.starts_with("/seo/") => "seo",
+                _ => "other",
+            };
             let allowed = lim_gate
                 .lock()
-                .map(|mut l| l.allow(client_ip, Instant::now()))
+                .map(|mut l| l.allow(client_ip, bucket, Instant::now()))
                 .unwrap_or(false);
             if !allowed {
                 Some(AsyncHttpResponse::err(429, "rate limit exceeded"))
@@ -236,6 +253,89 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         |_m, _p| MAX_BODY_BYTES,
         move |req: ParsedRequest| {
             let route_path = req.path.split('?').next().unwrap_or(&req.path);
+            if req.method == "POST" && route_path == "/translate" {
+                let (text, source, target, key) = match TranslateService::prepare_request(&req.body) {
+                    Ok(v) => v,
+                    Err((code, val)) => {
+                        return AsyncHttpResponse {
+                            status_code: code,
+                            content_type: "application/json; charset=utf-8",
+                            extra_headers: vec![],
+                            body: val.to_string().into_bytes(),
+                        };
+                    }
+                };
+                if source != "auto" && source == target {
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "translatedText": text,
+                        "detectedSource": source,
+                        "cached": true
+                    })
+                    .to_string()
+                    .into_bytes();
+                    return AsyncHttpResponse {
+                        status_code: 200,
+                        content_type: "application/json; charset=utf-8",
+                        extra_headers: vec![],
+                        body,
+                    };
+                }
+                let endpoint = match tr_h.lock() {
+                    Ok(mut t) => {
+                        if let Some(hit) = t.lookup_cache(&key) {
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "translatedText": hit.translated_text,
+                                "detectedSource": hit.detected_source,
+                                "cached": true
+                            })
+                            .to_string()
+                            .into_bytes();
+                            return AsyncHttpResponse {
+                                status_code: 200,
+                                content_type: "application/json; charset=utf-8",
+                                extra_headers: vec![],
+                                body,
+                            };
+                        }
+                        t.endpoint_url().to_string()
+                    }
+                    Err(_) => {
+                        return AsyncHttpResponse::err(500, "lock poisoned");
+                    }
+                };
+                // Execute blocking HTTP call OUTSIDE the cache mutex (and via block_in_place so other tasks proceed).
+                let res = tokio::task::block_in_place(|| {
+                    post_libretranslate_internal(&endpoint, &text, &source, &target)
+                });
+                return match res {
+                    Ok(entry) => {
+                        if let Ok(mut t) = tr_h.lock() {
+                            t.store_cache(key, entry.clone());
+                        }
+                        AsyncHttpResponse {
+                            status_code: 200,
+                            content_type: "application/json; charset=utf-8",
+                            extra_headers: vec![],
+                            body: serde_json::json!({
+                                "ok": true,
+                                "translatedText": entry.translated_text,
+                                "detectedSource": entry.detected_source,
+                                "cached": false
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        }
+                    }
+                    Err(_) => AsyncHttpResponse {
+                        status_code: 503,
+                        content_type: "application/json; charset=utf-8",
+                        extra_headers: vec![],
+                        body: b"{\"ok\":false,\"error\":\"Translation service temporarily unavailable\"}".to_vec(),
+                    },
+                };
+            }
             if req.method == "POST" && route_path == "/internal/ingest" {
                 let auth = req.headers.get("authorization").map(|s| s.as_str());
                 return handle_ingest_post(

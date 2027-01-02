@@ -495,6 +495,24 @@ class CivicEngineRepository(
         (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { pk -> pk.length == 64 } }
     }
 
+    fun nip44EncryptSelf(myPubkeyHex: String, plaintext: String): Result<String> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "nip44_encrypt_dm")
+            .put("recipient_xonly_pk_hex", myPubkeyHex.trim().lowercase())
+            .put("plaintext", plaintext)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd)).getString("ciphertext_b64")
+    }
+
+    fun nip44DecryptSelf(myPubkeyHex: String, payloadB64: String): Result<String> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "nip44_decrypt_dm")
+            .put("sender_xonly_pk_hex", myPubkeyHex.trim().lowercase())
+            .put("payload_b64", payloadB64)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd)).getString("plaintext")
+    }
+
     fun nip17WrapDm(
         recipientHex: String,
         plaintext: String,

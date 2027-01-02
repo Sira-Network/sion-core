@@ -177,6 +177,7 @@ fun HorizonApp(
                 }
                 var menuOpen by remember { mutableStateOf(false) }
                 var langMenuOpen by remember { mutableStateOf(false) }
+                var showMutedWordsDialog by remember { mutableStateOf(false) }
                 var headerConfirmExitMode by remember { mutableStateOf<String?>(null) } // "signout" | "switch"
                 val viewTitle = when (state.activeView) {
                     HorizonView.FEED -> controller.t("navFeed", "Home")
@@ -187,6 +188,7 @@ fun HorizonApp(
                     HorizonView.POLLS -> "Polls"
                     HorizonView.BAZAAR -> "Bazaar"
                     HorizonView.PHONE_NODE -> "Phone Node"
+                    HorizonView.PROFILE -> "Profile"
                 }
 
                 Column(
@@ -299,6 +301,14 @@ fun HorizonApp(
                                 )
                                 if (controller.isSignedIn()) {
                                     DropdownMenuItem(
+                                        text = { Text("My Profile (Posts, Bookmarks & Lists)") },
+                                        onClick = { menuOpen = false; controller.openProfile(null) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Muted Words & Threads") },
+                                        onClick = { menuOpen = false; showMutedWordsDialog = true }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("Lock Screen") },
                                         onClick = { menuOpen = false; controller.lockScreen() }
                                     )
@@ -367,9 +377,9 @@ fun HorizonApp(
                                         controller.toggleRepost(id)
                                     }
                                 },
-                                onReply = { id, txt ->
+                                onReply = { id, txt, parentReplyId ->
                                     if (controller.requireSignedIn("Sign in or create an account to comment or reply.")) {
-                                        controller.addReply(id, txt)
+                                        controller.addReply(id, txt, parentReplyId)
                                     }
                                 },
                                 onFollow = { pk ->
@@ -377,6 +387,42 @@ fun HorizonApp(
                                         controller.toggleFollow(pk)
                                     }
                                 },
+                                onCopyLink = { post ->
+                                    val link = "https://sionhub.com/?post=${post.id.lowercase()}"
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("SiON Post Link", link))
+                                    controller.showStatusToast("Post link copied")
+                                },
+                                onCopyText = { post ->
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("SiON Post Text", post.text))
+                                    controller.showStatusToast("Post text copied")
+                                },
+                                onSendViaChat = { post, roomId, recipientPk ->
+                                    if (controller.requireSignedIn("Sign in to send posts via chat.")) {
+                                        controller.sendPostViaChat(post, roomId = roomId, recipientPubkey = recipientPk)
+                                    }
+                                },
+                                onToggleBookmark = controller::toggleBookmark,
+                                onTogglePin = controller::togglePinPost,
+                                onTranslate = controller::translatePost,
+                                onToggleMuteThread = controller::toggleMuteThread,
+                                onOpenMutedWords = { showMutedWordsDialog = true },
+                                onSaveInteractionGate = controller::savePostInteractionGate,
+                                onSetComposerGate = controller::setComposerGate,
+                                onStartQuotePost = controller::startQuotePost,
+                                onClearQuotePost = controller::clearComposerQuote,
+                                onDeletePost = controller::deleteOwnPost,
+                                onOpenProfile = controller::openProfile,
+                                onConfirmFollowToReply = controller::publishScopedFollowAttestation,
+                                onQuickCreateList = {
+                                    controller.openProfile(null)
+                                    controller.setProfileTab("lists")
+                                },
+                                onRevealMutedPost = controller::revealMutedPost,
+                                myPubkeyHex = controller.getCurrentPubkeyHex(),
+                                signedIn = controller.isSignedIn(),
+                                onOpenSignIn = { controller.openOnboardingSheet("Sign in to view this post.") },
                                 onShare = { post ->
                                     val shareText = if (Regex("^[0-9a-fA-F]{64}$").matches(post.id)) {
                                         "https://sionhub.com/?post=${post.id.lowercase()}"
@@ -480,6 +526,29 @@ fun HorizonApp(
                                 onOpenMiniApp = controller::openWaterMiniApp,
                                 onCloseMiniApp = controller::closeMiniApp,
                                 onBack = { controller.setView(HorizonView.FEED) }
+                            )
+                            HorizonView.PROFILE -> org.nostrcivic.mobile.ui.screens.ProfileScreen(
+                                state = state,
+                                myPubkeyHex = controller.getCurrentPubkeyHex(),
+                                onSetTab = controller::setProfileTab,
+                                onFollow = controller::toggleFollow,
+                                onSaveList = controller::saveUserList,
+                                onDeleteList = controller::deleteUserList,
+                                onToggleBookmark = controller::toggleBookmark,
+                                onTogglePin = controller::togglePinPost,
+                                onBack = { controller.setView(HorizonView.FEED) }
+                            )
+                        }
+
+                        if (showMutedWordsDialog) {
+                            org.nostrcivic.mobile.ui.screens.MutedWordsDialog(
+                                mutedWords = state.mutedWords,
+                                mutedThreadIds = state.mutedThreadIds,
+                                posts = state.posts,
+                                onAddWord = controller::addMutedWord,
+                                onRemoveWord = controller::removeMutedWord,
+                                onUnmuteThread = controller::toggleMuteThread,
+                                onDismiss = { showMutedWordsDialog = false }
                             )
                         }
 
@@ -586,6 +655,10 @@ fun HorizonApp(
                                     if (ok) controller.enableBiometric()
                                 }
                             }
+                        },
+                        onOpenMutedWords = {
+                            controller.setAccountDialogVisible(false)
+                            showMutedWordsDialog = true
                         },
                         onOpenHelp = { controller.setHelpDialogVisible(true) },
                         onOpenAdvanced = { controller.setAdvancedDialogVisible(true) },
