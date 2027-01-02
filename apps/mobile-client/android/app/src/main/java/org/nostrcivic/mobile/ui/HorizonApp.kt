@@ -179,7 +179,7 @@ fun HorizonApp(
                 }
                 var menuOpen by remember { mutableStateOf(false) }
                 var langMenuOpen by remember { mutableStateOf(false) }
-                var showMutedWordsDialog by remember { mutableStateOf(false) }
+                var settingsInitialTab by remember { mutableStateOf("account") }
                 var headerConfirmExitMode by remember { mutableStateOf<String?>(null) } // "signout" | "switch"
                 val viewTitle = when (state.activeView) {
                     HorizonView.FEED -> controller.t("navFeed", "Home")
@@ -265,7 +265,7 @@ fun HorizonApp(
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            if (controller.isSignedIn()) "Account & Safety Lock" else "Sign In / Join SiON",
+                                            if (controller.isSignedIn()) "Settings" else "Sign In / Join SiON",
                                             color = hc.accent,
                                             fontWeight = FontWeight.Bold
                                         )
@@ -273,6 +273,7 @@ fun HorizonApp(
                                     onClick = {
                                         menuOpen = false
                                         if (controller.isSignedIn()) {
+                                            settingsInitialTab = "account"
                                             controller.setAccountDialogVisible(true)
                                         } else {
                                             controller.openOnboardingSheet("Sign in or create an account to post, comment, and chat.")
@@ -314,10 +315,6 @@ fun HorizonApp(
                                     }
                                 )
                                 if (controller.isSignedIn()) {
-                                    DropdownMenuItem(
-                                        text = { Text("Muted Words & Threads") },
-                                        onClick = { menuOpen = false; showMutedWordsDialog = true }
-                                    )
                                     DropdownMenuItem(
                                         text = { Text("Lock Screen") },
                                         onClick = { menuOpen = false; controller.lockScreen() }
@@ -417,7 +414,10 @@ fun HorizonApp(
                                 onTogglePin = controller::togglePinPost,
                                 onTranslate = controller::translatePost,
                                 onToggleMuteThread = controller::toggleMuteThread,
-                                onOpenMutedWords = { showMutedWordsDialog = true },
+                                onOpenMutedWords = {
+                                    settingsInitialTab = "moderation"
+                                    controller.setAccountDialogVisible(true)
+                                },
                                 onSaveInteractionGate = controller::savePostInteractionGate,
                                 onSetComposerGate = controller::setComposerGate,
                                 onStartQuotePost = controller::startQuotePost,
@@ -542,23 +542,12 @@ fun HorizonApp(
                                 myPubkeyHex = controller.getCurrentPubkeyHex(),
                                 onSetTab = controller::setProfileTab,
                                 onFollow = controller::toggleFollow,
-                                onSaveList = controller::saveUserList,
+                                onSaveList = { name, members, dTag -> controller.saveUserList(name, members, dTag) },
+                                onAddListMember = controller::addListMemberByInput,
                                 onDeleteList = controller::deleteUserList,
                                 onToggleBookmark = controller::toggleBookmark,
                                 onTogglePin = controller::togglePinPost,
                                 onBack = { controller.setView(HorizonView.FEED) }
-                            )
-                        }
-
-                        if (showMutedWordsDialog) {
-                            org.nostrcivic.mobile.ui.screens.MutedWordsDialog(
-                                mutedWords = state.mutedWords,
-                                mutedThreadIds = state.mutedThreadIds,
-                                posts = state.posts,
-                                onAddWord = controller::addMutedWord,
-                                onRemoveWord = controller::removeMutedWord,
-                                onUnmuteThread = controller::toggleMuteThread,
-                                onDismiss = { showMutedWordsDialog = false }
                             )
                         }
 
@@ -663,6 +652,7 @@ fun HorizonApp(
                     AccountSafetyDialog(
                         state = state,
                         biometricAvailable = biometricAvailable,
+                        initialTab = settingsInitialTab,
                         onSaveProfile = controller::saveProfile,
                         onSavePins = { primary, duress -> controller.savePins(primary, duress) },
                         onEnableBiometric = { pin ->
@@ -676,9 +666,12 @@ fun HorizonApp(
                             }
                         },
                         onOpenMutedWords = {
-                            controller.setAccountDialogVisible(false)
-                            showMutedWordsDialog = true
+                            settingsInitialTab = "moderation"
+                            controller.setAccountDialogVisible(true)
                         },
+                        onAddMutedWord = controller::addMutedWord,
+                        onRemoveMutedWord = controller::removeMutedWord,
+                        onUnmuteThread = controller::toggleMuteThread,
                         onOpenHelp = { controller.setHelpDialogVisible(true) },
                         onOpenAdvanced = { controller.setAdvancedDialogVisible(true) },
                         onToggleBetaOptIn = controller::toggleBetaOptIn,

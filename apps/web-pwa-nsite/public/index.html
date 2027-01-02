@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#0f1115" />
   <title>SION</title>
   <link rel="manifest" href="/manifest.webmanifest" />
-  <script src="/theme_boot.js?v=56"></script>
-  <link rel="stylesheet" href="/styles.css?v=56" />
+  <script src="/theme_boot.js?v=57"></script>
+  <link rel="stylesheet" href="/styles.css?v=57" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -112,10 +112,9 @@
           <small id="popover-identity-sub" class="micro-muted">Sign in to post &amp; react</small>
         </div>
       </div>
-      <button type="button" id="btn-open-account" class="popover-menu-item popover-account-cta" aria-label="Account &amp; Safety Lock">
+      <button type="button" id="btn-open-account" class="popover-menu-item popover-account-cta" aria-label="Settings">
         <span id="menu-account-label">Sign In / Join SiON</span>
       </button>
-      <button type="button" id="btn-menu-muted-words" class="popover-menu-item" hidden>Muted Words &amp; Threads</button>
       <div class="popover-divider" role="separator"></div>
       <div class="theme-appearance-group" aria-label="Appearance">
         <div class="theme-appearance-label">Appearance</div>
@@ -1270,93 +1269,164 @@
     </div>
   </dialog>
 
-  <!-- Account & Safety PIN Dialog -->
-  <dialog id="vault-dialog" class="horizon-dialog" aria-labelledby="profile-heading">
-    <div class="dialog-head">
-      <strong id="profile-heading">Your Account &amp; Safety Lock</strong>
-      <button type="button" id="btn-close-vault" class="btn-back-pill">Close</button>
+  <!-- Revamped Tabbed Settings Dialog (Account, Security, Moderation, Preferences) -->
+  <dialog id="vault-dialog" class="horizon-dialog settings-dialog" closedby="any" aria-labelledby="profile-heading">
+    <div class="settings-header">
+      <h1 id="profile-heading" class="settings-title">Settings</h1>
+      <button type="button" id="btn-close-vault" class="btn-icon-close" aria-label="Close Settings">×</button>
     </div>
-    <div class="vault-stack">
-      <div class="status-pills-grid" aria-label="Security Status">
-        <div class="status-pill-card">
-          <span class="pill-label">Account PIN</span>
-          <strong id="vault-status-pin" class="pill-state">Not set</strong>
+
+    <div id="vault-feedback" class="dialog-feedback" role="status" aria-live="polite" hidden></div>
+
+    <div class="settings-tabs" focusgroup="tablist nomemory" role="tablist" aria-label="Settings sections">
+      <button type="button" class="settings-tab-btn" id="settings-tab-account" role="tab" aria-selected="true" focusgroupstart data-settings-tab="account">Account</button>
+      <button type="button" class="settings-tab-btn" id="settings-tab-security" role="tab" aria-selected="false" data-settings-tab="security">Security</button>
+      <button type="button" class="settings-tab-btn" id="settings-tab-moderation" role="tab" aria-selected="false" data-settings-tab="moderation">Moderation</button>
+      <button type="button" class="settings-tab-btn" id="settings-tab-preferences" role="tab" aria-selected="false" data-settings-tab="preferences">Preferences</button>
+    </div>
+
+    <div id="settings-panel-account" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-account" tabindex="0">
+      <div class="settings-panel-body">
+        <div class="settings-card settings-identity-card">
+          <span id="settings-avatar-preview" class="user-avatar-sm">S</span>
+          <div class="settings-identity-meta">
+            <strong id="settings-name-preview">Member</strong>
+            <span id="settings-handle-preview" class="micro-muted">@neighbor</span>
+          </div>
         </div>
-        <div class="status-pill-card">
-          <span class="pill-label">Passkey / Fingerprint</span>
-          <strong id="vault-status-bio" class="pill-state">Off</strong>
+        <div class="settings-card vault-stack">
+          <div class="settings-section-title">Profile Details</div>
+          <label class="field-group">
+            <span id="lbl-display-name">Your Name</span>
+            <input id="profile-name" type="text" class="horizon-input" maxlength="40" placeholder="Neighborhood Member" />
+          </label>
+          <label class="field-group">
+            <span id="lbl-handle">Handle</span>
+            <input id="profile-handle" type="text" class="horizon-input" maxlength="32" placeholder="@neighbor" />
+          </label>
+          <button type="button" id="btn-save-profile" class="btn-horizon-primary">Save Profile</button>
         </div>
-        <div class="status-pill-card">
-          <span class="pill-label">Extra Privacy PIN</span>
-          <strong id="vault-status-duress" class="pill-state">Off</strong>
-        </div>
-        <div class="status-pill-card">
-          <span class="pill-label">Backup Share #2</span>
-          <strong id="vault-status-guardian" class="pill-state">Local only</strong>
-        </div>
-        <div class="status-pill-card status-pill-wide">
-          <span class="pill-label">External Signer (bunker://)</span>
-          <strong id="vault-status-bunker" class="pill-state">Built-in Guardian</strong>
+        <div class="settings-card settings-actions-row">
+          <button type="button" id="btn-vault-switch-account" class="btn-back-pill">Switch Account</button>
+          <button type="button" id="btn-vault-signout" class="btn-back-pill popover-danger-item">Sign Out (Keep Cloud Backup)</button>
         </div>
       </div>
+    </div>
 
-      <div id="vault-feedback" class="dialog-feedback" role="status" aria-live="polite" hidden></div>
-
-      <label class="field-group">
-        <span id="lbl-display-name">Your Name</span>
-        <input id="profile-name" type="text" class="horizon-input" maxlength="40" placeholder="Neighborhood Member" />
-      </label>
-      <label class="field-group">
-        <span id="lbl-handle">Handle</span>
-        <input id="profile-handle" type="text" class="horizon-input" maxlength="32" placeholder="@neighbor" />
-      </label>
-      <button type="button" id="btn-save-profile" class="btn-horizon-primary">Save Profile</button>
-
-      <hr class="dialog-divider" />
-      <p id="safety-pin-note" class="micro-muted">Set a simple PIN or Fingerprint to lock SiON. The Extra Privacy PIN is optional — it hides your chats and opens a harmless screen if someone ever forces you to unlock.</p>
-      <label class="field-group">
-        <span id="lbl-primary-pin">Account PIN</span>
-        <div class="pin-input-wrap">
-          <input id="pin-primary" type="password" inputmode="numeric" class="horizon-input" maxlength="128" placeholder="Enter new PIN (6+ digits or passphrase)" autocomplete="new-password" enterkeyhint="next" />
-          <button type="button" class="btn-pin-toggle" data-target="pin-primary" aria-pressed="false" aria-label="Show Account PIN">Show</button>
+    <div id="settings-panel-security" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-security" hidden="until-found">
+      <div class="settings-panel-body">
+        <div class="status-pills-grid" aria-label="Security Status">
+          <div class="status-pill-card">
+            <span class="pill-label">Account PIN</span>
+            <strong id="vault-status-pin" class="pill-state">Not set</strong>
+          </div>
+          <div class="status-pill-card">
+            <span class="pill-label">Passkey / Fingerprint</span>
+            <strong id="vault-status-bio" class="pill-state">Off</strong>
+          </div>
+          <div class="status-pill-card">
+            <span class="pill-label">Extra Privacy PIN</span>
+            <strong id="vault-status-duress" class="pill-state">Off</strong>
+          </div>
+          <div class="status-pill-card">
+            <span class="pill-label">Backup Share #2</span>
+            <strong id="vault-status-guardian" class="pill-state">Local only</strong>
+          </div>
+          <div class="status-pill-card status-pill-wide">
+            <span class="pill-label">External Signer (bunker://)</span>
+            <strong id="vault-status-bunker" class="pill-state">Built-in Guardian</strong>
+          </div>
         </div>
-        <small id="pin-strength-label" class="micro-muted"></small>
-      </label>
-      <label class="field-group">
-        <span id="lbl-duress-pin">Extra Privacy PIN (Optional)</span>
-        <div class="pin-input-wrap">
-          <input id="pin-duress" type="password" inputmode="numeric" class="horizon-input" maxlength="128" placeholder="Optional second secret PIN" autocomplete="new-password" enterkeyhint="done" />
-          <button type="button" class="btn-pin-toggle" data-target="pin-duress" aria-pressed="false" aria-label="Show Extra Privacy PIN">Show</button>
+        <div class="settings-card vault-stack">
+          <div class="settings-section-title">Safety Lock &amp; Auto-Lock</div>
+          <p id="safety-pin-note" class="micro-muted">Set a simple PIN or Fingerprint to lock SiON. The Extra Privacy PIN is optional — it hides your chats and opens a harmless screen if someone ever forces you to unlock.</p>
+          <label class="field-group">
+            <span id="lbl-primary-pin">Account PIN</span>
+            <div class="pin-input-wrap">
+              <input id="pin-primary" type="password" inputmode="numeric" class="horizon-input" maxlength="128" placeholder="Enter new PIN (6+ digits or passphrase)" autocomplete="new-password" enterkeyhint="next" />
+              <button type="button" class="btn-pin-toggle" data-target="pin-primary" aria-pressed="false" aria-label="Show Account PIN">Show</button>
+            </div>
+            <small id="pin-strength-label" class="micro-muted"></small>
+          </label>
+          <label class="field-group">
+            <span id="lbl-duress-pin">Extra Privacy PIN (Optional)</span>
+            <div class="pin-input-wrap">
+              <input id="pin-duress" type="password" inputmode="numeric" class="horizon-input" maxlength="128" placeholder="Optional second secret PIN" autocomplete="new-password" enterkeyhint="done" />
+              <button type="button" class="btn-pin-toggle" data-target="pin-duress" aria-pressed="false" aria-label="Show Extra Privacy PIN">Show</button>
+            </div>
+          </label>
+          <label class="field-group">
+            <span id="lbl-inactivity-timeout">Auto-lock after inactivity</span>
+            <select id="sel-inactivity-timeout" class="horizon-input" aria-label="Auto-lock after inactivity">
+              <option value="300000">5 minutes</option>
+              <option value="900000" selected>15 minutes</option>
+              <option value="1800000">30 minutes</option>
+              <option value="3600000">1 hour</option>
+            </select>
+            <small class="micro-muted">Reloading this tab stays unlocked until the idle timer ends.</small>
+          </label>
+          <div class="dialog-actions">
+            <button type="button" id="btn-save-pins" class="btn-horizon-primary">Save Lock</button>
+            <button type="button" id="btn-enable-passkey" class="btn-back-pill" hidden>Turn On Fingerprint / Face</button>
+            <button type="button" id="btn-lock-app" class="btn-back-pill">Lock Screen Now</button>
+          </div>
         </div>
-      </label>
-      <label class="field-group">
-        <span id="lbl-inactivity-timeout">Auto-lock after inactivity</span>
-        <select id="sel-inactivity-timeout" class="horizon-input" aria-label="Auto-lock after inactivity">
-          <option value="300000">5 minutes</option>
-          <option value="900000" selected>15 minutes</option>
-          <option value="1800000">30 minutes</option>
-          <option value="3600000">1 hour</option>
-        </select>
-        <small class="micro-muted">Reloading this tab stays unlocked until the idle timer ends.</small>
-      </label>
-      <div class="dialog-actions">
-        <button type="button" id="btn-save-pins" class="btn-horizon-primary">Save Lock</button>
-        <button type="button" id="btn-enable-passkey" class="btn-back-pill" hidden>Turn On Fingerprint / Face</button>
-        <button type="button" id="btn-lock-app" class="btn-back-pill">Lock Screen Now</button>
+        <div class="settings-card settings-actions-row">
+          <button type="button" id="btn-open-help-from-acct" class="btn-back-pill">How SiON Keeps You Safe</button>
+          <button type="button" id="btn-open-advanced" class="btn-back-pill">Sync, Backup &amp; Advanced</button>
+        </div>
       </div>
-      <label class="popover-toggle-row">
-        <span><strong>Join Beta Features</strong><br /><small class="micro-muted">Try upcoming features early</small></span>
-        <input id="toggle-beta-optin" type="checkbox" />
-      </label>
-      <hr class="dialog-divider" />
-      <div class="dialog-actions">
-        <button type="button" id="btn-open-muted-from-acct" class="btn-back-pill">Muted Words &amp; Threads</button>
-        <button type="button" id="btn-open-help-from-acct" class="btn-back-pill">How SiON Keeps You Safe</button>
-        <button type="button" id="btn-open-advanced" class="btn-back-pill">Sync, Backup &amp; Advanced</button>
+    </div>
+
+    <div id="settings-panel-moderation" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-moderation" hidden="until-found">
+      <div class="settings-panel-body">
+        <div class="settings-card vault-stack">
+          <div class="settings-section-title">Muted Words &amp; Tags</div>
+          <p class="micro-muted">Posts containing these words or #tags are hidden from your feed and Explore.</p>
+          <form id="form-add-muted-word" class="reply-box">
+            <input id="input-muted-word" type="text" class="horizon-input" maxlength="64" placeholder="Word or #tag to mute" autocomplete="off" />
+            <button type="submit" class="btn-horizon-primary btn-compact">Add</button>
+          </form>
+          <div id="muted-words-list" class="chip-wrap"></div>
+        </div>
+        <div class="settings-card vault-stack">
+          <div class="settings-section-title">Muted Threads</div>
+          <p class="micro-muted">Conversations you muted stay quiet until you unmute them here.</p>
+          <div id="muted-threads-list" class="vault-stack"></div>
+        </div>
       </div>
-      <div class="dialog-actions">
-        <button type="button" id="btn-vault-switch-account" class="btn-back-pill">Switch Account</button>
-        <button type="button" id="btn-vault-signout" class="btn-back-pill popover-danger-item">Sign Out (Keep Cloud Backup)</button>
+    </div>
+
+    <div id="settings-panel-preferences" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-preferences" hidden="until-found">
+      <div class="settings-panel-body">
+        <div class="settings-card vault-stack">
+          <div class="settings-section-title">Appearance</div>
+          <div class="theme-mode-seg" role="group" aria-label="Color scheme">
+            <button type="button" class="theme-mode-btn" data-color-scheme-opt="light dark" aria-pressed="true">System</button>
+            <button type="button" class="theme-mode-btn" data-color-scheme-opt="light" aria-pressed="false">Light</button>
+            <button type="button" class="theme-mode-btn" data-color-scheme-opt="dark" aria-pressed="false">Dark</button>
+          </div>
+          <div class="theme-palette-grid" role="group" aria-label="Color theme">
+            <button type="button" class="theme-palette-btn" data-palette-opt="horizon" aria-pressed="true">
+              <span class="palette-swatch-pair" aria-hidden="true"><span style="background:#1d4ed8"></span><span style="background:#0f1115"></span></span>
+              <span>Horizon</span>
+            </button>
+            <button type="button" class="theme-palette-btn" data-palette-opt="skyline" aria-pressed="false">
+              <span class="palette-swatch-pair" aria-hidden="true"><span style="background:#0085ff"></span><span style="background:#161e27"></span></span>
+              <span>Skyline</span>
+            </button>
+            <button type="button" class="theme-palette-btn" data-palette-opt="amethyst" aria-pressed="false">
+              <span class="palette-swatch-pair" aria-hidden="true"><span style="background:#6364ff"></span><span style="background:#191b22"></span></span>
+              <span>Amethyst</span>
+            </button>
+          </div>
+        </div>
+        <div class="settings-card">
+          <label class="popover-toggle-row">
+            <span><strong>Join Beta Features</strong><br /><small class="micro-muted">Try upcoming features early</small></span>
+            <input id="toggle-beta-optin" type="checkbox" />
+          </label>
+        </div>
       </div>
     </div>
   </dialog>
@@ -1692,22 +1762,6 @@
     </form>
   </dialog>
 
-  <!-- Muted Words & Threads Dialog -->
-  <dialog id="muted-words-dialog" class="horizon-dialog" closedby="any" aria-labelledby="muted-words-title">
-    <div class="dialog-head">
-      <h1 id="muted-words-title" class="interaction-title">Mute words &amp; tags</h1>
-      <button type="button" id="btn-close-muted-words" class="btn-icon-close" aria-label="Close">×</button>
-    </div>
-    <form id="form-add-muted-word" class="reply-box">
-      <input id="input-muted-word" type="text" class="horizon-input" maxlength="64" placeholder="Word or #tag to mute" autocomplete="off" />
-      <button type="submit" class="btn-horizon-primary btn-compact">Add</button>
-    </form>
-    <div id="muted-words-list" class="chip-wrap"></div>
-    <hr class="dialog-divider" />
-    <div class="interaction-section-label">Muted threads</div>
-    <div id="muted-threads-list" class="vault-stack"></div>
-  </dialog>
-
   <!-- Delete Post Confirmation Dialog (Cancel autofocus per MWG) -->
   <dialog id="delete-post-dialog" class="horizon-dialog" closedby="any" aria-labelledby="delete-post-title">
     <div class="dialog-head">
@@ -1759,9 +1813,18 @@
     </div>
   </dialog>
 
+  <!-- Reusable Image Lightbox with Zoom -->
+  <dialog id="media-lightbox" class="media-lightbox" closedby="any" aria-label="Enlarged image preview">
+    <button type="button" id="media-lightbox-close" class="media-lightbox-close" aria-label="Close image preview" autofocus>×</button>
+    <div id="media-lightbox-stage" class="media-lightbox-stage">
+      <img id="media-lightbox-img" class="media-lightbox-img" alt="" />
+    </div>
+    <p id="media-lightbox-caption" class="media-lightbox-caption"></p>
+  </dialog>
+
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/app.js?v=56"></script>
+  <script type="module" src="/app.js?v=57"></script>
   <script src="/trust_config.js" defer></script>
   <script src="/pwa_frontier.js" defer></script>
   <script src="/unified_wave15.js" defer></script>

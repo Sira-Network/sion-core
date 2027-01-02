@@ -1089,23 +1089,29 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=56'), "index.html must bump app.js?v=56");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=56'), "index.html must bump styles.css?v=56");
-  assert.ok(pwaHtmlSrc.includes('theme_boot.js?v=56'), "index.html must load theme_boot.js?v=56");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=57'), "index.html must bump app.js?v=57");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=57'), "index.html must bump styles.css?v=57");
+  assert.ok(pwaHtmlSrc.includes('theme_boot.js?v=57'), "index.html must load theme_boot.js?v=57");
   assert.ok(pwaHtmlSrc.includes('<meta name="color-scheme" content="light dark" />'), "index.html must declare color-scheme meta");
   assert.ok(pwaHtmlSrc.includes('id="reply-composer-dialog"'), "index.html must include X.com-style reply modal");
   assert.ok(pwaHtmlSrc.includes('id="rail-profile"'), "index.html must include Profile in left rail");
   assert.ok(pwaHtmlSrc.includes('data-palette-opt="skyline"') && pwaHtmlSrc.includes('data-palette-opt="amethyst"'), "index.html must include Skyline and Amethyst palettes without brand names");
   assert.ok(!pwaHtmlSrc.toLowerCase().includes("mastodon.social"), "UI must not expose original theme brand names");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v56";'), "sw.js must bump CACHE_NAME to sion-web-v56");
-  assert.ok(swSrc.includes('"/app.js?v=56"') && swSrc.includes('"/styles.css?v=56"') && swSrc.includes('"/theme_boot.js?v=56"') && swSrc.includes('"/session_lock.js?v=56"') && !swSrc.includes("?v=55"), "sw.js PRECACHE_ROUTES must use ?v=56");
+  assert.ok(pwaHtmlSrc.includes('>Settings</h1>'), "vault-dialog heading must be Settings");
+  assert.ok(pwaHtmlSrc.includes('id="settings-tab-moderation"') && pwaHtmlSrc.includes('id="settings-panel-moderation"'), "Settings must embed Moderation tab");
+  assert.ok(!pwaHtmlSrc.includes('id="muted-words-dialog"') && !pwaHtmlSrc.includes('id="btn-menu-muted-words"'), "Standalone muted-words dialog and menu item must be removed");
+  assert.ok(pwaHtmlSrc.includes('id="media-lightbox"') && pwaHtmlSrc.includes('id="media-lightbox-img"'), "index.html must include reusable media lightbox dialog (#121)");
+  assert.ok(!appSrc.includes("`@siranetwork.org`") && !appSrc.includes("${cleanHandle}@siranetwork.org"), "app.js must not register passkeys under @siranetwork.org");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v57";'), "sw.js must bump CACHE_NAME to sion-web-v57");
+  assert.ok(swSrc.includes('"/app.js?v=57"') && swSrc.includes('"/styles.css?v=57"') && swSrc.includes('"/theme_boot.js?v=57"') && swSrc.includes('"/session_lock.js?v=57"') && !swSrc.includes("?v=56"), "sw.js PRECACHE_ROUTES must use ?v=57");
 
   // Sidecar freshness guard: recursively fail if any .br / .gz / .zst is older than its source file
   const pubDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "../web-pwa-nsite/public");
-  const stylesV56Src = fs.readFileSync(path.join(pubDir, "styles.css"), "utf8");
-  assert.ok(stylesV56Src.includes('data-theme-palette="skyline"') && stylesV56Src.includes('data-theme-palette="amethyst"'), "styles.css must define Skyline & Amethyst palettes");
-  assert.ok(stylesV56Src.includes(".post-author-btn") && stylesV56Src.includes("appearance: none"), "styles.css must reset button box on .post-author-btn");
-  assert.ok(stylesV56Src.includes(".feed-subtabs .subtab-btn") && stylesV56Src.includes("white-space: nowrap"), "styles.css must prevent feed tab wrapping");
+  const stylesV57Src = fs.readFileSync(path.join(pubDir, "styles.css"), "utf8");
+  assert.ok(stylesV57Src.includes('data-theme-palette="skyline"') && stylesV57Src.includes('data-theme-palette="amethyst"'), "styles.css must define Skyline & Amethyst palettes");
+  assert.ok(stylesV57Src.includes(".post-author-btn") && stylesV57Src.includes("appearance: none"), "styles.css must reset button box on .post-author-btn");
+  assert.ok(stylesV57Src.includes(".feed-subtabs .subtab-btn") && stylesV57Src.includes("white-space: nowrap"), "styles.css must prevent feed tab wrapping");
+  assert.ok(stylesV57Src.includes(".media-lightbox[open]") && stylesV57Src.includes(".post-media-trigger"), "styles.css must style media lightbox scoped with [open] (#121)");
   function assertFreshSidecars(dir) {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const fullPath = path.join(dir, ent.name);
@@ -1131,8 +1137,9 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   // R373 regression guards: fail-closed idle timer, lock modal cleanup, and authGeneration race guard
   assert.ok(appSrc.includes("let authGeneration = 0;") && appSrc.includes("inMemorySessionSealedAtMs"), "app.js must track authGeneration and in-memory sealed session timestamp");
   assert.ok(appSrc.includes("MAX_ABSOLUTE_SESSION_AGE_MS") && !appSrc.includes("if (rawLast <= 0) return;"), "app.js idle timer must enforce 24h cap and never fail open on missing sessionStorage");
-  assert.ok(appSrc.includes('document.querySelectorAll("dialog[open]")'), "btn-lock-app must close all open dialogs on lock");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=56"') && pwaHtmlSrc.includes('href="/styles.css?v=56"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok((appSrc.match(/document\.querySelectorAll\("dialog\[open\]"\)/g) || []).length >= 3, "btn-lock-app, triggerDuressCleanup, and performLocalSignOut must close all open dialogs including media-lightbox");
+  assert.ok((appSrc.match(/media-lightbox-img"\)\?\.removeAttribute\?\.\("src"\)/g) || []).length >= 2, "duress and sign-out must synchronously clear media-lightbox-img src");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=57"') && pwaHtmlSrc.includes('href="/styles.css?v=57"'), "index.html must use root-relative app.js/styles.css paths");
   assert.ok(appSrc.includes('if (!storedPubSpki)'), "unlockWebBiometric must fail closed when passkey_pub_spki_b64 is missing");
   assert.ok((appSrc.match(/"passkey_pub_spki_b64"/g) || []).length >= 5, "passkey_pub_spki_b64 must be saved, checked, and wiped in all cleanup paths");
   const manifestObj = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/manifest.webmanifest"), "utf8"));
@@ -1144,6 +1151,49 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.ok(!appSrc.includes("sha256Hex(enc.encode(p1))"), "app.js must NOT use unsalted SHA-256 for fallback PIN hashing");
   assert.ok(appSrc.includes("hashFallbackPinPbkdf2") && appSrc.includes("local_sk_vault") && appSrc.includes("persistProfileSafe"), "app.js must encrypt local_sk_vault and use PBKDF2 fallback PIN");
   assert.ok(appSrc.includes('localStorage.removeItem(OUTBOX_STORAGE_KEY)'), "performLocalSignOut must wipe outbox storage");
+  // v57 self-attack unit checks: passkey @sionhub.com, Signal API guards, list handle sanitization, lightbox allowlist
+  {
+    const {
+      formatPasskeyUsername,
+      isValidBase64Url,
+      sanitizeListMemberHandle,
+      isSafeLightboxImageSrc,
+      signalPasskeyUserDetails,
+    } = await import("../web-pwa-nsite/public/app.js");
+    assert.equal(formatPasskeyUsername("@siranetwork"), "siranetwork@sionhub.com");
+    assert.equal(formatPasskeyUsername("siranetwork@siranetwork.org"), "siranetwork@sionhub.com");
+    assert.equal(formatPasskeyUsername("", "cbff6510ffa6c7037c068e0990db69d9c3e69b4caff18bac3e5e7aedf4c4eb98"), "cbff6510ffa6@sionhub.com");
+    assert.equal(isValidBase64Url("dGVzdC1jcmVkLTE"), true);
+    assert.equal(isValidBase64Url("bad+pad=="), false);
+    assert.equal(isValidBase64Url("a"), false);
+    assert.equal(sanitizeListMemberHandle("@SiraNetwork"), "@siranetwork");
+    assert.equal(sanitizeListMemberHandle("alice@sionhub.com"), "@alice");
+    assert.equal(sanitizeListMemberHandle("<img onerror=alert(1)>"), "@imgonerroralert1");
+    assert.equal(sanitizeListMemberHandle("!!!"), "");
+    const sha64 = "a".repeat(64);
+    assert.equal(isSafeLightboxImageSrc(`https://sionhub.com/api/cdn/blossom/${sha64}`, "https://sionhub.com"), `/api/cdn/blossom/${sha64}`);
+    assert.equal(isSafeLightboxImageSrc("data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=", "https://sionhub.com") !== null, true);
+    assert.equal(isSafeLightboxImageSrc("https://evil.example/x.png", "https://sionhub.com"), null);
+    assert.equal(isSafeLightboxImageSrc("javascript:alert(1)", "https://sionhub.com"), null);
+    assert.equal(isSafeLightboxImageSrc("data:image/svg+xml;base64,PHN2Zz4=", "https://sionhub.com"), null);
+    // Signal API safely no-ops when missing API or missing rpId (no throw, no console.error)
+    assert.equal(await signalPasskeyUserDetails({ rpId: "", pubkeyHex: sha64, handle: "@siranetwork", displayName: "Sira" }), false);
+    assert.equal(await signalPasskeyUserDetails({ rpId: "sionhub.com", pubkeyHex: "bad", handle: "@siranetwork", displayName: "Sira" }), false);
+    let signalCalledWith = null;
+    const prevPkc = globalThis.PublicKeyCredential;
+    globalThis.PublicKeyCredential = {
+      signalCurrentUserDetails: async (opts) => { signalCalledWith = opts; },
+    };
+    try {
+      const okSig = await signalPasskeyUserDetails({ rpId: "sionhub.com", pubkeyHex: sha64, handle: "@siranetwork@siranetwork.org", displayName: "Sira Network" });
+      assert.equal(okSig, true);
+      assert.equal(signalCalledWith.rpId, "sionhub.com");
+      assert.equal(signalCalledWith.name, "siranetwork@sionhub.com");
+      assert.equal(isValidBase64Url(signalCalledWith.userId), true);
+    } finally {
+      globalThis.PublicKeyCredential = prevPkc;
+    }
+  }
   {
     const siraSiteJs = fs.readFileSync(path.resolve(__dirname, "../siranetwork-site/public/app.js"), "utf8");
     const drawBody = siraSiteJs.match(/function drawMeshFrame\(\) \{([\s\S]*?)\n\}/)?.[1] || "";

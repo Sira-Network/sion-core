@@ -2515,6 +2515,16 @@ class SionHorizonController(
                                         if (isHex64(pk)) members.add(pk)
                                     }
                                 }
+                                val hObj = obj.optJSONObject("member_handles")
+                                val incomingHandles = mutableMapOf<String, String>()
+                                if (hObj != null) {
+                                    val keys = hObj.keys()
+                                    while (keys.hasNext() && incomingHandles.size < MAX_MEMBERS_PER_LIST) {
+                                        val k = keys.next().lowercase()
+                                        val v = sanitizeListMemberHandle(hObj.optString(k))
+                                        if (isHex64(k) && v != null) incomingHandles[k] = v
+                                    }
+                                }
                                 _state.update { s ->
                                     val cur = s.userLists[dTag]
                                     if (cur != null && ev.createdAt <= cur.updatedAt) return@update s
@@ -2522,7 +2532,8 @@ class SionHorizonController(
                                     if (deleted) {
                                         next.remove(dTag)
                                     } else if (name.isNotEmpty() && (next.size < MAX_USER_LISTS || dTag in next)) {
-                                        next[dTag] = UserPeopleList(dTag, name, members, ev.createdAt)
+                                        val mergedHandles = (cur?.memberHandles.orEmpty()) + incomingHandles
+                                        next[dTag] = UserPeopleList(dTag, name, members, ev.createdAt, mergedHandles)
                                     }
                                     s.copy(userLists = next)
                                 }
@@ -3237,17 +3248,73 @@ class SionHorizonController(
         publishEncryptedMutes(_state.value.mutedThreadIds, next)
     }
 
-    fun saveUserList(name: String, members: List<String> = emptyList(), existingDTag: String? = null) {
+    fun saveUserList(
+        name: String,
+        members: List<String> = emptyList(),
+        existingDTag: String? = null,
+        extraHandles: Map<String, String> = emptyMap()
+    ) {
         if (!requireSignedIn("Sign in to create lists.")) return
         val cleanName = name.trim().take(48)
         if (cleanName.isEmpty()) return
         val dTag = existingDTag ?: slugifyListId(cleanName)
-        if (_state.value.userLists.size >= MAX_USER_LISTS && dTag !in _state.value.userLists) return
+        val existing = _state.value.userLists[dTag]
+        if (_state.value.userLists.size >= MAX_USER_LISTS && existing == null) return
         val cleanMembers = members.filter { isHex64(it) }.map { it.lowercase() }.distinct().take(MAX_MEMBERS_PER_LIST)
+        val mergedHandles = (existing?.memberHandles.orEmpty() + extraHandles)
+            .filterKeys { it in cleanMembers }
+            .mapNotNull { (k, v) -> sanitizeListMemberHandle(v)?.let { k.lowercase() to it } }
+            .toMap()
         val ts = wallClockMs() / 1000L
-        val listObj = UserPeopleList(dTag, cleanName, cleanMembers, ts)
+        val listObj = UserPeopleList(dTag, cleanName, cleanMembers, ts, mergedHandles)
         _state.update { it.copy(userLists = it.userLists + (dTag to listObj), statusToast = "List \"$cleanName\" saved") }
         publishEncryptedUserList(listObj, deleted = false)
+    }
+
+    fun addListMemberByInput(dTag: String, rawInput: String) {
+        if (!requireSignedIn("Sign in to update lists.")) return
+        val list = _state.value.userLists[dTag] ?: return
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return
+        if (isHex64(trimmed)) {
+            val pk = trimmed.lowercase()
+            if (pk !in list.members && list.members.size < MAX_MEMBERS_PER_LIST) {
+                saveUserList(list.name, list.members + pk, dTag)
+            }
+            return
+        }
+        val clean = trimmed.trimStart('@').lowercase()
+        val localName = if (clean.contains('@')) {
+            val parts = clean.split('@')
+            if (parts.size != 2 || parts[1] != "sionhub.com") {
+                _state.update { it.copy(statusToast = "Enter @handle or 64-hex ID") }
+                return
+            }
+            parts[0]
+        } else clean
+        val validHandleRe = Regex("^[a-z0-9._-]{1,64}$")
+        if (!validHandleRe.matches(localName)) {
+            _state.update { it.copy(statusToast = "Enter a valid @handle or 64-hex ID") }
+            return
+        }
+        ioScope.launch(ioDispatcher) {
+            val resp = networkClient?.fetchBoundedJson("https://sionhub.com/.well-known/nostr.json?name=$localName")
+            val pk = resp?.getOrNull()?.let { body ->
+                runCatching {
+                    JSONObject(body).optJSONObject("names")?.optString(localName)?.trim()?.lowercase()
+                }.getOrNull()
+            }
+            if (pk == null || !isHex64(pk)) {
+                _state.update { it.copy(statusToast = "Handle @$localName not found — try 64-hex ID") }
+                return@launch
+            }
+            val latest = _state.value.userLists[dTag] ?: return@launch
+            if (pk !in latest.members && latest.members.size < MAX_MEMBERS_PER_LIST) {
+                saveUserList(latest.name, latest.members + pk, dTag, mapOf(pk to "@$localName"))
+            } else if (latest.memberHandles[pk].isNullOrBlank()) {
+                saveUserList(latest.name, latest.members, dTag, mapOf(pk to "@$localName"))
+            }
+        }
     }
 
     fun deleteUserList(dTag: String) {
@@ -3260,9 +3327,15 @@ class SionHorizonController(
         if (myPubkeyHex.isBlank()) return
         ioScope.launch(ioDispatcher) {
             val mArr = JSONArray().apply { list.members.forEach { put(it) } }
+            val hObj = JSONObject().apply {
+                list.memberHandles.forEach { (k, v) ->
+                    sanitizeListMemberHandle(v)?.let { if (isHex64(k)) put(k.lowercase(), it) }
+                }
+            }
             val payload = JSONObject()
                 .put("name", list.name)
                 .put("members", mArr)
+                .put("member_handles", hObj)
                 .put("deleted", deleted)
                 .toString()
             engineRepo.nip44EncryptSelf(myPubkeyHex, payload).onSuccess { ct ->

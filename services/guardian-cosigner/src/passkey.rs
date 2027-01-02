@@ -122,14 +122,7 @@ impl PasskeyConfig {
         if user_bytes.len() != 32 {
             return Err("npub_hex must be 32 bytes".to_string());
         }
-        let safe_name = {
-            let trimmed = user_name.trim().trim_start_matches('@');
-            if trimmed.is_empty() {
-                format!("{}@sionhub.com", &npub_hex[..12])
-            } else {
-                trimmed.chars().take(64).collect::<String>()
-            }
-        };
+        let safe_name = format_passkey_username(user_name, npub_hex);
         let safe_display = {
             let trimmed = display_name.trim();
             if trimmed.is_empty() {
@@ -259,6 +252,29 @@ struct OpaqueVaultEnvelope {
     ct_b64: String,
 }
 
+pub fn format_passkey_username(user_name: &str, npub_hex: &str) -> String {
+    let raw = user_name.trim().trim_start_matches('@');
+    let local_raw = raw.split('@').next().unwrap_or("");
+    let local: String = local_raw
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(48)
+        .collect();
+    let final_local = if local.is_empty() {
+        let fb: String = npub_hex
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(12)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if fb.is_empty() { "member".to_string() } else { fb }
+    } else {
+        local
+    };
+    format!("{final_local}@sionhub.com")
+}
+
 pub fn cred_id_to_b64url(cred_id: &[u8]) -> String {
     BASE64URL.encode(cred_id)
 }
@@ -334,4 +350,20 @@ pub fn validate_passkey_vault_envelope(
         return Err("ct_b64 must decode to at least 16 bytes".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_passkey_username;
+
+    #[test]
+    fn format_passkey_username_always_uses_sionhub_domain() {
+        let pk = "cbff6510ffa6c7037c068e0990db69d9c3e69b4caff18bac3e5e7aedf4c4eb98";
+        assert_eq!(format_passkey_username("@siranetwork", pk), "siranetwork@sionhub.com");
+        assert_eq!(format_passkey_username("siranetwork@siranetwork.org", pk), "siranetwork@sionhub.com");
+        assert_eq!(format_passkey_username("Alice.Dev_1@evil.example", pk), "alice.dev_1@sionhub.com");
+        assert_eq!(format_passkey_username("", pk), "cbff6510ffa6@sionhub.com");
+        assert_eq!(format_passkey_username("<script>", pk), "script@sionhub.com");
+        assert_eq!(format_passkey_username("!!!", pk), "cbff6510ffa6@sionhub.com");
+    }
 }

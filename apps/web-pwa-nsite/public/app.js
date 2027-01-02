@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=56";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=56";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=57";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=57";
 import {
   DEFAULT_IDLE_TIMEOUT_MS,
   MAX_ABSOLUTE_SESSION_AGE_MS,
@@ -18,7 +18,7 @@ import {
   sealTabSession,
   touchTabSessionActivity,
   unsealTabSession,
-} from "./session_lock.js?v=56";
+} from "./session_lock.js?v=57";
 import {
   MAX_BOOKMARKS,
   MAX_MEMBERS_PER_LIST,
@@ -39,7 +39,7 @@ import {
   slugifyListId,
   sortRepliesAscending,
   validateAndNormalizeGate,
-} from "./post_features.js?v=56";
+} from "./post_features.js?v=57";
 export { parseNip10ThreadRefs, orderThreadReplies, evaluatePostInteractionGate };
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
@@ -150,15 +150,81 @@ export function normalizeBufferSource(raw, maxBytes = 8192) {
   return null;
 }
 
+export function formatPasskeyUsername(handle, pubkeyHex = "") {
+  const raw = String(handle || "").trim().replace(/^@+/, "");
+  const localRaw = raw.split("@")[0] || "";
+  let local = localRaw.toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 48);
+  if (!local) {
+    const pk = String(pubkeyHex || "").trim().toLowerCase().replace(/[^0-9a-f]/g, "").slice(0, 12);
+    local = pk || "member";
+  }
+  return `${local}@sionhub.com`;
+}
+
+export function isValidBase64Url(value) {
+  return typeof value === "string" &&
+    value.length > 0 &&
+    value.length % 4 !== 1 &&
+    /^[A-Za-z0-9_-]+$/.test(value);
+}
+
+export function sanitizeListMemberHandle(raw) {
+  const s = String(raw || "").trim().replace(/^@+/, "").split("@")[0] || "";
+  const clean = s.toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 64);
+  return clean && /^[a-z0-9._-]{1,64}$/.test(clean) ? `@${clean}` : "";
+}
+
+export function isSafeLightboxImageSrc(src, origin = "https://sionhub.com") {
+  const raw = String(src || "").trim();
+  if (!raw) return null;
+  const safeBlossom = isSafeSameOriginBlossomUrl(raw, origin);
+  if (safeBlossom && safeBlossom.url) return safeBlossom.url;
+  const safeData = sanitizeMediaDataUrl(raw, "image");
+  if (safeData) return safeData;
+  return null;
+}
+
+export async function signalPasskeyUserDetails({ rpId, pubkeyHex, handle, displayName } = {}) {
+  const pkc = globalThis.PublicKeyCredential;
+  if (!pkc || typeof pkc.signalCurrentUserDetails !== "function") return false;
+  const serverRp = String(rpId || "").trim();
+  const cleanPk = String(pubkeyHex || "").trim().toLowerCase();
+  if (!serverRp || !/^[0-9a-f]{64}$/.test(cleanPk)) return false;
+  const pkBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    pkBytes[i] = parseInt(cleanPk.slice(i * 2, i * 2 + 2), 16);
+  }
+  const userId = bytesToBase64Url(pkBytes);
+  if (!isValidBase64Url(userId)) {
+    console.warn("signalCurrentUserDetails skipped: invalid Base64URL userId.");
+    return false;
+  }
+  const passkeyName = formatPasskeyUsername(handle, cleanPk);
+  const safeDisplay = String(displayName || passkeyName).trim().slice(0, 64) || passkeyName;
+  try {
+    await pkc.signalCurrentUserDetails({
+      rpId: serverRp,
+      userId,
+      name: passkeyName,
+      displayName: safeDisplay,
+    });
+    return true;
+  } catch (e) {
+    console.warn("signalCurrentUserDetails warning:", e);
+    return false;
+  }
+}
+
 export function buildPasskeyCreateOptions({ challenge, userId, handle, displayName, hostname, prfSalt, includePrf = true }) {
-  const cleanHandle = String(handle || "member").trim().replace(/^@+/, "") || "member";
+  const passkeyName = formatPasskeyUsername(handle);
+  const cleanLabel = passkeyName.split("@")[0] || "member";
   const opts = {
     challenge,
     rp: { id: hostname, name: "SiON" },
     user: {
       id: userId,
-      name: `${cleanHandle}@siranetwork.org`,
-      displayName: String(displayName || cleanHandle).slice(0, 64),
+      name: passkeyName,
+      displayName: String(displayName || cleanLabel).slice(0, 64),
     },
     pubKeyCredParams: [
       { alg: -7, type: "public-key" },
@@ -922,6 +988,7 @@ class LiveRelayClient {
     this.useDirectFallback = false;
     this.focusedPostId = null;
     this.requestedAuthors = new Set();
+    this.requestedAuthorPosts = new Set();
     this.outbox = typeof localStorage !== "undefined" ? loadOfflineOutbox() : [];
     this.flushingOutbox = false;
   }
@@ -985,6 +1052,21 @@ class LiveRelayClient {
     this.requestedAuthors.add(pubkey);
     try {
       this.ws.send(JSON.stringify(["REQ", "sion-author-" + pubkey.slice(0, 12), { kinds: [0], authors: [pubkey], limit: 1 }]));
+    } catch {}
+  }
+
+  requestAuthorPosts(pubkey) {
+    const pk = String(pubkey || "").trim().toLowerCase();
+    if (!isValidNostrEventId(pk)) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.requestedAuthorPosts.has(pk)) return;
+    if (this.requestedAuthorPosts.size >= 500) {
+      const oldest = this.requestedAuthorPosts.values().next().value;
+      if (oldest !== undefined) this.requestedAuthorPosts.delete(oldest);
+    }
+    this.requestedAuthorPosts.add(pk);
+    try {
+      this.ws.send(JSON.stringify(["REQ", "sion-author-posts-" + pk.slice(0, 12), { kinds: [1], authors: [pk], limit: 50 }]));
     } catch {}
   }
 
@@ -2024,23 +2106,25 @@ function mountBrowserUi() {
     const acctBtn = $("btn-open-account");
     if (acctBtn) {
       acctBtn.classList.toggle("is-guest", !signedIn);
-      acctBtn.setAttribute("aria-label", signedIn ? "Account & Safety Lock" : "Sign In or Create Account");
+      acctBtn.setAttribute("aria-label", signedIn ? "Settings" : "Sign In or Create Account");
     }
     const chip = signedIn ? ini : "?";
-    for (const id of ["header-avatar-initials", "rail-avatar-initials", "popover-avatar-chip", "inline-composer-avatar"]) {
+    for (const id of ["header-avatar-initials", "rail-avatar-initials", "popover-avatar-chip", "inline-composer-avatar", "settings-avatar-preview"]) {
       if ($(id)) $(id).textContent = chip;
     }
+    if ($("settings-name-preview")) $("settings-name-preview").textContent = signedIn ? (profile.name || "Member") : "Guest";
+    if ($("settings-handle-preview")) $("settings-handle-preview").textContent = signedIn ? (profile.handle || "@neighbor") : "Not signed in";
     if ($("rail-account-name")) $("rail-account-name").textContent = signedIn ? (profile.name || "Member") : "Sign In / Menu";
     if ($("rail-account-sub")) $("rail-account-sub").textContent = signedIn ? (profile.handle || "@neighbor") : "Theme · Aa+ · Air";
     if ($("popover-identity-name")) $("popover-identity-name").textContent = signedIn ? (profile.name || "Member") : "Browsing as Guest";
     if ($("popover-identity-sub")) $("popover-identity-sub").textContent = signedIn ? ((profile.handle || "@neighbor") + " · Online") : "Sign in to post & react";
     if ($("menu-account-label")) {
-      $("menu-account-label").textContent = signedIn ? "Account & Safety Lock" : "Sign In / Join SiON";
+      $("menu-account-label").textContent = signedIn ? "Settings" : "Sign In / Join SiON";
     }
     if ($("social-avatar")) $("social-avatar").textContent = signedIn ? ini : "S";
     if ($("profile-name")) $("profile-name").value = profile.name || "";
     if ($("profile-handle")) $("profile-handle").value = profile.handle || "";
-    for (const id of ["btn-menu-lock", "btn-menu-switch-account", "btn-menu-signout", "btn-vault-switch-account", "btn-vault-signout", "btn-menu-muted-words"]) {
+    for (const id of ["btn-menu-lock", "btn-menu-switch-account", "btn-menu-signout", "btn-vault-switch-account", "btn-vault-signout"]) {
       if ($(id)) $(id).hidden = !signedIn;
     }
     if (signedIn && $("guest-post-banner")) $("guest-post-banner").hidden = true;
@@ -2461,10 +2545,15 @@ function mountBrowserUi() {
     if (att.kind === "image") {
       const fig = document.createElement("figure");
       fig.className = "post-media-figure";
+      const altText = String(att.alt || fname || "Attached image").slice(0, 280);
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = "post-media-trigger";
+      trigger.setAttribute("aria-label", `Enlarge image: ${altText}`);
       const img = document.createElement("img");
       img.className = "post-media-img";
       img.src = url;
-      img.alt = String(att.alt || fname || "Attached image").slice(0, 280);
+      img.alt = altText;
       img.loading = "lazy";
       img.decoding = "async";
       if (att.width && att.height) {
@@ -2485,7 +2574,12 @@ function mountBrowserUi() {
           img.src = fallbackImg;
         }, { once: true });
       }
-      fig.appendChild(img);
+      trigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openMediaLightbox(img.currentSrc || img.src || url, att.alt || fname || "Attached image", trigger);
+      });
+      trigger.appendChild(img);
+      fig.appendChild(trigger);
       if (att.alt) {
         const cap = document.createElement("figcaption");
         cap.className = "post-media-caption";
@@ -2841,11 +2935,20 @@ function mountBrowserUi() {
 
     const cleanImg = hasRealBlossomImg ? null : rawImgFallback;
     if (cleanImg) {
+      const trigger = document.createElement("button");
+      trigger.type = "button";
+      trigger.className = "post-media-trigger";
+      trigger.setAttribute("aria-label", "Enlarge image: Neighborhood photo");
       const img = document.createElement("img");
       img.className = "post-media-img";
       img.alt = "Neighborhood photo";
       img.src = cleanImg;
-      card.appendChild(img);
+      trigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openMediaLightbox(cleanImg, "Neighborhood photo", trigger);
+      });
+      trigger.appendChild(img);
+      card.appendChild(trigger);
     }
 
     const qMedia = Array.isArray(post.quarantinedMedia) ? post.quarantinedMedia : [];
@@ -3523,11 +3626,20 @@ function mountBrowserUi() {
 
       const cleanImg = sanitizeMediaDataUrl(issue.imageDataUrl, "image");
       if (cleanImg) {
+        const trigger = document.createElement("button");
+        trigger.type = "button";
+        trigger.className = "post-media-trigger";
+        trigger.setAttribute("aria-label", "Enlarge image: Issue photo");
         const img = document.createElement("img");
         img.className = "post-media-img";
         img.alt = "Issue photo";
         img.src = cleanImg;
-        card.appendChild(img);
+        trigger.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openMediaLightbox(cleanImg, issue.title || "Issue photo", trigger);
+        });
+        trigger.appendChild(img);
+        card.appendChild(trigger);
       }
 
       const cleanAudio = sanitizeMediaDataUrl(issue.audioDataUrl, "audio");
@@ -4128,6 +4240,7 @@ function mountBrowserUi() {
         if (updated) {
           scheduleRender({ focused: true, social: true, explore: true });
         }
+        if (activeView === "profile") renderProfileView();
       } catch {}
       return;
     }
@@ -4248,6 +4361,7 @@ function mountBrowserUi() {
         social: true,
         explore: true,
       });
+      if (activeView === "profile") renderProfileView();
       return;
     }
 
@@ -4577,10 +4691,20 @@ function mountBrowserUi() {
             if (dec.deleted) {
               userLists.delete(dTag);
             } else if (userLists.size < MAX_USER_LISTS || userLists.has(dTag)) {
+              const incomingHandles = {};
+              if (dec.member_handles && typeof dec.member_handles === "object") {
+                for (const [k, v] of Object.entries(dec.member_handles)) {
+                  const pkLow = String(k || "").toLowerCase();
+                  const hClean = sanitizeListMemberHandle(v);
+                  if (isValidNostrEventId(pkLow) && hClean) incomingHandles[pkLow] = hClean;
+                }
+              }
+              const mergedHandles = { ...(prev?.memberHandles || {}), ...incomingHandles };
               userLists.set(dTag, {
                 dTag,
                 name: String(dec.name).trim().slice(0, 48),
                 members: (Array.isArray(dec.members) ? dec.members : []).filter((m) => isValidNostrEventId(m)).map((m) => m.toLowerCase()).slice(0, MAX_MEMBERS_PER_LIST),
+                memberHandles: mergedHandles,
                 updatedAt: evTs,
               });
             }
@@ -5565,7 +5689,12 @@ function mountBrowserUi() {
   for (const el of document.querySelectorAll("[data-view]")) {
     el.addEventListener("click", () => {
       const next = el.dataset.view;
-      if (next) switchView(next);
+      if (!next) return;
+      if (next === "profile") {
+        profileTargetPubkey = String(profile.pubkeyHex || "").toLowerCase();
+        profileTab = "posts";
+      }
+      switchView(next);
     });
   }
 
@@ -6292,8 +6421,30 @@ function mountBrowserUi() {
   });
 
   // Profile & Duress PIN Vault (Guests open dismissible Sign-In dialog)
-  $("btn-open-account")?.addEventListener("click", () => {
-    try { $("header-menu-popover")?.hidePopover?.(); } catch {}
+  function setSettingsTab(tabName = "account") {
+    const allowed = ["account", "security", "moderation", "preferences"];
+    const active = allowed.includes(tabName) ? tabName : "account";
+    for (const btn of document.querySelectorAll("[data-settings-tab]")) {
+      const isSel = btn.dataset.settingsTab === active;
+      btn.setAttribute("aria-selected", String(isSel));
+      btn.toggleAttribute("focusgroupstart", isSel);
+    }
+    for (const key of allowed) {
+      const panel = $(`settings-panel-${key}`);
+      if (!panel) continue;
+      if (key === active) {
+        panel.hidden = false;
+        panel.setAttribute("tabindex", "0");
+      } else {
+        panel.hidden = "until-found";
+        panel.removeAttribute("tabindex");
+      }
+    }
+    if (active === "moderation") renderMutedWordsDialog();
+    if (active === "security") refreshVaultStatusPills();
+  }
+
+  function openSettingsDialog(tabName = "account") {
     if (!isSignedIn()) {
       requireSignedIn("Sign in or create an account to comment, post, and customize SiON.");
       return;
@@ -6302,7 +6453,27 @@ function mountBrowserUi() {
     if ($("toggle-beta-optin")) $("toggle-beta-optin").checked = Boolean(betaOptIn);
     clearDialogFeedback("vault-feedback");
     refreshVaultStatusPills();
-    $("vault-dialog")?.showModal();
+    renderMutedWordsDialog();
+    setSettingsTab(tabName);
+    const dlg = $("vault-dialog");
+    if (dlg && typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+  }
+
+  for (const btn of document.querySelectorAll("[data-settings-tab]")) {
+    btn.addEventListener("click", () => {
+      setSettingsTab(btn.dataset.settingsTab || "account");
+    });
+  }
+  for (const panel of document.querySelectorAll(".settings-panel")) {
+    panel.addEventListener("beforematch", () => {
+      const key = panel.id.replace("settings-panel-", "");
+      setSettingsTab(key);
+    });
+  }
+
+  $("btn-open-account")?.addEventListener("click", () => {
+    try { $("header-menu-popover")?.hidePopover?.(); } catch {}
+    openSettingsDialog("account");
   });
   $("btn-close-vault")?.addEventListener("click", () => $("vault-dialog")?.close());
   $("vault-dialog")?.addEventListener("close", () => clearDialogFeedback("vault-feedback"));
@@ -6316,7 +6487,7 @@ function mountBrowserUi() {
       handle: cleanHandle ? `@${cleanHandle}` : (profile.handle || "@neighbor"),
     };
     if (/^[a-z0-9][a-z0-9_-]{1,22}[a-z0-9]$/.test(cleanHandle)) {
-      meta.nip05 = `${cleanHandle}@siranetwork.org`;
+      meta.nip05 = `${cleanHandle}@sionhub.com`;
     }
     const createdAt = nowSec();
     setBoundedAuthorProfile(profile.pubkeyHex, {
@@ -6385,6 +6556,15 @@ function mountBrowserUi() {
       if (handleChanged && publishIfChanged) {
         publishProfileKind0().catch(() => null);
       }
+      const savedRpId = loadJsonStorage("passkey_rp_id", "");
+      if (savedRpId) {
+        signalPasskeyUserDetails({
+          rpId: savedRpId,
+          pubkeyHex: profile.pubkeyHex,
+          handle: profile.handle,
+          displayName: profile.name,
+        }).catch(() => null);
+      }
     } catch {}
   }
 
@@ -6394,6 +6574,15 @@ function mountBrowserUi() {
     persistProfileSafe();
     updateHeaderAvatar();
     setDialogFeedback("vault-feedback", "✓ Profile saved!", "ok");
+    const savedRpId = loadJsonStorage("passkey_rp_id", "");
+    if (savedRpId && profile.pubkeyHex) {
+      signalPasskeyUserDetails({
+        rpId: savedRpId,
+        pubkeyHex: profile.pubkeyHex,
+        handle: profile.handle,
+        displayName: profile.name,
+      }).catch(() => null);
+    }
     try {
       await publishProfileKind0();
     } catch (e) {
@@ -6854,6 +7043,7 @@ function mountBrowserUi() {
           if (sj?.ok && sj.challenge_id && sj.publicKey?.rp?.id) {
             serverChallengeId = sj.challenge_id;
             serverRpId = String(sj.publicKey.rp.id);
+            saveJsonStorage("passkey_rp_id", serverRpId);
             createOpts = parseCreationOptionsCompat(sj.publicKey);
           }
         }
@@ -8282,6 +8472,8 @@ function mountBrowserUi() {
     if (typeof recentSignedEvents !== "undefined" && Array.isArray(recentSignedEvents)) recentSignedEvents.length = 0;
     if (typeof serverSearchCache !== "undefined" && serverSearchCache.clear) serverSearchCache.clear();
     if (typeof authorProfiles !== "undefined" && authorProfiles.clear) authorProfiles.clear();
+    if (relay?.requestedAuthorPosts?.clear) relay.requestedAuthorPosts.clear();
+    if (relay?.requestedAuthors?.clear) relay.requestedAuthors.clear();
     if (typeof seenEventIds !== "undefined" && seenEventIds.clear) seenEventIds.clear();
     if (typeof marmotDmRooms !== "undefined" && marmotDmRooms.clear) marmotDmRooms.clear();
     if (typeof pendingPostActions !== "undefined" && pendingPostActions.clear) pendingPostActions.clear();
@@ -8301,7 +8493,7 @@ function mountBrowserUi() {
     for (const k of [
       "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
       "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault", "passkey_mode",
-      "passkey_pub_spki_b64", "passkey_pub_alg",
+      "passkey_pub_spki_b64", "passkey_pub_alg", "passkey_rp_id",
       "guardian_npub", "guardian_enrolled", "vault_snapshot",
       "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07", "handled_welcomes",
       "private_follows_updated_at", "beta_opt_in", "local_sk_vault",
@@ -8318,7 +8510,16 @@ function mountBrowserUi() {
     inMemorySessionSealedAtMs = 0;
     inMemorySessionLastActiveMs = 0;
     activeReplyModalCtx = null;
+    lastLightboxTrigger = null;
     try { $("reply-composer-dialog")?.close?.(); } catch {}
+    for (const openDlg of document.querySelectorAll("dialog[open]")) {
+      try { openDlg.close(); } catch {}
+    }
+    try {
+      $("media-lightbox-img")?.removeAttribute?.("src");
+      $("media-lightbox-img")?.classList?.remove?.("is-zoomed");
+      if ($("media-lightbox-caption")) $("media-lightbox-caption").textContent = "";
+    } catch {}
     if (typeof closePostActionMenu === "function") closePostActionMenu(false);
     clearTabSession().catch(() => null);
     localStorage.removeItem(STORAGE_PREFIX + "has_duress_pin");
@@ -8776,7 +8977,7 @@ function mountBrowserUi() {
     for (const k of [
       "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
       "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault", "passkey_mode",
-      "passkey_pub_spki_b64", "passkey_pub_alg",
+      "passkey_pub_spki_b64", "passkey_pub_alg", "passkey_rp_id",
       "guardian_npub", "guardian_enrolled", "vault_snapshot", "local_sk_vault",
       "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07",
       "backup_words_confirmed", "has_duress_pin",
@@ -8798,7 +8999,16 @@ function mountBrowserUi() {
     inMemorySessionSealedAtMs = 0;
     inMemorySessionLastActiveMs = 0;
     activeReplyModalCtx = null;
+    lastLightboxTrigger = null;
     try { $("reply-composer-dialog")?.close?.(); } catch {}
+    for (const openDlg of document.querySelectorAll("dialog[open]")) {
+      try { openDlg.close(); } catch {}
+    }
+    try {
+      $("media-lightbox-img")?.removeAttribute?.("src");
+      $("media-lightbox-img")?.classList?.remove?.("is-zoomed");
+      if ($("media-lightbox-caption")) $("media-lightbox-caption").textContent = "";
+    } catch {}
     if (typeof closePostActionMenu === "function") closePostActionMenu(false);
     clearTabSession().catch(() => null);
     pendingRestoreSecretHex = "";
@@ -8843,6 +9053,8 @@ function mountBrowserUi() {
     if (Array.isArray(pendingWelcomes)) pendingWelcomes.length = 0;
     if (handledWelcomes?.clear) handledWelcomes.clear();
     if (typeof authorProfiles !== "undefined" && authorProfiles.clear) authorProfiles.clear();
+    if (relay?.requestedAuthorPosts?.clear) relay.requestedAuthorPosts.clear();
+    if (relay?.requestedAuthors?.clear) relay.requestedAuthors.clear();
     if (typeof serverSearchCache !== "undefined" && serverSearchCache.clear) serverSearchCache.clear();
     if (typeof seenEventIds !== "undefined" && seenEventIds.clear) seenEventIds.clear();
     if (typeof pendingPostActions !== "undefined" && pendingPostActions.clear) pendingPostActions.clear();
@@ -8930,7 +9142,7 @@ function mountBrowserUi() {
       const share = $("adv-share-handle");
       if (share) {
         const h = (profile.handle || "member").replace(/^@+/, "");
-        share.textContent = `${h}@siranetwork.org`;
+        share.textContent = `${h}@sionhub.com`;
       }
       $("advanced-dialog")?.showModal?.();
     });
@@ -8959,9 +9171,7 @@ function mountBrowserUi() {
     $("btn-signout-cancel")?.addEventListener("click", () => $("signout-dialog")?.close?.());
     $("btn-signout-backup-first")?.addEventListener("click", () => {
       $("signout-dialog")?.close?.();
-      clearDialogFeedback("vault-feedback");
-      refreshVaultStatusPills();
-      $("vault-dialog")?.showModal?.();
+      openSettingsDialog("security");
     });
     $("btn-signout-confirm")?.addEventListener("click", () => performLocalSignOut({ openSignIn: pendingSignOutOpenSignIn }));
     $("btn-close-store-picker")?.addEventListener("click", () => {
@@ -9350,6 +9560,7 @@ function mountBrowserUi() {
       }
 
       const serverRpId = String(startData.publicKey.rpId);
+      saveJsonStorage("passkey_rp_id", serverRpId);
       const baseOpts = parseRequestOptionsCompat(startData.publicKey);
       const prfSalt = deriveDeterministicPrfSalt(serverRpId);
       const optsWithPrf = { ...baseOpts, extensions: { ...(baseOpts.extensions || {}), prf: { eval: { first: prfSalt } } } };
@@ -9424,6 +9635,12 @@ function mountBrowserUi() {
         try {
           const payload = await decryptPrfVaultEnvelope(finishJson.wrapped_vault_b64, prfOut, serverRpId, finishJson.npub_hex);
           await applyRestoredPasskeyPayload(payload, finishJson.npub_hex, payload.pin, encoded.id, finishJson);
+          signalPasskeyUserDetails({
+            rpId: serverRpId,
+            pubkeyHex: finishJson.npub_hex,
+            handle: payload.handle || finishJson.handle || profile.handle,
+            displayName: payload.name || finishJson.display_name || profile.name,
+          }).catch(() => null);
           dlg.close?.();
           showToast("✓ Signed in with Passkey!");
           return;
@@ -10480,9 +10697,18 @@ function mountBrowserUi() {
   async function publishEncryptedUserList(listObj, deleted = false) {
     if (!isSignedIn()) return;
     try {
+      const safeHandles = {};
+      if (listObj.memberHandles && typeof listObj.memberHandles === "object") {
+        for (const [k, v] of Object.entries(listObj.memberHandles)) {
+          const pkLow = String(k || "").toLowerCase();
+          const hClean = sanitizeListMemberHandle(v);
+          if (isValidNostrEventId(pkLow) && hClean) safeHandles[pkLow] = hClean;
+        }
+      }
       const ct = encryptSelfJson({
         name: listObj.name,
         members: listObj.members.slice(0, MAX_MEMBERS_PER_LIST),
+        member_handles: safeHandles,
         deleted: Boolean(deleted),
       });
       const ev = await signWithGuardianOrLocal(30000, [["d", listObj.dTag]], ct);
@@ -10812,9 +11038,56 @@ function mountBrowserUi() {
   }
 
   function openMutedWordsDialog() {
-    renderMutedWordsDialog();
-    const dlg = $("muted-words-dialog");
-    if (dlg && typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+    openSettingsDialog("moderation");
+  }
+
+  let lastLightboxTrigger = null;
+  function openMediaLightbox(src, alt = "", triggerEl = null) {
+    const origin = typeof location !== "undefined" ? location.origin : "https://sionhub.com";
+    const safeSrc = isSafeLightboxImageSrc(src, origin);
+    if (!safeSrc) return false;
+    const dlg = $("media-lightbox");
+    const imgEl = $("media-lightbox-img");
+    const capEl = $("media-lightbox-caption");
+    if (!dlg || !imgEl) return false;
+    const safeAlt = String(alt || "").trim().slice(0, 280);
+    imgEl.classList.remove("is-zoomed");
+    imgEl.src = safeSrc;
+    imgEl.alt = safeAlt || "Attached image";
+    if (capEl) capEl.textContent = safeAlt;
+    lastLightboxTrigger = triggerEl || null;
+    if (!dlg.open && typeof dlg.showModal === "function") dlg.showModal();
+    return true;
+  }
+
+  {
+    const lbDlg = $("media-lightbox");
+    const lbImg = $("media-lightbox-img");
+    const lbStage = $("media-lightbox-stage");
+    const lbClose = $("media-lightbox-close");
+    lbClose?.addEventListener("click", () => lbDlg?.close?.());
+    lbImg?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      lbImg.classList.toggle("is-zoomed");
+    });
+    lbStage?.addEventListener("click", (e) => {
+      if (e.target === lbStage) lbDlg?.close?.();
+    });
+    lbDlg?.addEventListener("click", (e) => {
+      if (e.target === lbDlg) lbDlg.close?.();
+    });
+    lbDlg?.addEventListener("close", () => {
+      if (lbImg) {
+        lbImg.removeAttribute("src");
+        lbImg.classList.remove("is-zoomed");
+      }
+      if ($("media-lightbox-caption")) $("media-lightbox-caption").textContent = "";
+      const ret = lastLightboxTrigger;
+      lastLightboxTrigger = null;
+      if (ret && $("app-shell") && !$("app-shell").hidden) {
+        try { ret.focus?.(); } catch {}
+      }
+    });
   }
 
   function openDeletePostDialog(postId) {
@@ -10834,6 +11107,10 @@ function mountBrowserUi() {
   function renderProfileView() {
     const pk = profileTargetPubkey || String(profile.pubkeyHex || "").toLowerCase();
     const isMe = Boolean(profile.pubkeyHex && pk === profile.pubkeyHex.toLowerCase());
+    if (isValidNostrEventId(pk)) {
+      relay.requestAuthorPosts(pk);
+      relay.requestAuthorProfile(pk);
+    }
     const meta = isMe
       ? { name: profile.name || "Member", handle: profile.handle || "@neighbor" }
       : (authorProfiles.get(pk) || { name: `Member ${pk.slice(0, 6)}`, handle: `@${pk.slice(0, 8)}` });
@@ -10930,8 +11207,18 @@ function mountBrowserUi() {
           addForm.append(inp, addBtn);
           addForm.addEventListener("submit", async (e) => {
             e.preventDefault();
-            const pk2 = await resolveRecipientPubkeyHex(inp.value.trim());
+            const rawInput = inp.value.trim();
+            const pk2 = await resolveRecipientPubkeyHex(rawInput);
             if (!pk2) { showToast("Enter a valid @handle or 64-hex ID"); return; }
+            const enteredHandle = /^[0-9a-fA-F]{64}$/.test(rawInput) ? "" : sanitizeListMemberHandle(rawInput);
+            list.memberHandles = (list.memberHandles && typeof list.memberHandles === "object") ? list.memberHandles : {};
+            if (enteredHandle) {
+              list.memberHandles[pk2] = enteredHandle;
+              if (!authorProfiles.has(pk2)) {
+                setBoundedAuthorProfile(pk2, { name: enteredHandle.slice(1), handle: enteredHandle, createdAt: 0 });
+              }
+            }
+            relay.requestAuthorProfile(pk2);
             if (!list.members.includes(pk2) && list.members.length < MAX_MEMBERS_PER_LIST) {
               list.members.push(pk2);
               list.updatedAt = nowSec();
@@ -10944,13 +11231,20 @@ function mountBrowserUi() {
           const chipWrap = document.createElement("div");
           chipWrap.className = "chip-wrap";
           for (const mPk of list.members || []) {
-            const mName = authorProfiles.get(mPk)?.name || mPk.slice(0, 10);
+            const ap = authorProfiles.get(mPk);
+            const cachedHandle = sanitizeListMemberHandle(list.memberHandles?.[mPk] || "");
+            const selfHandle = (profile.pubkeyHex && mPk === profile.pubkeyHex.toLowerCase()) ? sanitizeListMemberHandle(profile.handle || "") : "";
+            const mLabel = ap?.handle || cachedHandle || selfHandle || ap?.name || `${mPk.slice(0, 10)}…`;
+            if (!ap && !cachedHandle && !selfHandle && isValidNostrEventId(mPk)) {
+              relay.requestAuthorProfile(mPk);
+            }
             const chip = document.createElement("button");
             chip.type = "button";
             chip.className = "trend-chip";
-            chip.textContent = `${mName} ×`;
+            chip.textContent = `${mLabel} ×`;
             chip.addEventListener("click", async () => {
               list.members = list.members.filter((x) => x !== mPk);
+              if (list.memberHandles && list.memberHandles[mPk]) delete list.memberHandles[mPk];
               list.updatedAt = nowSec();
               saveJsonStorage("user_lists", Object.fromEntries(userLists));
               renderProfileView();
@@ -11078,15 +11372,7 @@ function mountBrowserUi() {
   });
 
   // Wire Bluesky post-feature buttons & dialogs
-  $("btn-menu-muted-words")?.addEventListener("click", () => {
-    try { $("header-menu-popover")?.hidePopover?.(); } catch {}
-    openMutedWordsDialog();
-  });
-  $("btn-open-muted-from-acct")?.addEventListener("click", () => {
-    $("vault-dialog")?.close?.();
-    openMutedWordsDialog();
-  });
-  $("btn-profile-edit")?.addEventListener("click", () => $("vault-dialog")?.showModal?.());
+  $("btn-profile-edit")?.addEventListener("click", () => openSettingsDialog("account"));
   $("btn-profile-back")?.addEventListener("click", () => switchView("feed"));
   for (const btn of document.querySelectorAll("[data-profile-tab]")) {
     btn.addEventListener("click", () => {
@@ -11194,7 +11480,6 @@ function mountBrowserUi() {
     }
   });
 
-  $("btn-close-muted-words")?.addEventListener("click", () => $("muted-words-dialog")?.close?.());
   $("form-add-muted-word")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const word = normalizeMuteWord($("input-muted-word")?.value || "");

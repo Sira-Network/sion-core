@@ -6,9 +6,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -26,6 +29,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Create
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
@@ -46,6 +50,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -54,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,12 +70,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import org.nostrcivic.mobile.generated.HorizonShapeTokens
 import org.nostrcivic.mobile.security.MediaAttachment
 import org.nostrcivic.mobile.security.MediaImetaParser
@@ -1087,6 +1097,7 @@ private fun MediaAttachmentCard(
                     }
                 }
                 val bmp = imgBitmap
+                var showLightbox by remember(att.url) { mutableStateOf(false) }
                 if (bmp != null) {
                     Image(
                         bitmap = bmp,
@@ -1096,8 +1107,94 @@ private fun MediaAttachmentCard(
                             .fillMaxWidth()
                             .heightIn(max = 320.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable { onOpenVerifiedMediaUrl(att.url) }
+                            .clickable { showLightbox = true }
                     )
+                    if (showLightbox) {
+                        Dialog(
+                            onDismissRequest = { showLightbox = false },
+                            properties = DialogProperties(usePlatformDefaultWidth = false)
+                        ) {
+                            var scale by remember { mutableFloatStateOf(1f) }
+                            var offsetX by remember { mutableFloatStateOf(0f) }
+                            var offsetY by remember { mutableFloatStateOf(0f) }
+                            BoxWithConstraints(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.96f))
+                            ) {
+                                val vw = constraints.maxWidth.toFloat()
+                                val vh = constraints.maxHeight.toFloat()
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = att.alt.ifBlank { att.filename },
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(Unit) {
+                                            detectTapGestures(
+                                                onDoubleTap = {
+                                                    if (scale > 1.05f) {
+                                                        scale = 1f
+                                                        offsetX = 0f
+                                                        offsetY = 0f
+                                                    } else {
+                                                        scale = 2.5f
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        .pointerInput(vw, vh) {
+                                            detectTransformGestures { _, pan, zoom, _ ->
+                                                val next = org.nostrcivic.mobile.state.clampLightboxTransform(
+                                                    scale = scale * zoom,
+                                                    offsetX = offsetX + pan.x,
+                                                    offsetY = offsetY + pan.y,
+                                                    viewportWidth = vw,
+                                                    viewportHeight = vh
+                                                )
+                                                scale = next.scale
+                                                offsetX = next.offsetX
+                                                offsetY = next.offsetY
+                                            }
+                                        }
+                                        .graphicsLayer(
+                                            scaleX = scale,
+                                            scaleY = scale,
+                                            translationX = offsetX,
+                                            translationY = offsetY
+                                        )
+                                )
+                                IconButton(
+                                    onClick = { showLightbox = false },
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(12.dp)
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Close image preview",
+                                        tint = Color.White
+                                    )
+                                }
+                                if (att.alt.isNotBlank()) {
+                                    Text(
+                                        text = att.alt.take(280),
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .padding(16.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color.Black.copy(alpha = 0.72f))
+                                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else {
                     Text(
                         if (failed) "Image unavailable (${att.filename})" else "Loading image…",

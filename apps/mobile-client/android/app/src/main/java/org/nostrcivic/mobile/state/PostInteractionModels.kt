@@ -183,8 +183,43 @@ data class UserPeopleList(
     val dTag: String,
     val name: String,
     val members: List<String> = emptyList(),
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val memberHandles: Map<String, String> = emptyMap()
 )
+
+fun sanitizeListMemberHandle(raw: String): String? {
+    val local = raw.trim().trimStart('@').substringBefore('@')
+        .lowercase()
+        .filter { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '_' || it == '-' }
+        .take(64)
+    return if (local.isNotEmpty() && Regex("^[a-z0-9._-]{1,64}$").matches(local)) "@$local" else null
+}
+
+data class LightboxTransform(
+    val scale: Float,
+    val offsetX: Float,
+    val offsetY: Float
+)
+
+fun clampLightboxTransform(
+    scale: Float,
+    offsetX: Float,
+    offsetY: Float,
+    viewportWidth: Float,
+    viewportHeight: Float
+): LightboxTransform {
+    val clampedScale = scale.coerceIn(1f, 4f)
+    if (clampedScale <= 1.01f || viewportWidth <= 0f || viewportHeight <= 0f) {
+        return LightboxTransform(clampedScale, 0f, 0f)
+    }
+    val maxX = viewportWidth * (clampedScale - 1f) / 2f
+    val maxY = viewportHeight * (clampedScale - 1f) / 2f
+    return LightboxTransform(
+        scale = clampedScale,
+        offsetX = offsetX.coerceIn(-maxX, maxX),
+        offsetY = offsetY.coerceIn(-maxY, maxY)
+    )
+}
 
 data class PostTranslationState(
     val text: String,

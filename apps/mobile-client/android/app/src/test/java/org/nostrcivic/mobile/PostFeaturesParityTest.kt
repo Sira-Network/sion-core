@@ -279,4 +279,22 @@ class PostFeaturesParityTest {
             )
         )
     }
+
+    @Test
+    fun listHandleSanitizationAndLightboxBounds() {
+        assertEquals("@siranetwork", org.nostrcivic.mobile.state.sanitizeListMemberHandle("@SiraNetwork"))
+        assertEquals("@alice", org.nostrcivic.mobile.state.sanitizeListMemberHandle("alice@sionhub.com"))
+        assertEquals("@imgonerroralert1", org.nostrcivic.mobile.state.sanitizeListMemberHandle("<img onerror=alert(1)>"))
+        assertNull(org.nostrcivic.mobile.state.sanitizeListMemberHandle("!!!"))
+
+        val unzoomed = org.nostrcivic.mobile.state.clampLightboxTransform(0.5f, 200f, -200f, 1000f, 2000f)
+        assertEquals(1f, unzoomed.scale)
+        assertEquals(0f, unzoomed.offsetX)
+        assertEquals(0f, unzoomed.offsetY)
+
+        val zoomed = org.nostrcivic.mobile.state.clampLightboxTransform(6f, 9999f, -9999f, 1000f, 2000f)
+        assertEquals(4f, zoomed.scale)
+        assertEquals(1500f, zoomed.offsetX)
+        assertEquals(-3000f, zoomed.offsetY)
+    }
 }

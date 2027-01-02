@@ -52,6 +52,7 @@ fun ProfileScreen(
     onSetTab: (String) -> Unit,
     onFollow: (String) -> Unit,
     onSaveList: (String, List<String>, String?) -> Unit,
+    onAddListMember: (String, String) -> Unit = { _, _ -> },
     onDeleteList: (String) -> Unit,
     onToggleBookmark: (String) -> Unit,
     onTogglePin: (String) -> Unit,
@@ -75,7 +76,7 @@ fun ProfileScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             TextButton(onClick = onBack) { Text("← Back", color = hc.accent) }
-            Text(if (isMe) "My Profile" else displayName, style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
+            Text(if (isMe) "Profile" else displayName, style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
         }
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -195,23 +196,28 @@ fun ProfileScreen(
                                     value = memberInput,
                                     onValueChange = { memberInput = it },
                                     modifier = Modifier.weight(1f),
-                                    placeholder = { Text("Add 64-hex member ID") },
+                                    placeholder = { Text("Add @handle or 64-hex ID") },
                                     singleLine = true
                                 )
                                 OutlinedButton(onClick = {
-                                    val pk = memberInput.trim().lowercase()
-                                    if (isHex64(pk)) {
-                                        onSaveList(list.name, list.members + pk, list.dTag)
+                                    val raw = memberInput.trim()
+                                    if (raw.isNotEmpty()) {
+                                        onAddListMember(list.dTag, raw)
                                         memberInput = ""
                                     }
                                 }) { Text("Add") }
                             }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 list.members.forEach { pk ->
+                                    val postHandle = state.posts.firstOrNull { it.authorPubkey.equals(pk, ignoreCase = true) }?.authorHandle
+                                    val label = list.memberHandles[pk]
+                                        ?: postHandle?.takeIf { it.isNotBlank() }
+                                        ?: if (myPubkeyHex.isNotBlank() && pk.equals(myPubkeyHex, ignoreCase = true)) state.handle else null
+                                        ?: "${pk.take(8)}…"
                                     OutlinedButton(onClick = {
                                         onSaveList(list.name, list.members.filterNot { it == pk }, list.dTag)
                                     }) {
-                                        Text("${pk.take(8)}… ×", style = MaterialTheme.typography.bodySmall)
+                                        Text("$label ×", style = MaterialTheme.typography.bodySmall)
                                     }
                                 }
                             }
