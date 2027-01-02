@@ -36,6 +36,9 @@ pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
 /// Maximum backward drift (`30 days`) allowed for offline LoRa / BLE store-and-forward mules.
 pub const MAX_OFFLINE_MESH_BACKDATE_SECS: i64 = 30 * 86_400;
 
+/// Maximum backward drift (`3 years`, matching `strfry.conf`) for verified `SION_PUBLISHER_PUBKEYS`.
+pub const MAX_AUTHORIZED_PUBLISHER_BACKDATE_SECS: i64 = 1_095 * 86_400;
+
 /// Input JSONL line emitted by `strfry` to the `writePolicy` plugin's `stdin`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct StrfryPluginInput {
@@ -107,6 +110,8 @@ pub struct CivicStrfryPolicyEngine {
     authorized_officer_pubkeys: HashSet<String>,
     /// Allowlist of authorized moderation policy x-only pubkeys (`MODERATION_POLICY_PUBKEYS`).
     authorized_mod_pubkeys: HashSet<String>,
+    /// Allowlist of authorized archival publisher x-only pubkeys (`SION_PUBLISHER_PUBKEYS`).
+    authorized_publisher_pubkeys: HashSet<String>,
     /// M-of-N threshold for `kind:3883` (`MODERATION_POLICY_THRESHOLD`, clamped `>= 2`).
     mod_quorum: usize,
     /// In-memory `kind:3883` nonce & monotonic timestamp fallback when `db` is `None`.
@@ -121,6 +126,7 @@ impl CivicStrfryPolicyEngine {
         let mut s = Self::default();
         s.load_officer_keys_from_env();
         s.load_moderation_policy_from_env();
+        s.load_authorized_publishers_from_env();
         s.load_ward_merkle_roots_from_env();
         s.load_dept_key_registry_from_env();
         s
@@ -136,6 +142,7 @@ impl CivicStrfryPolicyEngine {
         };
         s.load_officer_keys_from_env();
         s.load_moderation_policy_from_env();
+        s.load_authorized_publishers_from_env();
         s.load_ward_merkle_roots_from_env();
         s.load_dept_key_registry_from_env();
         Ok(s)
@@ -418,6 +425,33 @@ impl CivicStrfryPolicyEngine {
         self.authorized_mod_pubkeys = parsed_keys;
     }
 
+    pub fn set_authorized_publisher_pubkeys(&mut self, pubkeys: HashSet<String>) {
+        self.authorized_publisher_pubkeys = pubkeys
+            .into_iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| is_hex_len(k, 64))
+            .collect();
+    }
+
+    fn load_authorized_publishers_from_env(&mut self) {
+        let mut parsed = HashSet::new();
+        if let Ok(raw) = std::env::var("SION_PUBLISHER_PUBKEYS") {
+            for part in raw.split(',') {
+                let k = part.trim().to_ascii_lowercase();
+                if k.is_empty() {
+                    continue;
+                }
+                if !is_hex_len(&k, 64) {
+                    // Fail closed on ANY malformed entry
+                    self.authorized_publisher_pubkeys.clear();
+                    return;
+                }
+                parsed.insert(k);
+            }
+        }
+        self.authorized_publisher_pubkeys = parsed;
+    }
+
     fn is_protected_event(&self, event_id: &str) -> Result<bool, String> {
         if self.protected_event_ids.contains(event_id) {
             return Ok(true);
@@ -558,10 +592,22 @@ impl CivicStrfryPolicyEngine {
                 "event timestamp too far in the future (>300s)",
             );
         }
-        if ev.created_at < req.received_at - MAX_OFFLINE_MESH_BACKDATE_SECS {
+        let max_backdate = if self
+            .authorized_publisher_pubkeys
+            .contains(&ev.pubkey.to_ascii_lowercase())
+        {
+            MAX_AUTHORIZED_PUBLISHER_BACKDATE_SECS
+        } else {
+            MAX_OFFLINE_MESH_BACKDATE_SECS
+        };
+        if ev.created_at < req.received_at - max_backdate {
             return StrfryPluginOutput::reject(
                 ev.id.clone(),
-                "event backdated beyond 30-day offline LoRa/BLE store-and-forward window",
+                if max_backdate == MAX_AUTHORIZED_PUBLISHER_BACKDATE_SECS {
+                    "event backdated beyond 3-year authorized publisher archive window"
+                } else {
+                    "event backdated beyond 30-day offline LoRa/BLE store-and-forward window"
+                },
             );
         }
 
@@ -1294,4 +1340,58 @@ fn is_india_geohash_prefix(g: &str) -> bool {
     ]
     .iter()
     .any(|p| low.starts_with(p))
+}
+
+#[cfg(test)]
+mod publisher_backdate_tests {
+    use super::*;
+    use civic_ffi_core::nostr_event::sign_ephemeral_nip01_event;
+    use k256::schnorr::SigningKey;
+
+    #[test]
+    fn authorized_publisher_backdate_cap_allows_180d_rejects_over_3y_and_untrusted_45d() {
+        let now = 1_798_883_227_i64;
+        let sk_pub = SigningKey::from_slice(&[0x31_u8; 32]).unwrap();
+        let pk_pub = hex::encode(sk_pub.verifying_key().to_bytes());
+        let sk_untrusted = SigningKey::from_slice(&[0x32_u8; 32]).unwrap();
+
+        let mut engine = CivicStrfryPolicyEngine::default();
+        engine.set_authorized_publisher_pubkeys([pk_pub].into_iter().collect());
+
+        // Untrusted pubkey backdated 45 days -> REJECTED
+        let ev_u = sign_ephemeral_nip01_event(&sk_untrusted, now - 45 * 86_400, 1, vec![], "old".into()).unwrap();
+        let res_u = engine.evaluate_request(&StrfryPluginInput {
+            msg_type: "new".into(),
+            event: ev_u,
+            received_at: now,
+            source_type: "IP4".into(),
+            source_info: "127.0.0.1".into(),
+            authed: None,
+        });
+        assert_eq!(res_u.action, "reject");
+
+        // Authorized publisher backdated 180 days -> ACCEPTED
+        let ev_a = sign_ephemeral_nip01_event(&sk_pub, now - 180 * 86_400, 1, vec![], "2026 gazette".into()).unwrap();
+        let res_a = engine.evaluate_request(&StrfryPluginInput {
+            msg_type: "new".into(),
+            event: ev_a,
+            received_at: now,
+            source_type: "IP4".into(),
+            source_info: "127.0.0.1".into(),
+            authed: None,
+        });
+        assert_eq!(res_a.action, "accept", "msg: {}", res_a.msg);
+
+        // Authorized publisher backdated > 3 years -> REJECTED
+        let ev_old = sign_ephemeral_nip01_event(&sk_pub, now - 1_100 * 86_400, 1, vec![], "too old".into()).unwrap();
+        let res_old = engine.evaluate_request(&StrfryPluginInput {
+            msg_type: "new".into(),
+            event: ev_old,
+            received_at: now,
+            source_type: "IP4".into(),
+            source_info: "127.0.0.1".into(),
+            authed: None,
+        });
+        assert_eq!(res_old.action, "reject");
+    }
 }
