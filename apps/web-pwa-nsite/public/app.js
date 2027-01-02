@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=45";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=45";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=46";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=46";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   SAFE_BLOSSOM_MIMES,
@@ -162,6 +162,231 @@ export function buildPasskeyGetOptions({ challenge, hostname, mode = "webauthn_i
     opts.allowCredentials = [];
   }
   return opts;
+}
+
+export function bytesToBase64Url(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let bin = "";
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function base64UrlToBytes(str) {
+  const raw = String(str || "");
+  if (!raw || /\s/.test(raw) || !/^[A-Za-z0-9\-_]+$/.test(raw) || raw.length % 4 === 1) {
+    throw new Error("Invalid base64url string");
+  }
+  const norm = raw.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+  const bin = atob(norm + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToStdBase64(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let bin = "";
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin);
+}
+
+function stdBase64ToBytes(str) {
+  const bin = atob(String(str || ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function parseCreationOptionsCompat(pkJson) {
+  if (typeof PublicKeyCredential !== "undefined" && typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function") {
+    return PublicKeyCredential.parseCreationOptionsFromJSON(pkJson);
+  }
+  const out = { ...pkJson };
+  out.challenge = base64UrlToBytes(pkJson.challenge);
+  if (pkJson.user) {
+    out.user = { ...pkJson.user, id: base64UrlToBytes(pkJson.user.id) };
+  }
+  if (Array.isArray(pkJson.excludeCredentials)) {
+    out.excludeCredentials = pkJson.excludeCredentials.map((c) => ({
+      ...c,
+      id: base64UrlToBytes(c.id),
+    }));
+  }
+  return out;
+}
+
+export function parseRequestOptionsCompat(pkJson) {
+  if (typeof PublicKeyCredential !== "undefined" && typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function") {
+    return PublicKeyCredential.parseRequestOptionsFromJSON(pkJson);
+  }
+  const out = { ...pkJson };
+  out.challenge = base64UrlToBytes(pkJson.challenge);
+  if (Array.isArray(pkJson.allowCredentials)) {
+    out.allowCredentials = pkJson.allowCredentials.map((c) => ({
+      ...c,
+      id: base64UrlToBytes(c.id),
+    }));
+  }
+  return out;
+}
+
+export function serializeCredentialCompat(cred) {
+  if (cred && typeof cred.toJSON === "function") {
+    return cred.toJSON();
+  }
+  const rawId = normalizeBufferSource(cred?.rawId);
+  if (!rawId) throw new Error("Missing credential rawId");
+  const resp = cred.response || {};
+  const outResp = {
+    clientDataJSON: bytesToBase64Url(normalizeBufferSource(resp.clientDataJSON)),
+  };
+  if (resp.attestationObject) {
+    outResp.attestationObject = bytesToBase64Url(normalizeBufferSource(resp.attestationObject));
+  }
+  if (resp.authenticatorData) {
+    outResp.authenticatorData = bytesToBase64Url(normalizeBufferSource(resp.authenticatorData));
+  }
+  if (resp.signature) {
+    outResp.signature = bytesToBase64Url(normalizeBufferSource(resp.signature));
+  }
+  if (resp.userHandle) {
+    const uh = normalizeBufferSource(resp.userHandle);
+    if (uh && uh.byteLength > 0) outResp.userHandle = bytesToBase64Url(uh);
+  }
+  return {
+    id: cred.id || bytesToBase64Url(rawId),
+    rawId: bytesToBase64Url(rawId),
+    type: cred.type || "public-key",
+    response: outResp,
+    clientExtensionResults: cred.getClientExtensionResults?.() || {},
+  };
+}
+
+export function deriveDeterministicPrfSalt(rpId) {
+  const cleanRp = String(rpId || "").trim().toLowerCase();
+  return sha256Bytes(new TextEncoder().encode(`SION-PASSKEY-PRF-SALT-V1|${cleanRp}`));
+}
+
+const PIN_VAULT_PBKDF2_ITERS = 210000;
+
+async function derivePinVaultAesKey(pin, saltBytes) {
+  const pinBytes = new TextEncoder().encode(String(pin || ""));
+  const baseKey = await crypto.subtle.importKey("raw", pinBytes, "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: saltBytes, iterations: PIN_VAULT_PBKDF2_ITERS, hash: "SHA-256" },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+export async function encryptPinVaultEnvelope(payloadObj, pin, rpId, npubHex) {
+  const cleanPin = String(pin || "").trim();
+  const cleanRp = String(rpId || "").trim().toLowerCase();
+  const cleanNpub = String(npubHex || "").trim().toLowerCase();
+  if (cleanPin.length < 4 || !cleanRp || !/^[0-9a-f]{64}$/.test(cleanNpub)) {
+    throw new Error("Invalid PIN vault envelope parameters");
+  }
+  const salt = new Uint8Array(16);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(salt);
+  crypto.getRandomValues(iv);
+  const key = await derivePinVaultAesKey(cleanPin, salt);
+  const aad = new TextEncoder().encode(`SION-PASSKEY-PINVAULT-V1|${cleanRp}|${cleanNpub}`);
+  const pt = new TextEncoder().encode(JSON.stringify(payloadObj));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key, pt));
+  const envJson = JSON.stringify({
+    v: 1,
+    mode: "pin_vault",
+    salt_b64: bytesToStdBase64(salt),
+    iv_b64: bytesToStdBase64(iv),
+    ct_b64: bytesToStdBase64(ct),
+  });
+  return bytesToStdBase64(new TextEncoder().encode(envJson));
+}
+
+export async function decryptPinVaultEnvelope(wrappedB64, pin, rpId, npubHex) {
+  const cleanPin = String(pin || "").trim();
+  const cleanRp = String(rpId || "").trim().toLowerCase();
+  const cleanNpub = String(npubHex || "").trim().toLowerCase();
+  const env = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(stdBase64ToBytes(wrappedB64)));
+  if (!env || env.v !== 1 || env.mode !== "pin_vault") {
+    throw new Error("Unsupported vault envelope");
+  }
+  const salt = stdBase64ToBytes(env.salt_b64);
+  const iv = stdBase64ToBytes(env.iv_b64);
+  const ct = stdBase64ToBytes(env.ct_b64);
+  const key = await derivePinVaultAesKey(cleanPin, salt);
+  const aad = new TextEncoder().encode(`SION-PASSKEY-PINVAULT-V1|${cleanRp}|${cleanNpub}`);
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, ct);
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pt));
+}
+
+async function derivePrfEnvelopeAesKey(prfBuf, saltBytes) {
+  const prfRaw = normalizeBufferSource(prfBuf);
+  if (!prfRaw || prfRaw.byteLength < 32) {
+    throw new Error("Invalid PRF output");
+  }
+  const prfBytes = new Uint8Array(prfRaw);
+  try {
+    if (prfBytes.every((b) => b === 0)) {
+      throw new Error("Invalid zero PRF output");
+    }
+    const baseKey = await crypto.subtle.importKey("raw", prfBytes, "HKDF", false, ["deriveKey"]);
+    return await crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: saltBytes,
+        info: new TextEncoder().encode("SION-PASSKEY-PRF-SYNC-V1"),
+      },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  } finally {
+    prfBytes.fill(0);
+  }
+}
+
+export async function encryptPrfVaultEnvelope(payloadObj, prfBuf, rpId, npubHex) {
+  const cleanRp = String(rpId || "").trim().toLowerCase();
+  const cleanNpub = String(npubHex || "").trim().toLowerCase();
+  const salt = new Uint8Array(32);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(salt);
+  crypto.getRandomValues(iv);
+  const key = await derivePrfEnvelopeAesKey(prfBuf, salt);
+  const aad = new TextEncoder().encode(`SION-PASSKEY-PRF-V1|${cleanRp}|${cleanNpub}`);
+  const pt = new TextEncoder().encode(JSON.stringify(payloadObj));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, key, pt));
+  const envJson = JSON.stringify({
+    v: 1,
+    mode: "prf",
+    salt_b64: bytesToStdBase64(salt),
+    iv_b64: bytesToStdBase64(iv),
+    ct_b64: bytesToStdBase64(ct),
+  });
+  return bytesToStdBase64(new TextEncoder().encode(envJson));
+}
+
+export async function decryptPrfVaultEnvelope(wrappedB64, prfBuf, rpId, npubHex) {
+  const cleanRp = String(rpId || "").trim().toLowerCase();
+  const cleanNpub = String(npubHex || "").trim().toLowerCase();
+  const env = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(stdBase64ToBytes(wrappedB64)));
+  if (!env || env.v !== 1 || env.mode !== "prf") {
+    throw new Error("Unsupported PRF vault envelope");
+  }
+  const salt = stdBase64ToBytes(env.salt_b64);
+  const iv = stdBase64ToBytes(env.iv_b64);
+  const ct = stdBase64ToBytes(env.ct_b64);
+  const key = await derivePrfEnvelopeAesKey(prfBuf, salt);
+  const aad = new TextEncoder().encode(`SION-PASSKEY-PRF-V1|${cleanRp}|${cleanNpub}`);
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, ct);
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pt));
 }
 
 const MAX_WEBP_BUDGET_BYTES = 22 * 1024;
@@ -5801,8 +6026,6 @@ function mountBrowserUi() {
   }
 
   async function enrollWebBiometric(pinForWrap) {
-    // Validate everything SYNCHRONOUSLY before calling navigator.credentials.create()
-    // so Chrome Mobile's transient user-activation gesture never expires!
     if (!engine) {
       showToast("Privacy engine still loading — try again in a second.");
       return { ok: false, reason: "engine_loading" };
@@ -5821,22 +6044,59 @@ function mountBrowserUi() {
       showToast("Save your Account PIN first before turning on Fingerprint Unlock.");
       return { ok: false, reason: "no_vault" };
     }
-    const challenge = new Uint8Array(32);
-    crypto.getRandomValues(challenge);
-    const userId = new Uint8Array(16);
-    crypto.getRandomValues(userId);
-    const prfSalt = new Uint8Array(32);
-    crypto.getRandomValues(prfSalt);
-    // Discoverable passkey without authenticatorAttachment so 1Password, Bitwarden,
-    // Google Password Manager, and built-in biometrics ALL appear in the chooser!
-    const optsWithPrf = buildPasskeyCreateOptions({
-      challenge, userId, handle: profile.handle, displayName: profile.name,
-      hostname: location.hostname, prfSalt, includePrf: true,
-    });
-    const optsNoPrf = buildPasskeyCreateOptions({
-      challenge, userId, handle: profile.handle, displayName: profile.name,
-      hostname: location.hostname, prfSalt, includePrf: false,
-    });
+    const activeSk = pendingRestoreSecretHex || profile.secretKeyHex || "";
+    const activeNpub = activeSk ? getPublicKeyHex(activeSk) : String(profile.pubkeyHex || "").toLowerCase();
+    let serverChallengeId = "";
+    let serverRpId = location.hostname;
+    let createOpts = null;
+
+    if (activeSk && /^[0-9a-f]{64}$/.test(activeNpub)) {
+      try {
+        const tsStart = Math.floor(Date.now() / 1000);
+        const startMsg = sha256Bytes(new TextEncoder().encode(`SION-PASSKEY-REG-START-V1|${activeNpub}|${tsStart}`));
+        const startSig = signBip340SchnorrHex(startMsg, activeSk);
+        const sResp = await fetch("/api/guardian/auth/passkey/register/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            npub_hex: activeNpub,
+            handle: profile.handle || "",
+            display_name: profile.name || "",
+            timestamp_utc: tsStart,
+            pop_sig_hex: startSig,
+          }),
+        });
+        if (sResp.ok) {
+          const sj = await sResp.json();
+          if (sj?.ok && sj.challenge_id && sj.publicKey?.rp?.id) {
+            serverChallengeId = sj.challenge_id;
+            serverRpId = String(sj.publicKey.rp.id);
+            createOpts = parseCreationOptionsCompat(sj.publicKey);
+          }
+        }
+      } catch {}
+    }
+
+    const prfSalt = deriveDeterministicPrfSalt(serverRpId);
+    let optsWithPrf;
+    let optsNoPrf;
+    if (createOpts) {
+      optsNoPrf = createOpts;
+      optsWithPrf = { ...createOpts, extensions: { ...(createOpts.extensions || {}), prf: { eval: { first: prfSalt } } } };
+    } else {
+      const challenge = new Uint8Array(32);
+      crypto.getRandomValues(challenge);
+      const userId = new Uint8Array(16);
+      crypto.getRandomValues(userId);
+      optsWithPrf = buildPasskeyCreateOptions({
+        challenge, userId, handle: profile.handle, displayName: profile.name,
+        hostname: serverRpId, prfSalt, includePrf: true,
+      });
+      optsNoPrf = buildPasskeyCreateOptions({
+        challenge, userId, handle: profile.handle, displayName: profile.name,
+        hostname: serverRpId, prfSalt, includePrf: false,
+      });
+    }
 
     try {
       let cred = null;
@@ -5859,30 +6119,84 @@ function mountBrowserUi() {
       const prfRes = triedWithoutPrf ? null : cred.getClientExtensionResults?.()?.prf?.results?.first;
       const iv = new Uint8Array(12);
       crypto.getRandomValues(iv);
-      const secretPayload = new TextEncoder().encode(JSON.stringify({ snapshot_json: snapJson, pin: cleanPin }));
+      const localSecretPayload = new TextEncoder().encode(JSON.stringify({ snapshot_json: snapJson, pin: cleanPin }));
       let mode = "prf";
       let aesKey = null;
       if (prfRes) {
         aesKey = await derivePrfKey(prfRes);
       }
       if (!aesKey) {
-        // Fallback for browsers or password managers (e.g. 1Password/Edge) without raw PRF BufferSource:
-        // non-extractable AES-256-GCM key stored in IndexedDB, gated by real WebAuthn UV assertion.
         mode = "webauthn_idb";
         aesKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
         await saveNonExtractableBioKey(aesKey);
       }
-      const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, secretPayload);
+      const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, localSecretPayload);
       saveJsonStorage("passkey_cred_id", bytesToBase64(credIdBytes));
       saveJsonStorage("passkey_prf_salt", bytesToBase64(prfSalt));
       saveJsonStorage("passkey_mode", mode);
       saveJsonStorage("passkey_wrapped_vault", { iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(ct)) });
       saveJsonStorage("backup_words_confirmed", true);
+
+      let synced = false;
+      const validPrf = Boolean(mode === "prf" && aesKey && prfRes);
+      if (serverChallengeId && activeSk && /^[0-9a-f]{64}$/.test(activeNpub)) {
+        const encoded = serializeCredentialCompat(cred);
+        const vaultMode = validPrf ? "prf" : "pin_vault";
+        const syncPayload = {
+          snapshot_json: snapJson,
+          secret_key_hex: activeSk,
+          handle: profile.handle || "",
+          name: profile.name || "",
+          guardian_npub: loadJsonStorage("guardian_npub", ""),
+          ...(vaultMode === "prf" ? { pin: cleanPin } : {}),
+        };
+        try {
+          const wrappedB64 = vaultMode === "prf"
+            ? await encryptPrfVaultEnvelope(syncPayload, prfRes, serverRpId, activeNpub)
+            : await encryptPinVaultEnvelope(syncPayload, cleanPin, serverRpId, activeNpub);
+          const vaultShaHex = await sha256Hex(wrappedB64);
+          const tsFin = Math.floor(Date.now() / 1000);
+          const finMsg = sha256Bytes(
+            new TextEncoder().encode(`SION-PASSKEY-REG-FINISH-V1|${activeNpub}|${serverChallengeId}|${vaultShaHex}|${tsFin}`)
+          );
+          const finSig = signBip340SchnorrHex(finMsg, activeSk);
+          const fResp = await fetch("/api/guardian/auth/passkey/register/finish", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              challenge_id: serverChallengeId,
+              credential: encoded,
+              wrapped_vault_b64: wrappedB64,
+              vault_mode: vaultMode,
+              handle: profile.handle || "",
+              display_name: profile.name || "",
+              timestamp_utc: tsFin,
+              pop_sig_hex: finSig,
+            }),
+          });
+          if (fResp.ok) {
+            synced = true;
+          } else {
+            try { console.warn("[sion-passkey-sync]", fResp.status); } catch {}
+          }
+        } catch (syncErr) {
+          try { console.warn("[sion-passkey-sync]", syncErr); } catch {}
+        }
+      }
+
       if ($("btn-unlock-passkey")) $("btn-unlock-passkey").hidden = false;
       if ($("btn-normal-unlock-bio")) $("btn-normal-unlock-bio").hidden = false;
       refreshVaultStatusPills();
-      showToast(mode === "prf" ? "✓ Fingerprint Unlock is active (hardware-bound)!" : "✓ Fingerprint / Passkey Unlock is active on this device!");
-      return { ok: true, mode };
+      if (synced) {
+        showToast(validPrf
+          ? "✓ Passkey synced across devices (1-tap unlock)!"
+          : "✓ Passkey synced across devices (1Password / PIN decrypt)!");
+      } else if (serverChallengeId) {
+        showToast("✓ Passkey saved on this device. Cross-device sync did not finish — try saving again later.");
+      } else {
+        showToast("✓ Passkey saved on this device (restore with 12 words to sync across devices).");
+      }
+      return { ok: true, mode, synced };
     } catch (e) {
       try { console.warn("[sion-passkey]", e); } catch {}
       const msg = e?.name === "NotAllowedError"
@@ -7679,33 +7993,239 @@ function mountBrowserUi() {
     $("onb-back-1")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
     $("onb-opt-words")?.addEventListener("click", () => showOnboardingStep("onb-restore-words"));
     $("onb-restore-back")?.addEventListener("click", () => showOnboardingStep("onb-step-1"));
-    $("onb-opt-passkey")?.addEventListener("click", async () => {
-      if (!loadJsonStorage("passkey_wrapped_vault", null)) {
+    let pendingSyncedPasskeyUnlock = null;
+
+    const applyRestoredPasskeyPayload = async (payload, expectedNpub, pinForUnlock, credIdB64, fallbackMeta = {}) => {
+      if (!payload?.snapshot_json || !payload?.secret_key_hex) {
+        throw new Error("Encrypted vault payload is incomplete.");
+      }
+      const derivedNpub = getPublicKeyHex(payload.secret_key_hex).toLowerCase();
+      if (derivedNpub !== String(expectedNpub || "").toLowerCase()) {
+        throw new Error("Account identity mismatch — sign-in aborted.");
+      }
+      engineCall({ op: "import_vault_snapshot", snapshot_json: payload.snapshot_json });
+      const st = engineCall({ op: "unlock_vault", pin: pinForUnlock });
+      if (st?.mode !== "PRIMARY_CITIZEN") {
+        throw new Error("Incorrect Account PIN — please try again.");
+      }
+      for (const staleKey of [
+        "use_nip07",
+        "nip46_bunker",
+        "nip46_client_sk",
+        "handled_welcomes",
+        "private_follows_updated_at",
+      ]) {
+        localStorage.removeItem(STORAGE_PREFIX + staleKey);
+      }
+      marmotDmRooms.clear();
+      recentSignedEvents.length = 0;
+      privateFollowsUpdatedAt = 0;
+      unlockedSessionPin = pinForUnlock;
+      profile = {
+        secretKeyHex: payload.secret_key_hex,
+        pubkeyHex: derivedNpub,
+        name: payload.name || fallbackMeta.display_name || "Member",
+        handle: payload.handle || fallbackMeta.handle || "@member",
+      };
+      saveJsonStorage("profile", profile);
+      saveJsonStorage("vault_snapshot", payload.snapshot_json);
+      if (payload.guardian_npub) {
+        saveJsonStorage("guardian_npub", payload.guardian_npub);
+      }
+      saveJsonStorage("onboarding_v2_done", true);
+      saveJsonStorage("backup_words_confirmed", true);
+      // Cache local fast-unlock on this browser so Lock Screen opens in 1 tap.
+      if (credIdB64 && window.crypto?.subtle) {
+        try {
+          const iv = new Uint8Array(12);
+          crypto.getRandomValues(iv);
+          const localKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+          await saveNonExtractableBioKey(localKey);
+          const localPt = new TextEncoder().encode(JSON.stringify({ snapshot_json: payload.snapshot_json, pin: pinForUnlock }));
+          const localCt = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, localKey, localPt));
+          const rawCred = base64UrlToBytes(credIdB64);
+          saveJsonStorage("passkey_cred_id", bytesToStdBase64(rawCred));
+          saveJsonStorage("passkey_mode", "webauthn_idb");
+          saveJsonStorage("passkey_wrapped_vault", { iv: bytesToStdBase64(iv), ct: bytesToStdBase64(localCt) });
+        } catch {}
+      }
+      updateHeaderAvatar();
+      refreshVaultStatusPills();
+      if (!relay.ws && !relay.wiped) relay.connect();
+      resumeDeepLinkAfterUnlock();
+    };
+
+    const signInWithSyncedPasskey = async () => {
+      if (!window.isSecureContext || !navigator.credentials?.get) {
+        setDialogFeedback("onb-feedback", "Passkey sign-in requires HTTPS and a supported browser.", "warn");
+        return;
+      }
+      clearDialogFeedback("onb-feedback");
+      let startData = null;
+      try {
+        const resp = await fetch("/api/guardian/auth/passkey/login/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        if (resp.ok) startData = await resp.json();
+      } catch {}
+
+      if (!startData?.ok || !startData.challenge_id || !startData.publicKey?.rpId) {
+        // Offline fallback ONLY if this browser has a local vault wrapped by passkey.
+        if (loadJsonStorage("passkey_wrapped_vault", null)) {
+          dlg.close?.();
+          await unlockWebBiometric({ immediate: false });
+          updateHeaderAvatar();
+          return;
+        }
+        setDialogFeedback("onb-feedback", "Passkey server is temporarily unreachable — use 12-Word Backup or try again.", "warn");
+        return;
+      }
+
+      const serverRpId = String(startData.publicKey.rpId);
+      const baseOpts = parseRequestOptionsCompat(startData.publicKey);
+      const prfSalt = deriveDeterministicPrfSalt(serverRpId);
+      const optsWithPrf = { ...baseOpts, extensions: { ...(baseOpts.extensions || {}), prf: { eval: { first: prfSalt } } } };
+      let assertion = null;
+      try {
+        try {
+          assertion = await navigator.credentials.get({ publicKey: optsWithPrf });
+        } catch (firstErr) {
+          if (firstErr?.name === "NotSupportedError" || firstErr?.name === "UnknownError") {
+            assertion = await navigator.credentials.get({ publicKey: baseOpts });
+          } else {
+            throw firstErr;
+          }
+        }
+      } catch (e) {
+        if (e?.name === "NotAllowedError" || e?.name === "AbortError") {
+          setDialogFeedback("onb-feedback", "Passkey prompt cancelled — tap again anytime or choose Scan QR / 12 Words.", "warn");
+          return;
+        }
+        setDialogFeedback("onb-feedback", "Could not open your passkey manager in this browser — try Scan QR or 12 Words.", "err");
+        return;
+      }
+      if (!assertion) {
+        setDialogFeedback("onb-feedback", "No passkey selected — try again or use Scan QR / 12 Words.", "warn");
+        return;
+      }
+      const encoded = serializeCredentialCompat(assertion);
+      const prfOut = assertion.getClientExtensionResults?.()?.prf?.results?.first || null;
+      let finishResp = null;
+      let finishJson = null;
+      try {
+        finishResp = await fetch("/api/guardian/auth/passkey/login/finish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ challenge_id: startData.challenge_id, credential: encoded }),
+        });
+        finishJson = await finishResp.json().catch(() => null);
+      } catch {
+        setDialogFeedback("onb-feedback", "Network error verifying passkey — please try again.", "err");
+        return;
+      }
+
+      if (finishResp.status === 404 && finishJson?.code === "credential_not_found") {
+        if (typeof PublicKeyCredential?.signalUnknownCredential === "function") {
+          await PublicKeyCredential.signalUnknownCredential({
+            rpId: serverRpId,
+            credentialId: encoded.id,
+          }).catch(() => {});
+        }
         setDialogFeedback(
           "onb-feedback",
-          "No passkey saved in this browser yet. Use Scan QR or 12-Word Backup to sign in on a new device, then save a Passkey in Account Settings.",
+          "This passkey isn't linked for cross-device sign-in yet. Sign in once with Scan QR or 12-Word Backup, then tap Save Passkey in Account Settings.",
           "warn"
         );
         return;
       }
-      let immediateOk = false;
-      try {
-        const caps = typeof PublicKeyCredential?.getClientCapabilities === "function"
-          ? await PublicKeyCredential.getClientCapabilities()
-          : null;
-        if (caps?.immediateGet) {
-          const imm = await unlockWebBiometric({ immediate: true });
-          immediateOk = imm?.ok === true;
-        }
-      } catch {}
-      if (immediateOk) {
-        dlg.close?.();
-        updateHeaderAvatar();
+      if (!finishResp.ok || !finishJson?.ok) {
+        setDialogFeedback("onb-feedback", finishJson?.error || "Passkey verification failed — please try again.", "err");
         return;
       }
-      dlg.close?.();
-      await unlockWebBiometric({ immediate: false });
-      updateHeaderAvatar();
+
+      // PRF-encrypted vault: never fall through to PIN prompt (PIN cannot decrypt PRF envelope).
+      if (finishJson.vault_mode === "prf") {
+        if (!prfOut) {
+          setDialogFeedback(
+            "onb-feedback",
+            "This passkey was saved with hardware unlock (PRF), which this browser did not return. Try your original device or sign in with Scan QR / 12-Word Backup.",
+            "warn"
+          );
+          return;
+        }
+        try {
+          const payload = await decryptPrfVaultEnvelope(finishJson.wrapped_vault_b64, prfOut, serverRpId, finishJson.npub_hex);
+          await applyRestoredPasskeyPayload(payload, finishJson.npub_hex, payload.pin, encoded.id, finishJson);
+          dlg.close?.();
+          showToast("✓ Signed in with Passkey!");
+          return;
+        } catch {
+          setDialogFeedback(
+            "onb-feedback",
+            "Could not decrypt this passkey vault in this browser. Sign in with Scan QR or 12-Word Backup, then re-save your passkey in Account Settings.",
+            "err"
+          );
+          return;
+        }
+      }
+
+      // Zero-knowledge PIN-vault path (1Password, Edge, non-PRF managers)
+      pendingSyncedPasskeyUnlock = {
+        wrapped_vault_b64: finishJson.wrapped_vault_b64,
+        npub_hex: finishJson.npub_hex,
+        handle: finishJson.handle || "@member",
+        display_name: finishJson.display_name || "Member",
+        rpId: serverRpId,
+        credIdB64: encoded.id,
+      };
+      if ($("onb-passkey-pin-handle")) {
+        $("onb-passkey-pin-handle").textContent = `Passkey verified for ${pendingSyncedPasskeyUnlock.handle}. Enter your Account PIN to decrypt your vault.`;
+      }
+      if ($("onb-passkey-pin-input")) $("onb-passkey-pin-input").value = "";
+      clearDialogFeedback("onb-feedback");
+      showOnboardingStep("onb-passkey-pin");
+    };
+
+    $("onb-opt-passkey")?.addEventListener("click", signInWithSyncedPasskey);
+    $("onb-passkey-pin-back")?.addEventListener("click", () => {
+      pendingSyncedPasskeyUnlock = null;
+      showOnboardingStep("onb-step-1");
+    });
+    $("form-onb-passkey-pin")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!pendingSyncedPasskeyUnlock) {
+        showOnboardingStep("onb-step-1");
+        return;
+      }
+      const pin = $("onb-passkey-pin-input")?.value.trim() || "";
+      if (pin.length < 4) {
+        setDialogFeedback("onb-feedback", "Enter your Account PIN (at least 4 characters).", "warn");
+        return;
+      }
+      try {
+        const payload = await decryptPinVaultEnvelope(
+          pendingSyncedPasskeyUnlock.wrapped_vault_b64,
+          pin,
+          pendingSyncedPasskeyUnlock.rpId,
+          pendingSyncedPasskeyUnlock.npub_hex
+        );
+        await applyRestoredPasskeyPayload(
+          payload,
+          pendingSyncedPasskeyUnlock.npub_hex,
+          pin,
+          pendingSyncedPasskeyUnlock.credIdB64,
+          pendingSyncedPasskeyUnlock
+        );
+        if ($("onb-passkey-pin-input")) $("onb-passkey-pin-input").value = "";
+        pendingSyncedPasskeyUnlock = null;
+        clearDialogFeedback("onb-feedback");
+        dlg.close?.();
+        showToast("✓ Signed in with Passkey!");
+      } catch {
+        setDialogFeedback("onb-feedback", "Wrong Account PIN — please try again.", "err");
+      }
     });
     $("onb-opt-nip07")?.addEventListener("click", async () => {
       if (!window.nostr?.getPublicKey) {

@@ -1030,4 +1030,38 @@ class SionHorizonViewModelTest {
         assertTrue(ctrl.state.value.showOnboardingSheet)
         assertEquals(VaultMode.UNLOCKED, ctrl.state.value.vaultMode)
     }
+
+    @Test
+    fun pinVaultEnvelopeRoundtripAndAadBindingParity() {
+        val helpers = org.nostrcivic.mobile.security.OnboardingV2Helpers
+        val npub = "a".repeat(64)
+        val payload = """{"snapshot_json":"{}","secret_key_hex":"${"b".repeat(64)}"}"""
+        val wrapped = helpers.encryptPinVaultEnvelope(payload, "482910", "sionhub.com", npub)
+        assertFalse(wrapped.contains("482910"))
+        assertFalse(wrapped.contains("b".repeat(32)))
+        assertEquals(payload, helpers.decryptPinVaultEnvelope(wrapped, "482910", "sionhub.com", npub))
+        val wrongPin = try {
+            helpers.decryptPinVaultEnvelope(wrapped, "999999", "sionhub.com", npub)
+            false
+        } catch (_: Exception) {
+            true
+        }
+        assertTrue(wrongPin)
+        val wrongRp = try {
+            helpers.decryptPinVaultEnvelope(wrapped, "482910", "evil.example", npub)
+            false
+        } catch (_: Exception) {
+            true
+        }
+        assertTrue(wrongRp)
+        val wrongNpub = try {
+            helpers.decryptPinVaultEnvelope(wrapped, "482910", "sionhub.com", "c".repeat(64))
+            false
+        } catch (_: Exception) {
+            true
+        }
+        assertTrue(wrongNpub)
+        assertEquals("SION-PASSKEY-REG-START-V1|$npub|1700", helpers.passkeyRegStartPopMessage(npub.uppercase(), 1700L))
+        assertEquals("SION-PASSKEY-REG-FINISH-V1|$npub|cid|${"d".repeat(64)}|1700", helpers.passkeyRegFinishPopMessage(npub.uppercase(), "cid", "D".repeat(64), 1700L))
+    }
 }

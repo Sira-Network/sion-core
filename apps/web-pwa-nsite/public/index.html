@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0f1115" />
   <title>SION</title>
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="stylesheet" href="/styles.css?v=45" />
+  <link rel="stylesheet" href="/styles.css?v=46" />
 </head>
 <body class="theme-dark">
   <!-- Clean Branded SiON Normal Unlock Screen -->
@@ -1461,6 +1461,25 @@
         <button type="button" id="onb-pair-claim-btn" class="btn-horizon-primary onb-cta">Link Device</button>
       </div>
     </div>
+
+    <div id="onb-passkey-pin" class="onb-step" hidden>
+      <form id="form-onb-passkey-pin" class="vault-stack" autocomplete="off">
+        <div class="eyebrow-label">Passkey Verified</div>
+        <h2 class="onb-heading" tabindex="-1">Almost there — enter your Account PIN</h2>
+        <p id="onb-passkey-pin-handle" class="onb-lead">Unlock your encrypted vault on this device.</p>
+        <label class="field-group" for="onb-passkey-pin-input">
+          <span>Account PIN</span>
+          <div class="pin-input-wrap">
+            <input id="onb-passkey-pin-input" type="password" inputmode="numeric" class="horizon-input" maxlength="64" placeholder="Enter your Account PIN" autocomplete="current-password" enterkeyhint="done" />
+            <button type="button" class="btn-pin-toggle" data-target="onb-passkey-pin-input" aria-pressed="false" aria-label="Show PIN">Show</button>
+          </div>
+        </label>
+        <div class="onb-nav-row">
+          <button type="button" id="onb-passkey-pin-back" class="btn-back-pill">← Back</button>
+          <button type="submit" id="onb-passkey-pin-submit" class="btn-horizon-primary onb-cta">Unlock Account</button>
+        </div>
+      </form>
+    </div>
   </dialog>
 
   <!-- In-App Help Center ("How SiON Keeps You Safe") -->
@@ -1535,7 +1554,7 @@
 
   <div id="horizon-toast" class="horizon-toast" popover="manual" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="/app.js?v=45"></script>
+  <script type="module" src="/app.js?v=46"></script>
   <script src="/trust_config.js" defer></script>
   <script src="/pwa_frontier.js" defer></script>
   <script src="/unified_wave15.js" defer></script>

@@ -1085,11 +1085,45 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=45'), "index.html must bump app.js?v=45");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=45'), "index.html must bump styles.css?v=45");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v45";'), "sw.js must bump CACHE_NAME to sion-web-v45");
-  assert.ok(swSrc.includes('"/app.js?v=45"') && swSrc.includes('"/styles.css?v=45"') && !swSrc.includes("?v=44"), "sw.js PRECACHE_ROUTES must use ?v=45");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=45"') && pwaHtmlSrc.includes('href="/styles.css?v=45"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=46'), "index.html must bump app.js?v=46");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=46'), "index.html must bump styles.css?v=46");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v46";'), "sw.js must bump CACHE_NAME to sion-web-v46");
+  assert.ok(swSrc.includes('"/app.js?v=46"') && swSrc.includes('"/styles.css?v=46"') && !swSrc.includes("?v=45"), "sw.js PRECACHE_ROUTES must use ?v=46");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=46"') && pwaHtmlSrc.includes('href="/styles.css?v=46"'), "index.html must use root-relative app.js/styles.css paths");
+  // v46 cross-device passkey sync assertions
+  assert.ok(!appSrc.includes("No passkey saved in this browser yet."), "app.js must NOT pre-block passkey sign-in on localStorage");
+  assert.ok(appSrc.includes("/api/guardian/auth/passkey/login/start") && appSrc.includes("/api/guardian/auth/passkey/login/finish"), "app.js must call Guardian passkey login endpoints");
+  assert.ok(appSrc.includes("/api/guardian/auth/passkey/register/start") && appSrc.includes("/api/guardian/auth/passkey/register/finish"), "app.js must call Guardian passkey register endpoints");
+  assert.ok(pwaHtmlSrc.includes('id="onb-passkey-pin"') && pwaHtmlSrc.includes('id="form-onb-passkey-pin"'), "index.html must include onb-passkey-pin step");
+  {
+    const {
+      encryptPinVaultEnvelope,
+      decryptPinVaultEnvelope,
+      parseCreationOptionsCompat,
+      parseRequestOptionsCompat,
+      bytesToBase64Url,
+    } = await import("../web-pwa-nsite/public/app.js");
+    const testNpub = "a".repeat(64);
+    const samplePayload = { snapshot_json: "{}", secret_key_hex: "b".repeat(64), handle: "@alice", name: "Alice" };
+    const envB64 = await encryptPinVaultEnvelope(samplePayload, "482910", "sionhub.com", testNpub);
+    const envObj = JSON.parse(Buffer.from(envB64, "base64").toString("utf8"));
+    assert.equal(envObj.v, 1);
+    assert.equal(envObj.mode, "pin_vault");
+    assert.ok(!envB64.includes("482910") && !envB64.includes("b".repeat(32)), "envelope must be encrypted");
+    const decOk = await decryptPinVaultEnvelope(envB64, "482910", "sionhub.com", testNpub);
+    assert.deepEqual(decOk, samplePayload);
+    await assert.rejects(() => decryptPinVaultEnvelope(envB64, "999999", "sionhub.com", testNpub), "wrong PIN must fail");
+    await assert.rejects(() => decryptPinVaultEnvelope(envB64, "482910", "evil.example", testNpub), "wrong rpId AAD must fail");
+    await assert.rejects(() => decryptPinVaultEnvelope(envB64, "482910", "sionhub.com", "c".repeat(64)), "wrong npub AAD must fail");
+    const chalB64 = bytesToBase64Url(new Uint8Array([1, 2, 3, 4]));
+    const uidB64 = bytesToBase64Url(new Uint8Array([5, 6, 7, 8]));
+    const cOpts = parseCreationOptionsCompat({ challenge: chalB64, rp: { id: "sionhub.com", name: "SiON" }, user: { id: uidB64, name: "a", displayName: "A" } });
+    assert.equal(cOpts.challenge.byteLength, 4);
+    assert.equal(cOpts.user.id.byteLength, 4);
+    const rOpts = parseRequestOptionsCompat({ challenge: chalB64, rpId: "sionhub.com", allowCredentials: [{ type: "public-key", id: uidB64 }] });
+    assert.equal(rOpts.challenge.byteLength, 4);
+    assert.equal(rOpts.allowCredentials[0].id.byteLength, 4);
+  }
   assert.ok(pwaHtmlSrc.includes('id="btn-social-file"'), "index.html must include Video / PDF composer button");
   {
     const { isSafeSameOriginBlossomUrl, parseImetaTags } = await import("../web-pwa-nsite/public/nostr_crypto.js");

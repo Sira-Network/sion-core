@@ -13,6 +13,7 @@
 
 pub mod altcha;
 pub mod oidc_google;
+pub mod passkey;
 pub mod smtp_otp;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -201,6 +202,8 @@ struct PersistedStateV2 {
     released_reserved_handles: BTreeSet<String>,
     #[serde(default)]
     google_sub_commitments: BTreeMap<String, i64>,
+    #[serde(default)]
+    passkeys: BTreeMap<String, passkey::StoredPasskeyRecord>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,6 +353,10 @@ pub struct GuardianCosignerService {
     otp_store: smtp_otp::EmailOtpStore,
     smtp_config: smtp_otp::SmtpConfig,
     altcha_store: altcha::AltchaStore,
+    passkey_config: passkey::PasskeyConfig,
+    pending_passkey_regs: BTreeMap<String, passkey::PendingPasskeyReg>,
+    pending_passkey_auths: BTreeMap<String, passkey::PendingPasskeyAuth>,
+    passkey_login_buckets: BTreeMap<String, (i64, u32)>,
 }
 
 impl fmt::Debug for GuardianCosignerService {
@@ -409,6 +416,10 @@ impl GuardianCosignerService {
             otp_store: smtp_otp::EmailOtpStore::new(master_key).map_err(|_| GuardianError::Crypto)?,
             smtp_config: smtp_otp::SmtpConfig::from_env(),
             altcha_store: altcha::AltchaStore::new(master_key),
+            passkey_config: passkey::PasskeyConfig::from_env(),
+            pending_passkey_regs: BTreeMap::new(),
+            pending_passkey_auths: BTreeMap::new(),
+            passkey_login_buckets: BTreeMap::new(),
         })
     }
 
@@ -502,6 +513,7 @@ impl GuardianCosignerService {
                         extra_reserved_handles: BTreeSet::new(),
                         released_reserved_handles: BTreeSet::new(),
                         google_sub_commitments: BTreeMap::new(),
+                        passkeys: BTreeMap::new(),
                     },
                     true,
                 )
@@ -546,6 +558,10 @@ impl GuardianCosignerService {
             otp_store: smtp_otp::EmailOtpStore::new(master_key).map_err(|_| GuardianError::Crypto)?,
             smtp_config: smtp_otp::SmtpConfig::from_env(),
             altcha_store: altcha::AltchaStore::new(master_key),
+            passkey_config: passkey::PasskeyConfig::from_env(),
+            pending_passkey_regs: BTreeMap::new(),
+            pending_passkey_auths: BTreeMap::new(),
+            passkey_login_buckets: BTreeMap::new(),
         };
         if migrated_from_v1 {
             svc.persist_state(&svc.state)?;
@@ -659,6 +675,9 @@ impl GuardianCosignerService {
         self.state.consumed_recovery_proofs.retain(|_, exp| *exp >= now_utc);
         self.state.zklogin_used_nonces.retain(|_, exp| *exp >= now_utc);
         self.pair_mailboxes.retain(|_, m| m.expires_at_utc > now_utc);
+        self.pending_passkey_regs.retain(|_, p| p.expires_at_utc > now_utc);
+        self.pending_passkey_auths.retain(|_, p| p.expires_at_utc > now_utc);
+        self.passkey_login_buckets.retain(|_, (win_start, _)| now_utc - *win_start < 60);
     }
 
     fn load_oidc_pinned_jwks_from_env() -> Vec<OidcPublicJwkRecord> {
@@ -849,11 +868,17 @@ impl GuardianCosignerService {
                     "zklogin_google_enabled": self.oidc_google_client_id.is_some(),
                     "email_otp_enabled": self.smtp_config.is_configured(),
                     "altcha_enabled": true,
+                    "passkey_sync_enabled": true,
+                    "passkeys_registered": self.state.passkeys.len(),
                 }),
             ),
             ("GET", "/auth/altcha/challenge") => self.issue_altcha_challenge(now_utc),
             ("POST", "/auth/email-otp/request") => self.handle_email_otp_request(body, now_utc),
             ("POST", "/auth/email-otp/verify") => self.handle_email_otp_verify(body, now_utc),
+            ("POST", "/auth/passkey/register/start") => self.handle_passkey_register_start(body, now_utc),
+            ("POST", "/auth/passkey/register/finish") => self.handle_passkey_register_finish(body, now_utc),
+            ("POST", "/auth/passkey/login/start") => self.handle_passkey_login_start(headers, now_utc),
+            ("POST", "/auth/passkey/login/finish") => self.handle_passkey_login_finish(body, now_utc),
             ("GET", "/auth/admin-session/check") => match self.require_admin(headers) {
                 Ok(()) => HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "admin_authenticated": true })),
                 Err(resp) => resp,
@@ -2157,11 +2182,13 @@ impl GuardianCosignerService {
         }
         next.suspended_npubs.remove(&npub_key);
         next.revoked_npubs.insert(npub_key.clone());
+        next.passkeys.retain(|_, pk| pk.npub_hex != npub_key);
         if let Err(e) = self.persist_state(&next) {
             return HttpResponse::err(500, "Internal Server Error", e.to_string());
         }
         self.state = next;
         self.pending.retain(|_, s| s.npub_hex != npub_key);
+        self.pending_passkey_regs.retain(|_, p| p.npub_hex != npub_key);
         HttpResponse::json(200, "OK", &serde_json::json!({ "ok": true, "deleted": true, "npub_hex": npub_key }))
     }
 
@@ -2668,6 +2695,366 @@ impl GuardianCosignerService {
             }),
         )
     }
+
+    fn handle_passkey_register_start(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct Req {
+            npub_hex: String,
+            #[serde(default)]
+            handle: String,
+            #[serde(default)]
+            display_name: String,
+            timestamp_utc: i64,
+            pop_sig_hex: String,
+        }
+        let req: Req = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        let npub_key = match normalize_hex_32(&req.npub_hex) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e),
+        };
+        if (now_utc - req.timestamp_utc).abs() > passkey::PASSKEY_POP_SKEW_SECS {
+            return HttpResponse::err(401, "Unauthorized", "passkey registration timestamp expired");
+        }
+        let pk_bytes = match hex::decode(&npub_key) {
+            Ok(b) if b.len() == 32 => {
+                let mut arr = [0_u8; 32];
+                arr.copy_from_slice(&b);
+                arr
+            }
+            _ => return HttpResponse::err(400, "Bad Request", "invalid npub_hex"),
+        };
+        let digest = passkey::passkey_reg_start_pop_digest(&npub_key, req.timestamp_utc);
+        if !verify_sig_hex(&pk_bytes, &digest, &req.pop_sig_hex) {
+            return HttpResponse::err(401, "Unauthorized", "invalid passkey proof-of-possession signature");
+        }
+        if self.state.revoked_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
+        }
+        if self.state.suspended_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
+        if self.state.passkeys.len() >= passkey::MAX_PASSKEY_CREDENTIALS {
+            return HttpResponse::err(503, "Service Unavailable", "passkey storage capacity reached");
+        }
+        let user_count = self
+            .state
+            .passkeys
+            .values()
+            .filter(|r| r.npub_hex == npub_key)
+            .count();
+        if user_count >= passkey::MAX_PASSKEYS_PER_NPUB {
+            return HttpResponse::err(429, "Too Many Requests", "maximum passkeys reached for this account");
+        }
+        if self.pending_passkey_regs.len() >= passkey::MAX_PENDING_PASSKEY_CHALLENGES {
+            return HttpResponse::err(503, "Service Unavailable", "too many pending passkey registrations");
+        }
+        let pending_for_user = self
+            .pending_passkey_regs
+            .values()
+            .filter(|p| p.npub_hex == npub_key)
+            .count();
+        if pending_for_user >= passkey::MAX_PENDING_PASSKEY_REGS_PER_NPUB {
+            return HttpResponse::err(429, "Too Many Requests", "too many pending passkey registrations for this account");
+        }
+        let existing_ids = self
+            .state
+            .passkeys
+            .values()
+            .filter(|r| r.npub_hex == npub_key)
+            .map(|r| r.credential.cred_id.clone())
+            .collect();
+        let (ccr, reg_state) = match self.passkey_config.start_registration(
+            &npub_key,
+            &req.handle,
+            &req.display_name,
+            existing_ids,
+        ) {
+            Ok(pair) => pair,
+            Err(msg) => return HttpResponse::err(400, "Bad Request", msg),
+        };
+        let mut cid_bytes = [0_u8; 16];
+        if getrandom::fill(&mut cid_bytes).is_err() {
+            return HttpResponse::err(500, "Internal Server Error", "CSPRNG error");
+        }
+        let challenge_id = hex::encode(cid_bytes);
+        self.pending_passkey_regs.insert(
+            challenge_id.clone(),
+            passkey::PendingPasskeyReg {
+                npub_hex: npub_key,
+                reg_state,
+                expires_at_utc: now_utc + passkey::PASSKEY_CHALLENGE_TTL_SECS,
+            },
+        );
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "challenge_id": challenge_id,
+                "publicKey": ccr.public_key,
+            }),
+        )
+    }
+
+    fn handle_passkey_register_finish(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct Req {
+            challenge_id: String,
+            credential: webauthn_rs_core::proto::RegisterPublicKeyCredential,
+            wrapped_vault_b64: String,
+            vault_mode: String,
+            #[serde(default)]
+            handle: String,
+            #[serde(default)]
+            display_name: String,
+            timestamp_utc: i64,
+            pop_sig_hex: String,
+        }
+        let req: Req = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        // Unconditionally consume the single-use registration challenge on first attempt.
+        let Some(pending) = self.pending_passkey_regs.remove(req.challenge_id.trim()) else {
+            return HttpResponse::err(401, "Unauthorized", "passkey challenge expired or already used");
+        };
+        if pending.expires_at_utc <= now_utc {
+            return HttpResponse::err(401, "Unauthorized", "passkey challenge expired");
+        }
+        if (now_utc - req.timestamp_utc).abs() > passkey::PASSKEY_POP_SKEW_SECS {
+            return HttpResponse::err(401, "Unauthorized", "passkey finish timestamp expired");
+        }
+        if let Err(msg) = passkey::validate_passkey_vault_envelope(&req.wrapped_vault_b64, &req.vault_mode) {
+            return HttpResponse::err(400, "Bad Request", msg);
+        }
+        let pk_bytes = match hex::decode(&pending.npub_hex) {
+            Ok(b) if b.len() == 32 => {
+                let mut arr = [0_u8; 32];
+                arr.copy_from_slice(&b);
+                arr
+            }
+            _ => return HttpResponse::err(400, "Bad Request", "invalid npub_hex"),
+        };
+        let vault_sha_hex = hex::encode(Sha256::digest(req.wrapped_vault_b64.as_bytes()));
+        let digest = passkey::passkey_reg_finish_pop_digest(
+            &pending.npub_hex,
+            req.challenge_id.trim(),
+            &vault_sha_hex,
+            req.timestamp_utc,
+        );
+        if !verify_sig_hex(&pk_bytes, &digest, &req.pop_sig_hex) {
+            return HttpResponse::err(401, "Unauthorized", "invalid passkey proof-of-possession signature");
+        }
+        if self.state.revoked_npubs.contains(&pending.npub_hex) {
+            return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
+        }
+        if self.state.suspended_npubs.contains(&pending.npub_hex) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
+        let cred = match self.passkey_config.finish_registration(&req.credential, &pending.reg_state) {
+            Ok(c) => c,
+            Err(msg) => return HttpResponse::err(401, "Unauthorized", msg),
+        };
+        let cred_id_b64url = passkey::cred_id_to_b64url(cred.cred_id.as_slice());
+        let is_same_user_update = match self.state.passkeys.get(&cred_id_b64url) {
+            Some(existing) if existing.npub_hex != pending.npub_hex => {
+                return HttpResponse::err(409, "Conflict", "passkey credential already linked to another account");
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !is_same_user_update {
+            if self.state.passkeys.len() >= passkey::MAX_PASSKEY_CREDENTIALS {
+                return HttpResponse::err(503, "Service Unavailable", "passkey storage capacity reached");
+            }
+            let user_count = self
+                .state
+                .passkeys
+                .values()
+                .filter(|r| r.npub_hex == pending.npub_hex)
+                .count();
+            if user_count >= passkey::MAX_PASSKEYS_PER_NPUB {
+                return HttpResponse::err(429, "Too Many Requests", "maximum passkeys reached for this account");
+            }
+        }
+        let safe_handle = self
+            .state
+            .npub_to_handle
+            .get(&pending.npub_hex)
+            .map(|h| format!("@{h}"))
+            .unwrap_or_else(|| req.handle.trim().chars().take(40).collect());
+        let safe_display: String = req.display_name.trim().chars().take(64).collect();
+
+        let mut next = self.state.clone();
+        next.passkeys.insert(
+            cred_id_b64url.clone(),
+            passkey::StoredPasskeyRecord {
+                cred_id_b64url: cred_id_b64url.clone(),
+                npub_hex: pending.npub_hex.clone(),
+                credential: cred,
+                handle: safe_handle,
+                display_name: safe_display,
+                vault_mode: req.vault_mode.clone(),
+                wrapped_vault_b64: req.wrapped_vault_b64,
+                registered_at_utc: now_utc,
+                last_used_at_utc: now_utc,
+            },
+        );
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "credential_id": cred_id_b64url,
+                "rp_id": self.passkey_config.rp_id,
+                "vault_mode": req.vault_mode,
+            }),
+        )
+    }
+
+    fn handle_passkey_login_start(
+        &mut self,
+        headers: &BTreeMap<String, String>,
+        now_utc: i64,
+    ) -> HttpResponse {
+        let bucket_key = headers
+            .get("x-real-ip")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .unwrap_or_else(|| "global".to_string());
+        if self.passkey_login_buckets.len() >= passkey::MAX_PASSKEY_LOGIN_BUCKETS
+            && !self.passkey_login_buckets.contains_key(&bucket_key)
+        {
+            self.passkey_login_buckets
+                .retain(|_, (win_start, _)| now_utc - *win_start < 60);
+            if self.passkey_login_buckets.len() >= passkey::MAX_PASSKEY_LOGIN_BUCKETS {
+                return HttpResponse::err(429, "Too Many Requests", "too many passkey sign-in attempts; wait a minute");
+            }
+        }
+        let entry = self
+            .passkey_login_buckets
+            .entry(bucket_key)
+            .or_insert((now_utc, 0));
+        if now_utc - entry.0 >= 60 {
+            *entry = (now_utc, 1);
+        } else if entry.1 >= passkey::MAX_PASSKEY_LOGIN_STARTS_PER_MIN {
+            return HttpResponse::err(429, "Too Many Requests", "too many passkey sign-in attempts; wait a minute");
+        } else {
+            entry.1 += 1;
+        }
+        if self.pending_passkey_auths.len() >= passkey::MAX_PENDING_PASSKEY_CHALLENGES {
+            return HttpResponse::err(503, "Service Unavailable", "too many pending passkey sign-ins");
+        }
+        let (rcr, auth_state) = match self.passkey_config.start_discoverable_authentication() {
+            Ok(pair) => pair,
+            Err(msg) => return HttpResponse::err(500, "Internal Server Error", msg),
+        };
+        let mut cid_bytes = [0_u8; 16];
+        if getrandom::fill(&mut cid_bytes).is_err() {
+            return HttpResponse::err(500, "Internal Server Error", "CSPRNG error");
+        }
+        let challenge_id = hex::encode(cid_bytes);
+        self.pending_passkey_auths.insert(
+            challenge_id.clone(),
+            passkey::PendingPasskeyAuth {
+                auth_state,
+                expires_at_utc: now_utc + passkey::PASSKEY_CHALLENGE_TTL_SECS,
+            },
+        );
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "challenge_id": challenge_id,
+                "publicKey": rcr.public_key,
+            }),
+        )
+    }
+
+    fn handle_passkey_login_finish(&mut self, body: &[u8], now_utc: i64) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct Req {
+            challenge_id: String,
+            credential: webauthn_rs_core::proto::PublicKeyCredential,
+        }
+        let req: Req = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::err(400, "Bad Request", e.to_string()),
+        };
+        // Unconditionally consume the single-use login challenge on first attempt.
+        let Some(pending) = self.pending_passkey_auths.remove(req.challenge_id.trim()) else {
+            return HttpResponse::err(401, "Unauthorized", "passkey challenge expired or already used");
+        };
+        if pending.expires_at_utc <= now_utc {
+            return HttpResponse::err(401, "Unauthorized", "passkey challenge expired");
+        }
+        let cred_id_b64url = passkey::cred_id_to_b64url(req.credential.raw_id.as_slice());
+        let Some(stored) = self.state.passkeys.get(&cred_id_b64url).cloned() else {
+            return HttpResponse::json(
+                404,
+                "Not Found",
+                &serde_json::json!({
+                    "ok": false,
+                    "code": "credential_not_found",
+                    "error": "This passkey isn't linked for cross-device sign-in yet.",
+                }),
+            );
+        };
+        if self.state.revoked_npubs.contains(&stored.npub_hex) {
+            return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
+        }
+        if self.state.suspended_npubs.contains(&stored.npub_hex) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
+        let auth_res = match self.passkey_config.finish_discoverable_authentication(
+            &req.credential,
+            &pending.auth_state,
+            &stored.credential,
+        ) {
+            Ok(r) => r,
+            Err(msg) => return HttpResponse::err(401, "Unauthorized", msg),
+        };
+        let mut next = self.state.clone();
+        if let Some(entry) = next.passkeys.get_mut(&cred_id_b64url) {
+            if auth_res.needs_update() {
+                entry.credential.counter = auth_res.counter();
+                entry.credential.backup_eligible = auth_res.backup_eligible();
+                entry.credential.backup_state = auth_res.backup_state();
+            }
+            entry.last_used_at_utc = now_utc;
+        }
+        if let Err(e) = self.persist_state(&next) {
+            return HttpResponse::err(500, "Internal Server Error", e.to_string());
+        }
+        self.state = next;
+        let canonical_handle = self
+            .state
+            .npub_to_handle
+            .get(&stored.npub_hex)
+            .map(|h| format!("@{h}"))
+            .unwrap_or(stored.handle);
+        HttpResponse::json(
+            200,
+            "OK",
+            &serde_json::json!({
+                "ok": true,
+                "npub_hex": stored.npub_hex,
+                "handle": canonical_handle,
+                "display_name": stored.display_name,
+                "vault_mode": stored.vault_mode,
+                "wrapped_vault_b64": stored.wrapped_vault_b64,
+                "rp_id": self.passkey_config.rp_id,
+            }),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3078,5 +3465,278 @@ mod wave1_onboarding_tests {
         let after_j: serde_json::Value = serde_json::from_slice(&svc.handle_http_request_with_headers("GET", "/admin/users", &[], &hdr, now).body).unwrap();
         assert_eq!(after_j["users"][0]["revoked"], true);
         assert!(after_j["users"][0]["handle"].is_null());
+    }
+
+    /// Minimal deterministic CBOR encoder helpers for constructing valid ES256 WebAuthn test fixtures.
+    fn cbor_uint(out: &mut Vec<u8>, major: u8, n: u64) {
+        let m = major << 5;
+        if n < 24 {
+            out.push(m | (n as u8));
+        } else if n <= u8::MAX as u64 {
+            out.push(m | 24);
+            out.push(n as u8);
+        } else if n <= u16::MAX as u64 {
+            out.push(m | 25);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        } else {
+            out.push(m | 26);
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        }
+    }
+    fn cbor_neg(out: &mut Vec<u8>, val: i64) {
+        cbor_uint(out, 1, (-1 - val) as u64);
+    }
+    fn cbor_bytes(out: &mut Vec<u8>, b: &[u8]) {
+        cbor_uint(out, 2, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+    fn cbor_text(out: &mut Vec<u8>, s: &str) {
+        cbor_uint(out, 3, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn make_valid_envelope_b64(mode: &str) -> String {
+        let json = serde_json::json!({
+            "v": 1,
+            "mode": mode,
+            "salt_b64": BASE64.encode([7_u8; 16]),
+            "iv_b64": BASE64.encode([9_u8; 12]),
+            "ct_b64": BASE64.encode([42_u8; 32]),
+        });
+        BASE64.encode(serde_json::to_vec(&json).unwrap())
+    }
+
+    #[test]
+    fn passkey_sync_roundtrip_and_self_attacks() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+
+        let mut svc = GuardianCosignerService::new_in_memory().unwrap();
+        svc.passkey_config = passkey::PasskeyConfig::default();
+        svc.set_admin_token(Some("owner-test-token-123456".to_string()));
+        let now = 1_760_000_000_i64;
+
+        let sk = SigningKey::from_bytes(&[0x42_u8; 32].into()).unwrap();
+        let npub = hex::encode(sk.verifying_key().to_bytes());
+        let sign_hex = |d: &[u8; 32]| hex::encode(sk.sign_raw(d, &[0_u8; 32]).unwrap().to_bytes());
+
+        // Self-attack 1: bad PoP on register/start -> 401
+        let bad_start = serde_json::to_vec(&serde_json::json!({
+            "npub_hex": npub, "handle": "@alice", "display_name": "Alice",
+            "timestamp_utc": now, "pop_sig_hex": "00".repeat(64),
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/auth/passkey/register/start", &bad_start, now).status_code, 401);
+
+        // Valid register/start
+        let start_sig = sign_hex(&passkey::passkey_reg_start_pop_digest(&npub, now));
+        let start_body = serde_json::to_vec(&serde_json::json!({
+            "npub_hex": npub, "handle": "@alice", "display_name": "Alice",
+            "timestamp_utc": now, "pop_sig_hex": start_sig,
+        })).unwrap();
+        let start_resp = svc.handle_http_request("POST", "/auth/passkey/register/start", &start_body, now);
+        assert_eq!(start_resp.status_code, 200);
+        let start_j: serde_json::Value = serde_json::from_slice(&start_resp.body).unwrap();
+        let challenge_id = start_j["challenge_id"].as_str().unwrap().to_string();
+        let chal_b64url = start_j["publicKey"]["challenge"].as_str().unwrap().to_string();
+        assert_eq!(start_j["publicKey"]["rp"]["id"], "sionhub.com");
+        assert!(start_j["publicKey"]["authenticatorSelection"]["authenticatorAttachment"].is_null());
+
+        // Self-attack 2: plaintext / extra field / oversized vault envelope rejected (400)
+        assert!(passkey::validate_passkey_vault_envelope("nsec1secret", "pin_vault").is_err());
+        let extra_env = BASE64.encode(serde_json::to_vec(&serde_json::json!({
+            "v": 1, "mode": "pin_vault",
+            "salt_b64": BASE64.encode([1_u8; 16]),
+            "iv_b64": BASE64.encode([2_u8; 12]),
+            "ct_b64": BASE64.encode([3_u8; 32]),
+            "pin": "123456",
+        })).unwrap());
+        assert!(passkey::validate_passkey_vault_envelope(&extra_env, "pin_vault").is_err());
+        assert!(passkey::validate_passkey_vault_envelope(&"A".repeat(40_000), "pin_vault").is_err());
+
+        // Build real ES256 authenticator keypair + WebAuthn "none" attestation object
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pub_sec1 = kp.public_key().as_ref(); // 0x04 || x(32) || y(32)
+        assert_eq!(pub_sec1.len(), 65);
+        let x_coord = &pub_sec1[1..33];
+        let y_coord = &pub_sec1[33..65];
+
+        let mut cose = Vec::new();
+        cbor_uint(&mut cose, 5, 5); // map(5)
+        cbor_uint(&mut cose, 0, 1); cbor_uint(&mut cose, 0, 2); // kty: EC2
+        cbor_uint(&mut cose, 0, 3); cbor_neg(&mut cose, -7);    // alg: ES256
+        cbor_neg(&mut cose, -1); cbor_uint(&mut cose, 0, 1);    // crv: P-256
+        cbor_neg(&mut cose, -2); cbor_bytes(&mut cose, x_coord);
+        cbor_neg(&mut cose, -3); cbor_bytes(&mut cose, y_coord);
+
+        let cred_id = b"sion-test-cred-0123456789abcdef";
+        let rp_id_hash = Sha256::digest(b"sionhub.com");
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&rp_id_hash);
+        auth_data.push(0x45); // UP(0x01) | UV(0x04) | AT(0x40)
+        auth_data.extend_from_slice(&1_u32.to_be_bytes());
+        auth_data.extend_from_slice(&[0_u8; 16]); // AAGUID
+        auth_data.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(cred_id);
+        auth_data.extend_from_slice(&cose);
+
+        let mut att_obj = Vec::new();
+        cbor_uint(&mut att_obj, 5, 3); // map(3)
+        cbor_text(&mut att_obj, "fmt"); cbor_text(&mut att_obj, "none");
+        cbor_text(&mut att_obj, "attStmt"); cbor_uint(&mut att_obj, 5, 0);
+        cbor_text(&mut att_obj, "authData"); cbor_bytes(&mut att_obj, &auth_data);
+
+        let client_data_reg = serde_json::to_vec(&serde_json::json!({
+            "type": "webauthn.create",
+            "challenge": chal_b64url,
+            "origin": "https://sionhub.com",
+        })).unwrap();
+        let cred_id_b64 = B64URL.encode(cred_id);
+        let reg_cred_json = serde_json::json!({
+            "id": cred_id_b64,
+            "rawId": cred_id_b64,
+            "type": "public-key",
+            "response": {
+                "attestationObject": B64URL.encode(&att_obj),
+                "clientDataJSON": B64URL.encode(&client_data_reg),
+            },
+        });
+        let env_b64 = make_valid_envelope_b64("pin_vault");
+        let env_sha = hex::encode(Sha256::digest(env_b64.as_bytes()));
+        let fin_sig = sign_hex(&passkey::passkey_reg_finish_pop_digest(&npub, &challenge_id, &env_sha, now));
+        let fin_body = serde_json::to_vec(&serde_json::json!({
+            "challenge_id": challenge_id,
+            "credential": reg_cred_json,
+            "wrapped_vault_b64": env_b64,
+            "vault_mode": "pin_vault",
+            "handle": "@alice",
+            "display_name": "Alice",
+            "timestamp_utc": now,
+            "pop_sig_hex": fin_sig,
+        })).unwrap();
+        let fin_resp = svc.handle_http_request("POST", "/auth/passkey/register/finish", &fin_body, now);
+        assert_eq!(fin_resp.status_code, 200, "finish failed: {}", String::from_utf8_lossy(&fin_resp.body));
+
+        // Self-attack 3: replayed registration challenge -> 401
+        assert_eq!(svc.handle_http_request("POST", "/auth/passkey/register/finish", &fin_body, now).status_code, 401);
+
+        // Self-attack 4: login with unknown credential -> 404 + code=credential_not_found
+        let login_start_resp = svc.handle_http_request("POST", "/auth/passkey/login/start", b"{}", now);
+        assert_eq!(login_start_resp.status_code, 200);
+        let ls1: serde_json::Value = serde_json::from_slice(&login_start_resp.body).unwrap();
+        assert_eq!(ls1["publicKey"]["allowCredentials"], serde_json::json!([]));
+        let unknown_id = B64URL.encode(b"unknown-cred-id-1234567890");
+        let unk_body = serde_json::to_vec(&serde_json::json!({
+            "challenge_id": ls1["challenge_id"],
+            "credential": {
+                "id": unknown_id, "rawId": unknown_id, "type": "public-key",
+                "response": {
+                    "authenticatorData": B64URL.encode([0_u8; 37]),
+                    "clientDataJSON": B64URL.encode(b"{}"),
+                    "signature": B64URL.encode([0_u8; 64]),
+                },
+            },
+        })).unwrap();
+        let unk_resp = svc.handle_http_request("POST", "/auth/passkey/login/finish", &unk_body, now);
+        assert_eq!(unk_resp.status_code, 404);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&unk_resp.body).unwrap()["code"], "credential_not_found");
+
+        // Self-attack 5: valid discoverable login roundtrip + counter advance + replay rejection
+        let ls2: serde_json::Value = serde_json::from_slice(&svc.handle_http_request("POST", "/auth/passkey/login/start", b"{}", now).body).unwrap();
+        let cid2 = ls2["challenge_id"].as_str().unwrap().to_string();
+        let chal2 = ls2["publicKey"]["challenge"].as_str().unwrap().to_string();
+        let make_assertion = |origin: &str, ctr: u32, chal: &str| {
+            let mut ad = Vec::new();
+            ad.extend_from_slice(&rp_id_hash);
+            ad.push(0x05); // UP | UV
+            ad.extend_from_slice(&ctr.to_be_bytes());
+            let cd = serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.get",
+                "challenge": chal,
+                "origin": origin,
+            })).unwrap();
+            let cd_hash = Sha256::digest(&cd);
+            let mut signed = ad.clone();
+            signed.extend_from_slice(&cd_hash);
+            let sig = kp.sign(&rng, &signed).unwrap();
+            serde_json::json!({
+                "id": cred_id_b64,
+                "rawId": cred_id_b64,
+                "type": "public-key",
+                "response": {
+                    "authenticatorData": B64URL.encode(&ad),
+                    "clientDataJSON": B64URL.encode(&cd),
+                    "signature": B64URL.encode(sig.as_ref()),
+                    "userHandle": B64URL.encode(hex::decode(&npub).unwrap()),
+                },
+            })
+        };
+
+        // Wrong origin rejected (401)
+        let bad_origin_body = serde_json::to_vec(&serde_json::json!({
+            "challenge_id": cid2,
+            "credential": make_assertion("https://evil.example", 2, &chal2),
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/auth/passkey/login/finish", &bad_origin_body, now).status_code, 401);
+
+        // Fresh valid login succeeds (200) and returns wrapped_vault_b64
+        let ls3: serde_json::Value = serde_json::from_slice(&svc.handle_http_request("POST", "/auth/passkey/login/start", b"{}", now).body).unwrap();
+        let cid3 = ls3["challenge_id"].as_str().unwrap().to_string();
+        let chal3 = ls3["publicKey"]["challenge"].as_str().unwrap().to_string();
+        let ok_body = serde_json::to_vec(&serde_json::json!({
+            "challenge_id": cid3,
+            "credential": make_assertion("https://sionhub.com", 2, &chal3),
+        })).unwrap();
+        let ok_resp = svc.handle_http_request("POST", "/auth/passkey/login/finish", &ok_body, now);
+        assert_eq!(ok_resp.status_code, 200, "login failed: {}", String::from_utf8_lossy(&ok_resp.body));
+        let ok_j: serde_json::Value = serde_json::from_slice(&ok_resp.body).unwrap();
+        assert_eq!(ok_j["npub_hex"], npub);
+        assert_eq!(ok_j["vault_mode"], "pin_vault");
+        assert_eq!(ok_j["wrapped_vault_b64"], env_b64);
+
+        // Replayed login challenge -> 401
+        assert_eq!(svc.handle_http_request("POST", "/auth/passkey/login/finish", &ok_body, now).status_code, 401);
+
+        // Suspended account blocked (403)
+        let mut hdr = BTreeMap::new();
+        hdr.insert("x-sion-admin-token".to_string(), "owner-test-token-123456".to_string());
+        let susp = serde_json::to_vec(&serde_json::json!({ "npub_hex": npub, "suspended": true })).unwrap();
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/admin/users/suspend", &susp, &hdr, now).status_code, 200);
+        let ls4: serde_json::Value = serde_json::from_slice(&svc.handle_http_request("POST", "/auth/passkey/login/start", b"{}", now).body).unwrap();
+        let susp_body = serde_json::to_vec(&serde_json::json!({
+            "challenge_id": ls4["challenge_id"],
+            "credential": make_assertion("https://sionhub.com", 3, ls4["publicKey"]["challenge"].as_str().unwrap()),
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/auth/passkey/login/finish", &susp_body, now).status_code, 403);
+
+        // Admin delete purges passkey -> login returns 404
+        let del = serde_json::to_vec(&serde_json::json!({ "npub_hex": npub })).unwrap();
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/admin/users/delete", &del, &hdr, now).status_code, 200);
+        assert_eq!(svc.state.passkeys.len(), 0);
+
+        // Regression test: per-npub pending reg cap (3) & per-IP login/start isolation
+        let sk2 = SigningKey::from_bytes(&[0x55_u8; 32].into()).unwrap();
+        let npub2 = hex::encode(sk2.verifying_key().to_bytes());
+        let s2_sig = hex::encode(sk2.sign_raw(&passkey::passkey_reg_start_pop_digest(&npub2, now), &[0_u8; 32]).unwrap().to_bytes());
+        let s2_body = serde_json::to_vec(&serde_json::json!({
+            "npub_hex": npub2, "handle": "@bob", "display_name": "Bob",
+            "timestamp_utc": now, "pop_sig_hex": s2_sig,
+        })).unwrap();
+        for _ in 0..passkey::MAX_PENDING_PASSKEY_REGS_PER_NPUB {
+            assert_eq!(svc.handle_http_request("POST", "/auth/passkey/register/start", &s2_body, now).status_code, 200);
+        }
+        assert_eq!(svc.handle_http_request("POST", "/auth/passkey/register/start", &s2_body, now).status_code, 429);
+
+        let mut ip_a = BTreeMap::new();
+        ip_a.insert("x-real-ip".to_string(), "198.51.100.10".to_string());
+        let mut ip_b = BTreeMap::new();
+        ip_b.insert("x-real-ip".to_string(), "198.51.100.20".to_string());
+        for _ in 0..passkey::MAX_PASSKEY_LOGIN_STARTS_PER_MIN {
+            assert_eq!(svc.handle_http_request_with_headers("POST", "/auth/passkey/login/start", b"{}", &ip_a, now).status_code, 200);
+        }
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/auth/passkey/login/start", b"{}", &ip_a, now).status_code, 429);
+        assert_eq!(svc.handle_http_request_with_headers("POST", "/auth/passkey/login/start", b"{}", &ip_b, now).status_code, 200);
     }
 }

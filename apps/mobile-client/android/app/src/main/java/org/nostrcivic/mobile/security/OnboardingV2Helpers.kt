@@ -112,6 +112,94 @@ object OnboardingV2Helpers {
     fun buildPasskeyGetJson(rpId: String, challengeB64Url: String): String =
         """{"challenge":"$challengeB64Url","rpId":"$rpId","allowCredentials":[],"userVerification":"preferred","timeout":60000}"""
 
+    fun passkeyRegStartPopMessage(npubHex: String, tsUtc: Long): String =
+        "SION-PASSKEY-REG-START-V1|${npubHex.trim().lowercase()}|$tsUtc"
+
+    fun passkeyRegFinishPopMessage(npubHex: String, challengeId: String, vaultSha256Hex: String, tsUtc: Long): String =
+        "SION-PASSKEY-REG-FINISH-V1|${npubHex.trim().lowercase()}|${challengeId.trim()}|${vaultSha256Hex.trim().lowercase()}|$tsUtc"
+
+    /**
+     * Encrypts a cross-device passkey vault envelope with the user's Account PIN
+     * (PBKDF2-HMAC-SHA256, 210,000 iterations + AES-256-GCM bound to rpId & npubHex).
+     * Exact wire format shared with Web PWA and Guardian `validate_passkey_vault_envelope`.
+     */
+    fun encryptPinVaultEnvelope(payloadJson: String, pin: String, rpId: String, npubHex: String): String {
+        val cleanPin = pin.trim()
+        val cleanRp = rpId.trim().lowercase()
+        val cleanNpub = npubHex.trim().lowercase()
+        require(cleanPin.length >= 4 && cleanRp.isNotEmpty() && Regex("^[0-9a-f]{64}$").matches(cleanNpub)) {
+            "Invalid PIN vault envelope parameters"
+        }
+        val rng = java.security.SecureRandom()
+        val salt = ByteArray(16).also { rng.nextBytes(it) }
+        val iv = ByteArray(12).also { rng.nextBytes(it) }
+        val spec = javax.crypto.spec.PBEKeySpec(cleanPin.toCharArray(), salt, 210_000, 256)
+        val keyBytes = try {
+            javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+        try {
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                javax.crypto.Cipher.ENCRYPT_MODE,
+                javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                javax.crypto.spec.GCMParameterSpec(128, iv),
+            )
+            cipher.updateAAD("SION-PASSKEY-PINVAULT-V1|$cleanRp|$cleanNpub".toByteArray(Charsets.UTF_8))
+            val ct = cipher.doFinal(payloadJson.toByteArray(Charsets.UTF_8))
+            val b64 = java.util.Base64.getEncoder()
+            val env = org.json.JSONObject()
+                .put("v", 1)
+                .put("mode", "pin_vault")
+                .put("salt_b64", b64.encodeToString(salt))
+                .put("iv_b64", b64.encodeToString(iv))
+                .put("ct_b64", b64.encodeToString(ct))
+                .toString()
+            return b64.encodeToString(env.toByteArray(Charsets.UTF_8))
+        } finally {
+            keyBytes.fill(0)
+        }
+    }
+
+    fun decryptPinVaultEnvelope(wrappedB64: String, pin: String, rpId: String, npubHex: String): String {
+        val cleanPin = pin.trim()
+        val cleanRp = rpId.trim().lowercase()
+        val cleanNpub = npubHex.trim().lowercase()
+        require(cleanPin.length >= 4 && cleanRp.isNotEmpty() && Regex("^[0-9a-f]{64}$").matches(cleanNpub)) {
+            "Invalid PIN vault envelope parameters"
+        }
+        val dec = java.util.Base64.getDecoder()
+        val env = org.json.JSONObject(String(dec.decode(wrappedB64), Charsets.UTF_8))
+        require(env.optInt("v", -1) == 1 && env.optString("mode") == "pin_vault") {
+            "Unsupported vault envelope"
+        }
+        val salt = dec.decode(env.getString("salt_b64"))
+        val iv = dec.decode(env.getString("iv_b64"))
+        val ct = dec.decode(env.getString("ct_b64"))
+        require(salt.size in 16..32 && iv.size == 12 && ct.size >= 16) {
+            "Invalid vault envelope field lengths"
+        }
+        val spec = javax.crypto.spec.PBEKeySpec(cleanPin.toCharArray(), salt, 210_000, 256)
+        val keyBytes = try {
+            javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+        try {
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                javax.crypto.Cipher.DECRYPT_MODE,
+                javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                javax.crypto.spec.GCMParameterSpec(128, iv),
+            )
+            cipher.updateAAD("SION-PASSKEY-PINVAULT-V1|$cleanRp|$cleanNpub".toByteArray(Charsets.UTF_8))
+            return String(cipher.doFinal(ct), Charsets.UTF_8)
+        } finally {
+            keyBytes.fill(0)
+        }
+    }
+
     private fun isBlockedIpv4Parts(a: Int, b: Int, c: Int, d: Int): Boolean {
         if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return true
         if (a == 0 || a == 10 || a == 127) return true
