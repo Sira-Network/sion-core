@@ -330,6 +330,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(_) => return to_async_resp(HttpResponse::err(400, "Bad Request", "invalid email-otp JSON")),
                 };
                 let is_signup = purpose_raw.trim().eq_ignore_ascii_case("signup");
+                if !is_signup && guardian_cosigner::GuardianCosignerService::is_public_origin(&btree_headers) {
+                    return to_async_resp(HttpResponse::err(
+                        403,
+                        "Forbidden",
+                        "Admin sign-in is only available on the Operator Console.",
+                    ));
+                }
+                let allow_altcha_fallback =
+                    std::env::var("SION_DISABLE_ALTCHA_FALLBACK").ok().as_deref() != Some("1");
                 let issued = match svc_h.write() {
                     Ok(mut guard) => {
                         if is_signup {
@@ -338,7 +347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         let cfg = guard.smtp_config().clone();
-                        if is_signup && !cfg.is_configured() {
+                        if is_signup && !cfg.is_configured() && allow_altcha_fallback {
                             return match guard.issue_signup_altcha_fallback(&email_raw, req.now_utc) {
                                 Ok((token, prefix)) => to_async_resp(HttpResponse::json(
                                     200,
@@ -346,11 +355,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &serde_json::json!({
                                         "ok": true,
                                         "sent": false,
-                                        "verified": true,
-                                        "fallback_mode": "altcha_passkey",
+                                        "verified": false,
+                                        "email_verified": false,
+                                        "fallback_mode": "altcha_pow_only",
                                         "signup_proof_token": token,
                                         "email_hash_prefix": prefix,
-                                        "message": "Device verified! Continue setting up your Passkey or PIN.",
+                                        "message": "Device verified (email unavailable). Continue setting up your Passkey or PIN.",
                                     }),
                                 )),
                                 Err(resp) => to_async_resp(resp),
@@ -379,36 +389,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "expires_in_secs": guardian_cosigner::smtp_otp::OTP_TTL_SECS,
                         }),
                     )),
-                    Err(err) if purpose == guardian_cosigner::smtp_otp::OtpPurpose::Signup => {
-                        let code = err.split(':').next().unwrap_or("smtp_error");
-                        eprintln!("guardian smtp otp error (purpose={}): {code}", purpose.as_str());
-                        match svc_h.read() {
-                            Ok(guard) => match guard.issue_signup_altcha_fallback(&to_email, req.now_utc) {
-                                Ok((token, prefix)) => to_async_resp(HttpResponse::json(
-                                    200,
-                                    "OK",
-                                    &serde_json::json!({
-                                        "ok": true,
-                                        "sent": false,
-                                        "verified": true,
-                                        "fallback_mode": "altcha_passkey",
-                                        "signup_proof_token": token,
-                                        "email_hash_prefix": prefix,
-                                        "message": "Device verified! Continue setting up your Passkey or PIN.",
-                                    }),
-                                )),
-                                Err(resp) => to_async_resp(resp),
-                            },
-                            Err(_) => to_async_resp(HttpResponse::err(500, "Internal Server Error", "lock poisoned")),
-                        }
-                    }
                     Err(err) => {
                         let code = err.split(':').next().unwrap_or("smtp_error");
                         eprintln!("guardian smtp otp error (purpose={}): {code}", purpose.as_str());
                         to_async_resp(HttpResponse::err(
-                            502,
-                            "Bad Gateway",
-                            "Verification email could not be sent right now. Use your Owner Pass to sign in.",
+                            503,
+                            "Service Unavailable",
+                            "Verification email could not be sent right now — please retry shortly.",
                         ))
                     }
                 };

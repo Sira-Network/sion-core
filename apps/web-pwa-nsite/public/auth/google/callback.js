@@ -24,8 +24,7 @@
       window.opener.postMessage(payload, window.location.origin);
       delivered = true;
     } catch {}
-  }
-  if (typeof BroadcastChannel !== "undefined") {
+  } else if (typeof BroadcastChannel !== "undefined") {
     try {
       const bc = new BroadcastChannel("sion_google_oidc_v1");
       bc.postMessage(payload);

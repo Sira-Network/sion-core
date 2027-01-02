@@ -186,7 +186,8 @@ fun PhoneNodeScreen(
             }
         }
 
-        // Your Phone Pays for You — Presets & Earnings Advisor (#77)
+        // Your Phone Pays for You — Presets & Earnings Advisor (#77, micro-relay flavours only)
+        if (BuildConfig.ENABLE_MICRO_RELAY) {
         item {
             HorizonCard {
                 Text("YOUR PHONE PAYS FOR YOU — EARNINGS ADVISOR", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold, color = hc.muted)
@@ -284,6 +285,7 @@ fun PhoneNodeScreen(
                     Text("I understand public websites can see my internet address (IP).", style = MaterialTheme.typography.bodySmall, color = hc.muted)
                 }
             }
+        }
         }
 
         // #86 Background Reliability (flavour-isolated: no Doze exemption button on civicPlay)

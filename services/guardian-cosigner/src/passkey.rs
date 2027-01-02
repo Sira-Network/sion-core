@@ -150,7 +150,7 @@ impl PasskeyConfig {
             ])
             .require_resident_key(true)
             .authenticator_attachment(None)
-            .user_verification_policy(UserVerificationPolicy::Preferred)
+            .user_verification_policy(UserVerificationPolicy::Required)
             .reject_synchronised_authenticators(false)
             .exclude_credentials(if exclude_credentials.is_empty() {
                 None
@@ -177,7 +177,7 @@ impl PasskeyConfig {
     ) -> Result<(RequestChallengeResponse, AuthenticationState), String> {
         let core = self.build_core();
         let builder = core
-            .new_challenge_authenticate_builder(Vec::new(), Some(UserVerificationPolicy::Preferred))
+            .new_challenge_authenticate_builder(Vec::new(), Some(UserVerificationPolicy::Required))
             .map_err(|e| format!("passkey auth init failed: {e}"))?;
         core.generate_challenge_authenticate(builder)
             .map_err(|e| format!("passkey auth challenge failed: {e}"))

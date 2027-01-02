@@ -59,6 +59,19 @@ private object StrongBoxApi28Helper {
 class AndroidCaptureKeystoreBackend : CaptureKeystoreBackend {
     companion object {
         private const val PROVIDER = "AndroidKeyStore"
+        private const val ALIAS_PREFIX = "org.sira.sion.c2pa_cap_"
+
+        fun purgeCaptureKeys() {
+            runCatching {
+                val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
+                val aliases = ks.aliases()?.toList().orEmpty()
+                for (alias in aliases) {
+                    if (alias.startsWith(ALIAS_PREFIX)) {
+                        runCatching { ks.deleteEntry(alias) }
+                    }
+                }
+            }
+        }
     }
 
     override fun signWithHardware(

@@ -299,4 +299,11 @@ object OemReliabilityWizard {
             .putLong(KEY_LAST_BANNER_SHOWN_MS, nowMs)
             .apply()
     }
+
+    fun wipeSync(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+    }
 }

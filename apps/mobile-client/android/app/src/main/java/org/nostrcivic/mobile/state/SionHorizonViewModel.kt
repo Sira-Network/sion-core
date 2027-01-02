@@ -137,6 +137,7 @@ data class SocialPost(
     val reporterRole: String,
     val text: String,
     val createdAtSec: Long,
+    val authorHandle: String = "",
     val likes: Int = 0,
     val likedByMe: Boolean = false,
     val reposts: Int = 0,
@@ -321,9 +322,12 @@ class SionHorizonController(
     // Volatile in-memory session PIN (never persisted; wiped on lock/duress)
     @Volatile private var unlockedSessionPin: String = ""
 
+    private val authorProfiles = LinkedHashMap<String, AuthorProfile>(64, 0.75f, true)
+    private val authorProfileLock = Any()
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<HorizonUiState> = _state.asStateFlow()
     private data class MarmotDmSession(val roomId: String, val sentCount: Int, val hTag: String)
+    private data class AuthorProfile(val name: String, val handle: String, val createdAt: Long)
     private val peerKeyPackages = LinkedHashMap<String, String>()
     private val marmotDmRooms = LinkedHashMap<String, MarmotDmSession>()
     private val handledWelcomeIds = LinkedHashSet<String>()
@@ -338,6 +342,15 @@ class SionHorizonController(
             blossomCacheBytes = 0
         }
     }
+    @Volatile var onDuressWipeHook: () -> Unit = {}
+    @Volatile var onSignOutHook: () -> Unit = {}
+    @Volatile var onClearUiCachesHook: () -> Unit = {}
+    private var searchJob: Job? = null
+    private val myReactionEventIds = LinkedHashMap<String, String>()
+    private val myRepostEventIds = LinkedHashMap<String, String>()
+    private val seenReactionRepostEventIds = LinkedHashSet<String>()
+    private val outboxLock = Any()
+
     private var myPubkeyHex: String = (vault.getUnsealedSecret("guardian_npub_hex") ?: "").trim().lowercase()
     private var privateFollowsUpdatedAt: Long = vault.getString("private_follows_updated_at")?.toLongOrNull() ?: 0L
     private var ownMarmotKpPublished = false
@@ -362,7 +375,11 @@ class SionHorizonController(
         private const val GUARDIAN_SHARE_KEY = "guardian_cloud_share"
         private const val GUARDIAN_NPUB_KEY = "guardian_npub_hex"
         private const val HAS_DURESS_PIN_KEY = "has_duress_pin"
+        private const val PENDING_OUTBOX_KEY = "pending_outbox_v1"
+        private const val MAX_OUTBOX_ITEMS = 50
+        private const val MAX_OUTBOX_BYTES = 512 * 1024
         private const val GUARDIAN_BASE_URL = "https://sionhub.com/api/guardian"
+        private const val COMPLIANCE_UPLOAD_URL = "https://sionhub.com/api/compliance/v1/media/upload"
         private const val GOOGLE_OIDC_REDIRECT_URI = "https://sionhub.com/auth/google/callback"
         private const val GOOGLE_OIDC_TTL_MS = 300_000L
     }
@@ -493,7 +510,7 @@ class SionHorizonController(
             handle = savedHandle,
             hasPinsConfigured = hasVaultSnapshot,
             hasDuressPinConfigured = savedHasDuress,
-            guardianSynced = savedGuardianSynced,
+            guardianSynced = vault.getBoolean("guardian_synced", savedGuardianSynced),
             onboardingComplete = savedOnboardingComplete,
             externalBunkerConnected = savedBunkerConnected,
             backupConfirmed = savedBackupConfirmed,
@@ -683,12 +700,140 @@ class SionHorizonController(
         _state.update { it.copy(feedSort = sort) }
     }
 
+    private fun loadOutboxFrames(): MutableList<String> {
+        val raw = vault.getUnsealedSecret(PENDING_OUTBOX_KEY) ?: return mutableListOf()
+        return runCatching {
+            val arr = JSONArray(raw)
+            MutableList(arr.length().coerceAtMost(MAX_OUTBOX_ITEMS)) { i -> arr.optString(i) }
+                .filterTo(mutableListOf()) { it.isNotBlank() }
+        }.getOrDefault(mutableListOf())
+    }
+
+    private fun saveOutboxFrames(frames: List<String>) {
+        if (frames.isEmpty()) {
+            vault.remove(PENDING_OUTBOX_KEY)
+            _state.update { it.copy(pendingOutboxCount = 0) }
+            return
+        }
+        val capped = frames.takeLast(MAX_OUTBOX_ITEMS)
+        val arr = JSONArray()
+        var total = 0
+        for (f in capped) {
+            total += f.length
+            if (total > MAX_OUTBOX_BYTES) break
+            arr.put(f)
+        }
+        vault.putSealedSecret(PENDING_OUTBOX_KEY, arr.toString())
+        _state.update { it.copy(pendingOutboxCount = arr.length()) }
+    }
+
+    private fun clearOutbox() {
+        synchronized(outboxLock) {
+            vault.remove(PENDING_OUTBOX_KEY)
+        }
+        _state.update { it.copy(pendingOutboxCount = 0) }
+    }
+
+    private fun publishOrQueueSignedEvent(signedEvent: JSONObject): Boolean {
+        val frame = JSONArray().put("EVENT").put(signedEvent).toString()
+        val sent = networkClient?.sendEventFrame(frame) ?: false
+        if (!sent) {
+            synchronized(outboxLock) {
+                val cur = loadOutboxFrames()
+                cur.add(frame)
+                saveOutboxFrames(cur)
+            }
+        }
+        return sent
+    }
+
+    private fun flushOutbox() {
+        val client = networkClient ?: return
+        val remaining = mutableListOf<String>()
+        val snapshot = synchronized(outboxLock) { loadOutboxFrames() }
+        if (snapshot.isEmpty()) return
+        for (frame in snapshot) {
+            if (!client.sendEventFrame(frame)) {
+                remaining.add(frame)
+            }
+        }
+        synchronized(outboxLock) { saveOutboxFrames(remaining) }
+    }
+
+    private suspend fun signEventWithGuardianOrVault(
+        kind: Int,
+        tags: List<List<String>>,
+        content: String,
+        nowUtc: Long = wallClockMs() / 1000L
+    ): Result<JSONObject> {
+        if (_state.value.guardianSynced) {
+            val client = networkClient ?: return Result.failure(IllegalStateException("Network client unavailable."))
+            val tokInfo = engineRepo.getGuardianAuthToken().getOrElse { return Result.failure(it) }
+            val npubHex = tokInfo.optString("npub_xonly_hex")
+            val authTok = tokInfo.optString("auth_token")
+            if (npubHex.length != 64 || authTok.isBlank()) {
+                return Result.failure(IllegalStateException("Guardian session token unavailable."))
+            }
+            val r1Body = JSONObject()
+                .put("npub_hex", npubHex)
+                .put("auth_token", authTok)
+                .toString()
+            val r1Str = client.postBoundedJson("$GUARDIAN_BASE_URL/round1", r1Body).getOrElse {
+                return Result.failure(IllegalStateException("Could not reach Guardian signer — action not downgraded: ${it.message}"))
+            }
+            val r1 = JSONObject(r1Str)
+            val begun = engineRepo.frostrRemoteSignBegin(
+                createdAt = nowUtc,
+                kind = kind,
+                tags = tags,
+                content = content,
+                guardianCommitment = r1.getJSONObject("commitment")
+            ).getOrElse { return Result.failure(it) }
+            val r2Body = JSONObject()
+                .put("npub_hex", npubHex)
+                .put("auth_token", authTok)
+                .put("session_id", r1.getString("session_id"))
+                .put("signing_package", begun.getJSONObject("signing_package"))
+                .toString()
+            val r2Str = client.postBoundedJson("$GUARDIAN_BASE_URL/round2", r2Body).getOrElse {
+                return Result.failure(IllegalStateException("Guardian round2 failed — action not downgraded: ${it.message}"))
+            }
+            val r2 = JSONObject(r2Str)
+            return engineRepo.frostrRemoteSignFinish(
+                localSessionId = begun.getString("local_session_id"),
+                guardianPartialSig = r2.getJSONObject("partial_signature")
+            )
+        }
+        return if (kind == 1 && tags.none { it.firstOrNull() == "e" || it.firstOrNull() == "quarantined-media" }) {
+            val aiEdited = tags.any { it.firstOrNull() == "ai" }
+            engineRepo.signSocialNote(content, _state.value.selectedWardId, _state.value.reporterRole, aiEdited, nowUtc)
+        } else {
+            engineRepo.signPrivacyEvent(kind, tags, content, nowUtc)
+        }
+    }
+
+    private suspend fun uploadPhotoToCompliance(jpegBytes: ByteArray): Result<JSONObject> {
+        val client = networkClient ?: return Result.failure(IllegalStateException("Network unavailable"))
+        if (jpegBytes.size > 12 * 1024 * 1024) {
+            return Result.failure(IllegalArgumentException("Photo exceeds 12 MiB limit."))
+        }
+        val b64 = java.util.Base64.getEncoder().encodeToString(jpegBytes)
+        val body = JSONObject()
+            .put("mime_type", "image/jpeg")
+            .put("filename", "photo.jpg")
+            .put("image_base64", b64)
+            .toString()
+        return client.postBoundedJson(COMPLIANCE_UPLOAD_URL, body).mapCatching { JSONObject(it) }
+    }
+
     fun setSearchQuery(q: String) {
         if (!isUnlocked()) return
         _state.update { it.copy(searchQuery = q.take(80)) }
+        searchJob?.cancel()
         val clean = q.trim()
         if (clean.length >= 2) {
-            ioScope.launch(ioDispatcher) {
+            searchJob = ioScope.launch(ioDispatcher) {
+                kotlinx.coroutines.delay(300L)
                 val client = networkClient ?: return@launch
                 val encoded = java.net.URLEncoder.encode(clean, "UTF-8")
                 client.fetchBoundedJson("https://sionhub.com/api/search?q=$encoded&limit=30").onSuccess { raw ->
@@ -759,10 +904,12 @@ class SionHorizonController(
                 .put("name", _state.value.displayName)
                 .put("pubkeyHex", vault.getUnsealedSecret(GUARDIAN_NPUB_KEY) ?: "")
                 .put("snapshot", snap)
+                .put("guardianEnrolled", _state.value.guardianSynced)
                 .toString()
             val ct = org.nostrcivic.mobile.security.QrPairingCodec.encryptPairingPayload(
                 payload,
-                org.nostrcivic.mobile.security.QrPairingCodec.hexToBytes(keyHex)
+                org.nostrcivic.mobile.security.QrPairingCodec.hexToBytes(keyHex),
+                aad = "SION-QR-PAIR-V2|$claimSha"
             )
             val body = JSONObject()
                 .put("ciphertext_b64", ct)
@@ -819,6 +966,86 @@ class SionHorizonController(
         _state.update { it.copy(pendingOverwritePairCode = null) }
     }
 
+    internal fun applyPairedPayloadJson(decoded: JSONObject): Result<Unit> {
+        val snap = decoded.optString("snapshot", "").trim()
+        val hasGuardian = decoded.optBoolean("guardianEnrolled", false)
+        if (snap.isNotBlank()) {
+            // Validate & seal to Hardware Keystore FIRST, rolling back Keystore if Rust rejects the snapshot
+            val prevSnap = vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY)
+            if (!vault.putSealedSecret(VAULT_SNAPSHOT_KEY, snap)) {
+                return Result.failure(IllegalStateException("Hardware Keystore could not seal paired vault."))
+            }
+            synchronized(unlockLock) {
+                vaultImportJob?.cancel()
+                vaultImportJob = null
+            }
+            engineRepo.importVaultSnapshot(snap).getOrElse { err ->
+                if (prevSnap != null) vault.putSealedSecret(VAULT_SNAPSHOT_KEY, prevSnap)
+                else vault.remove(VAULT_SNAPSHOT_KEY)
+                return Result.failure(err)
+            }
+            vault.remove("biometric_sealed_pin")
+            vault.remove(GUARDIAN_SHARE_KEY)
+            clearOutbox()
+            synchronized(marmotDmRooms) { marmotDmRooms.clear() }
+            synchronized(handledWelcomeIds) { handledWelcomeIds.clear() }
+            synchronized(peerKeyPackages) { peerKeyPackages.clear() }
+            synchronized(authorProfileLock) { authorProfiles.clear() }
+            synchronized(myReactionEventIds) { myReactionEventIds.clear() }
+            synchronized(myRepostEventIds) { myRepostEventIds.clear() }
+            synchronized(seenReactionRepostEventIds) { seenReactionRepostEventIds.clear() }
+            clearBlossomImageCache()
+            onClearUiCachesHook()
+            privateFollowsUpdatedAt = 0L
+            ownMarmotKpPublished = false
+            vault.putBoolean(BIOMETRIC_ENABLED_KEY, false)
+            vault.putBoolean(HAS_DURESS_PIN_KEY, false)
+            vault.putBoolean("guardian_synced", hasGuardian)
+            synchronized(unlockLock) {
+                clearLockoutStateLocked()
+                unlockedSessionPin = ""
+            }
+            vault.putBooleanSync(VAULT_LOCKED_KEY, true)
+        }
+        val dName = decoded.optString("name", "").take(40)
+        val dHandle = decoded.optString("handle", "").take(32)
+        val dPub = decoded.optString("pubkeyHex", "")
+        if (dName.isNotBlank()) vault.putString("display_name", dName)
+        if (dHandle.isNotBlank()) vault.putString("handle", dHandle)
+        if (dPub.length == 64) {
+            vault.putSealedSecret(GUARDIAN_NPUB_KEY, dPub)
+            myPubkeyHex = dPub.lowercase()
+        } else if (snap.isNotBlank()) {
+            vault.remove(GUARDIAN_NPUB_KEY)
+            myPubkeyHex = ""
+        }
+        vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
+        _state.update {
+            it.copy(
+                displayName = dName.ifBlank { it.displayName },
+                handle = dHandle.ifBlank { it.handle },
+                hasPinsConfigured = snap.isNotBlank() || it.hasPinsConfigured,
+                guardianSynced = if (snap.isNotBlank()) hasGuardian else it.guardianSynced,
+                biometricEnabled = if (snap.isNotBlank()) false else it.biometricEnabled,
+                hasDuressPinConfigured = if (snap.isNotBlank()) false else it.hasDuressPinConfigured,
+                directMessages = if (snap.isNotBlank()) emptyList() else it.directMessages,
+                chatRooms = if (snap.isNotBlank()) emptyList() else it.chatRooms,
+                followingPubkeys = if (snap.isNotBlank()) emptySet() else it.followingPubkeys,
+                onboardingComplete = true,
+                showOnboardingSheet = false,
+                onboardingPromptReason = null,
+                showAdvancedDialog = false,
+                vaultMode = if (snap.isNotBlank()) VaultMode.LOCKED else it.vaultMode,
+                errorBanner = null,
+                statusToast = if (snap.isNotBlank()) "Device linked! Enter your Account PIN to unlock." else "Device linked!"
+            )
+        }
+        if (snap.isBlank() && myPubkeyHex.length == 64) {
+            syncAssignedHandleFromGuardian()
+        }
+        return Result.success(Unit)
+    }
+
     private fun applyPairCode(result: org.nostrcivic.mobile.security.QrScanResult.PairCode) {
         ioScope.launch(ioDispatcher) {
             val body = JSONObject()
@@ -829,40 +1056,15 @@ class SionHorizonController(
             client.postBoundedJson("$GUARDIAN_BASE_URL/pair/claim", body).onSuccess { respStr ->
                 runCatching {
                     val ct = JSONObject(respStr).getString("ciphertext_b64")
+                    val keyBytes = org.nostrcivic.mobile.security.QrPairingCodec.hexToBytes(result.keyHex)
+                    val claimSha = org.nostrcivic.mobile.security.QrPairingCodec.sha256Hex(result.claimToken)
                     val decodedStr = org.nostrcivic.mobile.security.QrPairingCodec.decryptPairingPayload(
                         ct,
-                        org.nostrcivic.mobile.security.QrPairingCodec.hexToBytes(result.keyHex),
-                        aad = "SION-QR-PAIR-V1|${result.pairId}",
-                        allowLegacyNoAad = true
+                        keyBytes,
+                        aad = "SION-QR-PAIR-V2|$claimSha",
+                        allowLegacyNoAad = false
                     )
-                    val decoded = JSONObject(decodedStr)
-                    val snap = decoded.optString("snapshot", "")
-                    if (snap.isNotBlank()) {
-                        vault.putSealedSecret(VAULT_SNAPSHOT_KEY, snap)
-                        vault.putBooleanSync(VAULT_LOCKED_KEY, true)
-                    }
-                    val dName = decoded.optString("name", "").take(40)
-                    val dHandle = decoded.optString("handle", "").take(32)
-                    val dPub = decoded.optString("pubkeyHex", "")
-                    if (dName.isNotBlank()) vault.putString("display_name", dName)
-                    if (dHandle.isNotBlank()) vault.putString("handle", dHandle)
-                    if (dPub.length == 64) {
-                        vault.putSealedSecret(GUARDIAN_NPUB_KEY, dPub)
-                        myPubkeyHex = dPub.lowercase()
-                    }
-                    vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
-                    _state.update {
-                        it.copy(
-                            displayName = dName.ifBlank { it.displayName },
-                            handle = dHandle.ifBlank { it.handle },
-                            hasPinsConfigured = snap.isNotBlank() || it.hasPinsConfigured,
-                            onboardingComplete = true,
-                            vaultMode = if (snap.isNotBlank()) VaultMode.LOCKED else it.vaultMode,
-                            showAdvancedDialog = false,
-                            errorBanner = null,
-                            statusToast = if (snap.isNotBlank()) "Device linked! Enter your Account PIN to unlock." else "Device linked!"
-                        )
-                    }
+                    applyPairedPayloadJson(JSONObject(decodedStr)).getOrThrow()
                 }.onFailure { err ->
                     _state.update { it.copy(errorBanner = "Device linking failed: ${err.message}", pairStatusMessage = "Device linking failed: ${err.message}") }
                 }
@@ -1093,9 +1295,16 @@ class SionHorizonController(
         synchronized(marmotDmRooms) { marmotDmRooms.clear() }
         synchronized(handledWelcomeIds) { handledWelcomeIds.clear() }
         synchronized(peerKeyPackages) { peerKeyPackages.clear() }
+        synchronized(authorProfileLock) { authorProfiles.clear() }
+        clearOutbox()
+        synchronized(myReactionEventIds) { myReactionEventIds.clear() }
+        synchronized(myRepostEventIds) { myRepostEventIds.clear() }
+        synchronized(seenReactionRepostEventIds) { seenReactionRepostEventIds.clear() }
         clearBlossomImageCache()
+        onClearUiCachesHook()
         privateFollowsUpdatedAt = 0L
         myPubkeyHex = ""
+        onSignOutHook()
         _state.update {
             it.copy(
                 vaultMode = VaultMode.UNLOCKED,
@@ -1175,7 +1384,8 @@ class SionHorizonController(
                 .toString()
             client.postBoundedJson("$GUARDIAN_BASE_URL/auth/email-otp/request", body).onSuccess { respStr ->
                 val obj = runCatching { JSONObject(respStr) }.getOrNull()
-                if (obj?.optString("fallback_mode") == "altcha_passkey" && obj.optBoolean("verified", false)) {
+                val fbMode = obj?.optString("fallback_mode", "").orEmpty()
+                if (obj != null && (fbMode == "altcha_pow_only" || fbMode == "altcha_passkey") && obj.optString("signup_proof_token", "").isNotBlank()) {
                     val tok = obj.optString("signup_proof_token", "")
                     if (tok.isNotBlank()) vault.putSealedSecret("signup_email_proof_token", tok)
                     _state.update {
@@ -1224,18 +1434,10 @@ class SionHorizonController(
             _state.update { it.copy(bunkerStatus = parsed.error, errorBanner = parsed.error) }
             return
         }
-        vault.putString("external_bunker_pubkey", parsed.pubkeyHex)
-        vault.putStringSet("external_bunker_relays", parsed.relays.toSet())
-        vault.putBoolean(ONBOARDING_COMPLETE_KEY, true)
         _state.update {
             it.copy(
-                externalBunkerConnected = true,
-                onboardingComplete = true,
-                showOnboardingSheet = false,
-                onboardingPromptReason = null,
-                bunkerStatus = "Verified signer ${parsed.pubkeyHex.take(10)}… on ${parsed.relays.size} wss:// relay(s).",
-                errorBanner = null,
-                statusToast = "✓ External signer saved."
+                bunkerStatus = "External bunker signing is available on Web (sionhub.com). Use Scan QR Link on Android to sign in safely.",
+                errorBanner = "Use Scan QR Link on Android — remote bunker signing is Web-only in this build."
             )
         }
     }
@@ -1393,8 +1595,14 @@ class SionHorizonController(
 
     fun setRelayConnected(connected: Boolean, url: String?) {
         _state.update { it.copy(relayLive = connected, relayEndpoint = url ?: it.relayEndpoint) }
+        if (connected) {
+            ioScope.launch(ioDispatcher) { flushOutbox() }
+        }
         if (connected && isSignedIn() && !ownMarmotKpPublished) {
             publishOwnMarmotKeyPackage()
+        }
+        if (connected && isSignedIn()) {
+            syncAssignedHandleFromGuardian()
         }
     }
 
@@ -1414,9 +1622,149 @@ class SionHorizonController(
         }
     }
 
+    internal fun getCachedAuthorProfileForTest(pubkeyHex: String): Pair<String, String>? {
+        val key = pubkeyHex.trim().lowercase()
+        synchronized(authorProfileLock) {
+            return authorProfiles[key]?.let { it.name to it.handle }
+        }
+    }
+
+    private fun upsertAuthorProfile(pubkeyHex: String, name: String, handle: String, createdAt: Long): Boolean {
+        val key = pubkeyHex.trim().lowercase()
+        if (key.length != 64) return false
+        synchronized(authorProfileLock) {
+            val prev = authorProfiles[key]
+            if (prev != null && prev.createdAt > createdAt) return false
+            authorProfiles[key] = AuthorProfile(name.take(40), handle.take(32), createdAt)
+            if (authorProfiles.size > 500) {
+                val it = authorProfiles.entries.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+        return true
+    }
+
+    private fun publishOwnProfileMetadata() {
+        if (!isUnlocked() || !isSignedIn()) return
+        val s = _state.value
+        val cleanHandle = s.handle.trim().trimStart('@').lowercase()
+        val meta = JSONObject()
+            .put("name", s.displayName)
+            .put("display_name", s.displayName)
+            .put("handle", if (cleanHandle.isNotBlank()) "@$cleanHandle" else s.handle)
+        if (Regex("^[a-z0-9][a-z0-9_-]{1,22}[a-z0-9]$").matches(cleanHandle)) {
+            meta.put("nip05", "$cleanHandle@siranetwork.org")
+        }
+        val nowSec = wallClockMs() / 1000L
+        if (myPubkeyHex.length == 64) {
+            upsertAuthorProfile(myPubkeyHex, s.displayName, meta.optString("handle"), nowSec)
+        }
+        ioScope.launch(ioDispatcher) {
+            signEventWithGuardianOrVault(
+                kind = 0,
+                tags = emptyList(),
+                content = meta.toString(),
+                nowUtc = nowSec
+            ).onSuccess { signedEv ->
+                publishOrQueueSignedEvent(signedEv)
+            }
+        }
+    }
+
+    internal fun applySyncedGuardianHandle(rawHandle: String, publishKind0: Boolean = true): Boolean {
+        val clean = rawHandle.trim().trimStart('@').lowercase()
+        if (!Regex("^[a-z0-9][a-z0-9_-]{1,22}[a-z0-9]$").matches(clean)) return false
+        val authHandle = "@$clean"
+        val cur = _state.value
+        val oldHandleNoAt = cur.handle.trim().trimStart('@').lowercase()
+        val handleChanged = cur.handle.trim().lowercase() != authHandle
+        val nextName = if (
+            handleChanged &&
+            (cur.displayName.isBlank() ||
+                cur.displayName == "Citizen" ||
+                cur.displayName == "Neighborhood Member" ||
+                cur.displayName.lowercase() == oldHandleNoAt)
+        ) {
+            clean
+        } else {
+            cur.displayName
+        }
+        if (handleChanged) {
+            vault.putString("handle", authHandle)
+            if (nextName != cur.displayName) {
+                vault.putString("display_name", nextName)
+            }
+        }
+        val nowSec = wallClockMs() / 1000L
+        if (myPubkeyHex.length == 64) {
+            upsertAuthorProfile(myPubkeyHex, nextName, authHandle, nowSec)
+        }
+        _state.update { s ->
+            val updatedPosts = if (myPubkeyHex.length == 64) {
+                s.posts.map { p ->
+                    if (p.authorPubkey.equals(myPubkeyHex, ignoreCase = true)) {
+                        p.copy(author = nextName, authorHandle = authHandle)
+                    } else p
+                }
+            } else s.posts
+            s.copy(
+                displayName = nextName,
+                handle = authHandle,
+                posts = updatedPosts
+            )
+        }
+        if (publishKind0 && isUnlocked()) {
+            publishOwnProfileMetadata()
+        }
+        return true
+    }
+
+    fun syncAssignedHandleFromGuardian() {
+        if (!isSignedIn() || myPubkeyHex.length != 64) return
+        val pk = myPubkeyHex.lowercase()
+        ioScope.launch(ioDispatcher) {
+            val client = networkClient ?: return@launch
+            client.fetchBoundedJson("$GUARDIAN_BASE_URL/handles/by-pubkey?pubkey=$pk").onSuccess { raw ->
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@onSuccess
+                if (obj.optBoolean("found", false)) {
+                    val h = obj.optString("handle", "")
+                    if (h.isNotBlank()) {
+                        applySyncedGuardianHandle(h, publishKind0 = true)
+                    }
+                }
+            }
+        }
+    }
+
     fun onIncomingRelayEvent(ev: RelayPostEvent) {
         if (!isUnlocked()) return
         when (ev.kind) {
+            0 -> {
+                val authorPk = ev.pubkey.trim().lowercase()
+                if (authorPk.length == 64 && ev.content.length in 2..4096) {
+                    runCatching {
+                        val meta = JSONObject(ev.content)
+                        val name = meta.optString("display_name").ifBlank { meta.optString("name", "Member") }.take(40)
+                        val handle = meta.optString("handle", "@${authorPk.take(8)}").take(32)
+                        val ts = if (ev.createdAt > 0) ev.createdAt else 0L
+                        if (upsertAuthorProfile(authorPk, name, handle, ts)) {
+                            _state.update { s ->
+                                s.copy(
+                                    posts = s.posts.map { p ->
+                                        if (p.authorPubkey.equals(authorPk, ignoreCase = true)) {
+                                            p.copy(author = name, authorHandle = handle)
+                                        } else p
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+                return
+            }
             443 -> {
                 val peerPk = ev.pubkey.trim().lowercase()
                 if (peerPk.length == 64 && ev.content.isNotBlank() && ev.content.length < 4096) {
@@ -1553,17 +1901,141 @@ class SionHorizonController(
                 return
             }
         }
+        val clean = ev.content.trim()
+        when (ev.kind) {
+            1 -> {
+                val replyTarget = ev.eTag
+                if (!replyTarget.isNullOrBlank() && Regex("^[0-9a-fA-F]{64}$").matches(replyTarget) && clean.isNotEmpty()) {
+                    val cachedProfile = synchronized(authorProfileLock) {
+                        authorProfiles[ev.pubkey.trim().lowercase()]
+                    }
+                    val replyAuthor = cachedProfile?.name ?: "Member ${ev.pubkey.take(6)}"
+                    _state.update { s ->
+                        if (s.posts.none { it.id.equals(replyTarget, ignoreCase = true) }) return@update s
+                        s.copy(
+                            posts = s.posts.map { p ->
+                                if (!p.id.equals(replyTarget, ignoreCase = true)) p
+                                else if (p.replies.any { it.id == ev.id }) p
+                                else p.copy(replies = p.replies + SocialReply(ev.id, replyAuthor, clean.take(280)))
+                            }
+                        )
+                    }
+                    return
+                }
+            }
+            6 -> {
+                val evId = ev.id.trim()
+                if (evId.isNotEmpty()) {
+                    synchronized(seenReactionRepostEventIds) {
+                        if (evId in seenReactionRepostEventIds) return
+                        if (seenReactionRepostEventIds.size >= 2000) {
+                            seenReactionRepostEventIds.firstOrNull()?.let { seenReactionRepostEventIds.remove(it) }
+                        }
+                        seenReactionRepostEventIds.add(evId)
+                    }
+                }
+                val targetId = ev.eTag
+                if (!targetId.isNullOrBlank()) {
+                    _state.update { s ->
+                        s.copy(posts = s.posts.map { p ->
+                            if (p.id.equals(targetId, ignoreCase = true)) p.copy(reposts = p.reposts + 1) else p
+                        })
+                    }
+                }
+                return
+            }
+            7 -> {
+                val evId = ev.id.trim()
+                if (evId.isNotEmpty()) {
+                    synchronized(seenReactionRepostEventIds) {
+                        if (evId in seenReactionRepostEventIds) return
+                        if (seenReactionRepostEventIds.size >= 2000) {
+                            seenReactionRepostEventIds.firstOrNull()?.let { seenReactionRepostEventIds.remove(it) }
+                        }
+                        seenReactionRepostEventIds.add(evId)
+                    }
+                }
+                val targetId = ev.eTag
+                val rx = CivicReactionType.fromCode(ev.civicReactionTag) ?: CivicReactionType.SUPPORT
+                if (!targetId.isNullOrBlank()) {
+                    _state.update { s ->
+                        val updatedPosts = s.posts.map { p ->
+                            if (!p.id.equals(targetId, ignoreCase = true)) p
+                            else {
+                                val nextCounts = p.reactionCounts.toMutableMap()
+                                nextCounts[rx] = (nextCounts[rx] ?: 0) + 1
+                                p.copy(
+                                    reactionCounts = nextCounts,
+                                    likes = if (rx == CivicReactionType.SUPPORT) p.likes + 1 else p.likes
+                                )
+                            }
+                        }
+                        val updatedIssues = s.issues.map { iss ->
+                            if (iss.id == targetId) iss.copy(cosigns = iss.cosigns + 1) else iss
+                        }
+                        s.copy(posts = updatedPosts, issues = updatedIssues)
+                    }
+                }
+                return
+            }
+            1068 -> {
+                if (ev.optionTags.size >= 2 && clean.isNotEmpty()) {
+                    _state.update { s ->
+                        if (s.polls.any { it.id == ev.id }) s
+                        else s.copy(
+                            polls = listOf(
+                                PollItem(
+                                    id = ev.id,
+                                    question = clean.take(120),
+                                    options = ev.optionTags.map { (_, label) -> label.take(50) to 0 }
+                                )
+                            ) + s.polls.take(49)
+                        )
+                    }
+                }
+                return
+            }
+            33880 -> {
+                val title = ev.titleTag?.take(100) ?: clean.take(100)
+                if (title.isNotEmpty()) {
+                    _state.update { s ->
+                        if (s.issues.any { it.id == ev.id }) s
+                        else s.copy(
+                            issues = listOf(
+                                CivicIssueItem(
+                                    id = ev.id,
+                                    ruleId = ev.ruleTag ?: "INFRA_GEN_001",
+                                    categoryLabel = ev.ruleTag ?: "Civic Issue",
+                                    title = title,
+                                    summary = clean.take(500),
+                                    wardId = ev.wardTag ?: s.selectedWardId,
+                                    geohash7 = ev.gTag ?: s.selectedGeohash7,
+                                    reporterRole = "resident",
+                                    slaDays = ev.slaTag ?: 3,
+                                    cosigns = 1
+                                )
+                            ) + s.issues.take(99)
+                        )
+                    }
+                }
+                return
+            }
+        }
         if (ev.content.isBlank() && ev.mediaAttachments.isEmpty() && ev.quarantinedMedia.isEmpty()) return
         val existing = _state.value.posts
         if (existing.any { it.id == ev.id }) return
+        val cachedProfile = synchronized(authorProfileLock) {
+            authorProfiles[ev.pubkey.trim().lowercase()]
+        }
         val post = SocialPost(
             id = ev.id,
-            author = "Member ${ev.pubkey.take(6)}",
+            author = cachedProfile?.name ?: "Member ${ev.pubkey.take(6)}",
             authorPubkey = ev.pubkey,
             wardId = ev.wardTag ?: _state.value.selectedWardId,
             reporterRole = "resident",
             text = ev.content.take(500),
             createdAtSec = if (ev.createdAt > 0) ev.createdAt else System.currentTimeMillis() / 1000L,
+            authorHandle = cachedProfile?.handle ?: "@${ev.pubkey.take(8)}",
             fromRelay = true,
             mediaAttachments = ev.mediaAttachments,
             quarantinedMedia = ev.quarantinedMedia
@@ -1675,19 +2147,43 @@ class SionHorizonController(
         }
     }
 
-    fun publishPost(text: String, aiEdited: Boolean = false, attachmentNote: String? = null) {
+    fun publishPost(
+        text: String,
+        aiEdited: Boolean = false,
+        attachmentNote: String? = null,
+        photoAttachment: PhotoAttachment? = null
+    ) {
         if (!isUnlocked()) return
         if (!requireSignedIn("Sign in or create an account to share a post.")) return
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() && photoAttachment == null) return
         val s = _state.value
-        val nowSec = System.currentTimeMillis() / 1000L
+        val nowSec = wallClockMs() / 1000L
         ioScope.launch(ioDispatcher) {
-            val signedRes = engineRepo.signSocialNote(
+            val tags = mutableListOf(
+                listOf("ward", s.selectedWardId),
+                listOf("role", s.reporterRole)
+            )
+            if (aiEdited) tags.add(listOf("ai", "edited"))
+            var resolvedNote = attachmentNote
+            if (photoAttachment != null) {
+                val up = uploadPhotoToCompliance(photoAttachment.jpegBytes)
+                up.onSuccess { obj ->
+                    val sha = obj.optString("sha256_hex", "")
+                    val verdict = obj.optString("verdict", "pending_human_review_2h")
+                    if (sha.isNotBlank()) {
+                        tags.add(listOf("quarantined-media", sha, "image/jpeg", verdict))
+                        resolvedNote = "Photo submitted for safety review (${photoAttachment.jpegBytes.size / 1024} KB)"
+                    }
+                }.onFailure { err ->
+                    _state.update { it.copy(errorBanner = "Photo upload failed: ${err.message}") }
+                    return@launch
+                }
+            }
+            val signedRes = signEventWithGuardianOrVault(
+                kind = 1,
+                tags = tags,
                 content = trimmed.take(500),
-                wardId = s.selectedWardId,
-                reporterRole = s.reporterRole,
-                aiEdited = aiEdited,
                 nowUtc = nowSec
             )
             val signedEvent = signedRes.getOrElse { err ->
@@ -1702,9 +2198,7 @@ class SionHorizonController(
                 _state.update { it.copy(errorBanner = "Signed event missing required id/pubkey.") }
                 return@launch
             }
-            val sent = networkClient?.sendEventFrame(
-                JSONArray().put("EVENT").put(signedEvent).toString()
-            ) ?: false
+            val sent = publishOrQueueSignedEvent(signedEvent)
             val post = SocialPost(
                 id = postId,
                 author = s.displayName,
@@ -1713,14 +2207,14 @@ class SionHorizonController(
                 reporterRole = s.reporterRole,
                 text = trimmed.take(500),
                 createdAtSec = nowSec,
+                authorHandle = s.handle,
                 aiEdited = aiEdited,
-                attachmentNote = attachmentNote
+                attachmentNote = resolvedNote
             )
             _state.update {
                 it.copy(
                     posts = listOf(post) + it.posts,
                     communityCredits = it.communityCredits + 5,
-                    pendingOutboxCount = if (sent) it.pendingOutboxCount else it.pendingOutboxCount + 1,
                     errorBanner = null,
                     statusToast = if (sent) "Signed & posted live to relay (+5 pts)" else "Signed locally — queued for relay (+5 pts)"
                 )
@@ -1731,6 +2225,9 @@ class SionHorizonController(
     fun toggleReaction(postId: String, reaction: CivicReactionType) {
         if (!isUnlocked()) return
         if (!requireSignedIn("Sign in or create an account to react to posts.")) return
+        val targetPost = _state.value.posts.firstOrNull { it.id == postId }
+        val wasActive = targetPost?.let { reaction in it.myReactions || (reaction == CivicReactionType.SUPPORT && it.likedByMe) } ?: false
+        val rxKey = "$postId:${reaction.code}"
         _state.update { s ->
             s.copy(
                 posts = s.posts.map { p ->
@@ -1751,6 +2248,28 @@ class SionHorizonController(
                 }
             )
         }
+        if (Regex("^[0-9a-fA-F]{64}$").matches(postId)) {
+            ioScope.launch(ioDispatcher) {
+                if (wasActive) {
+                    val prevEvId = synchronized(myReactionEventIds) { myReactionEventIds.remove(rxKey) }
+                    if (!prevEvId.isNullOrBlank()) {
+                        signEventWithGuardianOrVault(5, listOf(listOf("e", prevEvId)), "undo reaction")
+                            .onSuccess { publishOrQueueSignedEvent(it) }
+                    }
+                } else {
+                    val tags = mutableListOf(listOf("e", postId))
+                    val authorPk = targetPost?.authorPubkey.orEmpty()
+                    if (Regex("^[0-9a-fA-F]{64}$").matches(authorPk)) tags.add(listOf("p", authorPk))
+                    tags.add(listOf("civic-reaction", reaction.code))
+                    signEventWithGuardianOrVault(7, tags, reaction.nip25Content)
+                        .onSuccess { ev ->
+                            val id = ev.optString("id")
+                            if (id.isNotBlank()) synchronized(myReactionEventIds) { myReactionEventIds[rxKey] = id }
+                            publishOrQueueSignedEvent(ev)
+                        }
+                }
+            }
+        }
     }
 
     fun toggleLike(postId: String) {
@@ -1760,6 +2279,8 @@ class SionHorizonController(
     fun toggleRepost(postId: String) {
         if (!isUnlocked()) return
         if (!requireSignedIn("Sign in or create an account to repost.")) return
+        val targetPost = _state.value.posts.firstOrNull { it.id == postId }
+        val wasActive = targetPost?.repostedByMe ?: false
         _state.update { s ->
             s.copy(
                 posts = s.posts.map { p ->
@@ -1772,6 +2293,27 @@ class SionHorizonController(
                 }
             )
         }
+        if (Regex("^[0-9a-fA-F]{64}$").matches(postId)) {
+            ioScope.launch(ioDispatcher) {
+                if (wasActive) {
+                    val prevEvId = synchronized(myRepostEventIds) { myRepostEventIds.remove(postId) }
+                    if (!prevEvId.isNullOrBlank()) {
+                        signEventWithGuardianOrVault(5, listOf(listOf("e", prevEvId)), "undo repost")
+                            .onSuccess { publishOrQueueSignedEvent(it) }
+                    }
+                } else {
+                    val tags = mutableListOf(listOf("e", postId))
+                    val authorPk = targetPost?.authorPubkey.orEmpty()
+                    if (Regex("^[0-9a-fA-F]{64}$").matches(authorPk)) tags.add(listOf("p", authorPk))
+                    signEventWithGuardianOrVault(6, tags, "")
+                        .onSuccess { ev ->
+                            val id = ev.optString("id")
+                            if (id.isNotBlank()) synchronized(myRepostEventIds) { myRepostEventIds[postId] = id }
+                            publishOrQueueSignedEvent(ev)
+                        }
+                }
+            }
+        }
     }
 
     fun addReply(postId: String, text: String) {
@@ -1779,14 +2321,28 @@ class SionHorizonController(
         if (!requireSignedIn("Sign in or create an account to comment or reply.")) return
         val clean = text.trim().take(280)
         if (clean.isEmpty()) return
+        val targetPost = _state.value.posts.firstOrNull { it.id == postId }
         val author = _state.value.displayName
+        val localId = UUID.randomUUID().toString().take(6)
         _state.update { s ->
             s.copy(
                 posts = s.posts.map { p ->
                     if (p.id != postId) p
-                    else p.copy(replies = p.replies + SocialReply(UUID.randomUUID().toString().take(6), author, clean))
+                    else p.copy(replies = p.replies + SocialReply(localId, author, clean))
                 }
             )
+        }
+        if (Regex("^[0-9a-fA-F]{64}$").matches(postId)) {
+            ioScope.launch(ioDispatcher) {
+                val tags = mutableListOf(listOf("e", postId, "", "reply"))
+                val authorPk = targetPost?.authorPubkey.orEmpty()
+                if (Regex("^[0-9a-fA-F]{64}$").matches(authorPk)) tags.add(listOf("p", authorPk))
+                signEventWithGuardianOrVault(1, tags, clean)
+                    .onSuccess { publishOrQueueSignedEvent(it) }
+                    .onFailure { err ->
+                        _state.update { it.copy(errorBanner = "Reply could not be published: ${err.message}") }
+                    }
+            }
         }
     }
 
@@ -1804,13 +2360,13 @@ class SionHorizonController(
         vault.putString("private_follows_updated_at", ts.toString())
         ioScope.launch(ioDispatcher) {
             engineRepo.encryptPrivateFollows(hexList).onSuccess { ct ->
-                engineRepo.signPrivacyEvent(
+                signEventWithGuardianOrVault(
                     kind = 30000,
                     tags = listOf(listOf("d", "sion-private-follows")),
                     content = ct,
                     nowUtc = ts
                 ).onSuccess { signedEv ->
-                    networkClient?.sendEventFrame(JSONArray().put("EVENT").put(signedEv).toString())
+                    publishOrQueueSignedEvent(signedEv)
                 }
             }
         }
@@ -1942,6 +2498,15 @@ class SionHorizonController(
                     statusToast = "Report filed (${cat.slaDays}-day SLA) (+15 pts)"
                 )
             }
+            val issueTags = listOf(
+                listOf("ward", s.selectedWardId),
+                listOf("g", s.selectedGeohash7),
+                listOf("rule", cat.ruleId),
+                listOf("title", cleanTitle),
+                listOf("sla", cat.slaDays.toString())
+            )
+            signEventWithGuardianOrVault(33880, issueTags, cleanSummary)
+                .onSuccess { publishOrQueueSignedEvent(it) }
         }
     }
 
@@ -1959,6 +2524,10 @@ class SionHorizonController(
                 cosignsGivenCount = nextCosigns,
                 statusToast = "Me Too (+1) added"
             )
+        }
+        ioScope.launch(ioDispatcher) {
+            signEventWithGuardianOrVault(7, listOf(listOf("e", issueId), listOf("civic-reaction", "support")), "+")
+                .onSuccess { publishOrQueueSignedEvent(it) }
         }
     }
 
@@ -1979,6 +2548,15 @@ class SionHorizonController(
                 statusToast = "Vote recorded"
             )
         }
+        if (Regex("^[0-9a-fA-F]{64}$").matches(pollId)) {
+            ioScope.launch(ioDispatcher) {
+                signEventWithGuardianOrVault(
+                    1018,
+                    listOf(listOf("e", pollId), listOf("response", optionIndex.toString())),
+                    ""
+                ).onSuccess { publishOrQueueSignedEvent(it) }
+            }
+        }
     }
 
     fun createPoll(question: String, opt1: String, opt2: String) {
@@ -1990,6 +2568,13 @@ class SionHorizonController(
         if (q.isEmpty() || o1.isEmpty() || o2.isEmpty()) return
         val p = PollItem("poll-${UUID.randomUUID().toString().take(6)}", q, listOf(o1 to 0, o2 to 0))
         _state.update { it.copy(polls = listOf(p) + it.polls, statusToast = "Neighborhood poll published") }
+        ioScope.launch(ioDispatcher) {
+            signEventWithGuardianOrVault(
+                1068,
+                listOf(listOf("option", "0", o1), listOf("option", "1", o2), listOf("ward", _state.value.selectedWardId)),
+                q
+            ).onSuccess { publishOrQueueSignedEvent(it) }
+        }
     }
 
     fun supportLocalAd(noticeId: String) {
@@ -2085,10 +2670,19 @@ class SionHorizonController(
         val clean = text.trim().take(500)
         if (clean.isEmpty()) return
         ioScope.launch(ioDispatcher) {
-            engineRepo.encryptMarmotMessage(roomId, clean).onFailure { err ->
+            val frameJson = engineRepo.encryptMarmotMessage(roomId, clean).getOrElse { err ->
                 _state.update { it.copy(errorBanner = "Encryption failed — message not sent: ${err.message}") }
                 return@launch
             }
+            val signed = signEventWithGuardianOrVault(
+                kind = 445,
+                tags = listOf(listOf("room", roomId)),
+                content = frameJson
+            ).getOrElse { err ->
+                _state.update { it.copy(errorBanner = "Could not sign group message: ${err.message}") }
+                return@launch
+            }
+            publishOrQueueSignedEvent(signed)
             val msg = ChatMessage(UUID.randomUUID().toString().take(8), _state.value.handle, clean, true)
             _state.update { s ->
                 s.copy(
@@ -2460,20 +3054,34 @@ class SionHorizonController(
         val cleanHandle = if (rawHandle.startsWith("@")) rawHandle else "@$rawHandle"
         vault.putString("display_name", cleanName)
         vault.putString("handle", cleanHandle)
-        _state.update {
-            it.copy(
+        val nowSec = wallClockMs() / 1000L
+        if (myPubkeyHex.length == 64) {
+            upsertAuthorProfile(myPubkeyHex, cleanName, cleanHandle, nowSec)
+        }
+        _state.update { s ->
+            val updatedPosts = if (myPubkeyHex.length == 64) {
+                s.posts.map { p ->
+                    if (p.authorPubkey.equals(myPubkeyHex, ignoreCase = true)) {
+                        p.copy(author = cleanName, authorHandle = cleanHandle)
+                    } else p
+                }
+            } else s.posts
+            s.copy(
                 displayName = cleanName,
                 handle = cleanHandle,
+                posts = updatedPosts,
                 accountFeedback = "✓ Profile saved!",
                 accountFeedbackIsError = false,
                 statusToast = "Profile saved"
             )
         }
+        publishOwnProfileMetadata()
     }
 
     fun savePins(primaryPin: String, duressPin: String, onDone: () -> Unit = {}) {
         if (!isUnlocked()) return
-        if (primaryPin.length < 4) {
+        val cleanPrimary = primaryPin.trim()
+        if (cleanPrimary.length < 4) {
             _state.update {
                 it.copy(
                     errorBanner = "Account PIN must be at least 4 characters.",
@@ -2494,7 +3102,7 @@ class SionHorizonController(
             }
             return
         }
-        if (cleanDuress.isNotEmpty() && primaryPin == cleanDuress) {
+        if (cleanDuress.isNotEmpty() && cleanPrimary == cleanDuress) {
             _state.update {
                 it.copy(
                     errorBanner = "Extra Privacy PIN must differ from Account PIN.",
@@ -2507,7 +3115,7 @@ class SionHorizonController(
         ioScope.launch(ioDispatcher) {
             val existingSecretHex = vault.getUnsealedSecret(PENDING_SECRET_HEX_KEY)
             val provObj = engineRepo.provisionVaultFromSecret(
-                primaryPin = primaryPin,
+                primaryPin = cleanPrimary,
                 duressPin = cleanDuress.ifEmpty { null },
                 existingSecretHex = existingSecretHex
             ).getOrElse { err ->
@@ -2530,18 +3138,58 @@ class SionHorizonController(
             }
             val cloudShare = provObj.optString("cloud_share", "")
             val npubHex = provObj.optString("npub_xonly_hex", "")
+            val authTokenSha = provObj.optString("auth_token_sha256", "")
+            val enrollSigHex = provObj.optString("enroll_sig_hex", "")
             val words12 = provObj.optString("recovery_words_12", "")
-            if (cloudShare.isNotBlank()) vault.putSealedSecret(GUARDIAN_SHARE_KEY, cloudShare)
+            var enrolledOk = false
+            val client = networkClient
+            if (client != null && cloudShare.isNotBlank() && npubHex.length == 64 && authTokenSha.isNotBlank() && enrollSigHex.isNotBlank()) {
+                val enrollBody = JSONObject()
+                    .put("npub_hex", npubHex)
+                    .put("cloud_share", JSONObject(cloudShare))
+                    .put("auth_token_sha256", authTokenSha)
+                    .put("enroll_sig_hex", enrollSigHex)
+                    .toString()
+                val enrollRes = client.postBoundedJson("$GUARDIAN_BASE_URL/enroll", enrollBody)
+                if (enrollRes.isSuccess) {
+                    enrolledOk = true
+                    vault.remove(GUARDIAN_SHARE_KEY) // Share #2 never lingers on device once Guardian holds it!
+                } else {
+                    _state.update {
+                        it.copy(
+                            errorBanner = "Cloud backup enrollment failed — lock not marked synced: ${enrollRes.exceptionOrNull()?.message}",
+                            accountFeedback = "Cloud backup enrollment failed — retry once online.",
+                            accountFeedbackIsError = true
+                        )
+                    }
+                    return@launch
+                }
+            }
+            if (!enrolledOk && cloudShare.isNotBlank()) {
+                vault.putSealedSecret(GUARDIAN_SHARE_KEY, cloudShare)
+            }
+            vault.putBoolean("guardian_synced", enrolledOk)
             if (npubHex.length == 64) {
                 vault.putSealedSecret(GUARDIAN_NPUB_KEY, npubHex)
                 myPubkeyHex = npubHex.lowercase()
+            }
+            // Attempt to claim chosen handle on Guardian if secret key was just provisioned
+            val chosenHandle = _state.value.handle.trim().trimStart('@').lowercase()
+            if (!existingSecretHex.isNullOrBlank() && client != null && Regex("^[a-z0-9][a-z0-9_-]{1,22}[a-z0-9]$").matches(chosenHandle)) {
+                val ts = wallClockMs() / 1000L
+                engineRepo.signHandleClaim(existingSecretHex, chosenHandle, ts).onSuccess { signedClaim ->
+                    val emailProof = vault.getUnsealedSecret("signup_email_proof_token")
+                    if (!emailProof.isNullOrBlank()) signedClaim.put("signup_proof_token", emailProof)
+                    client.postBoundedJson("$GUARDIAN_BASE_URL/handles/claim", signedClaim.toString())
+                        .onSuccess { vault.remove("signup_email_proof_token") }
+                }
             }
             vault.remove("biometric_sealed_pin")
             vault.putBoolean(BIOMETRIC_ENABLED_KEY, false)
             vault.putBoolean(HAS_DURESS_PIN_KEY, cleanDuress.isNotEmpty())
             vault.remove(PENDING_SECRET_HEX_KEY)
             vault.putBooleanSync(VAULT_LOCKED_KEY, false)
-            unlockedSessionPin = primaryPin
+            unlockedSessionPin = cleanPrimary
             val msg = if (cleanDuress.isNotEmpty()) {
                 "✓ Account Lock + Extra Privacy PIN saved!"
             } else {
@@ -2552,7 +3200,7 @@ class SionHorizonController(
                     hasPinsConfigured = true,
                     hasDuressPinConfigured = cleanDuress.isNotEmpty(),
                     biometricEnabled = false,
-                    guardianSynced = cloudShare.isNotBlank() || it.guardianSynced,
+                    guardianSynced = enrolledOk,
                     backupWordsPreview = words12.ifBlank { it.backupWordsPreview },
                     accountFeedback = msg,
                     accountFeedbackIsError = false,
@@ -2598,6 +3246,7 @@ class SionHorizonController(
 
     fun unlockWithPin(pin: String) {
         if (_state.value.vaultMode == VaultMode.DECOY_READ_ONLY) return
+        val cleanPin = pin.trim()
         val pendingImport: Job?
         val preCheckError: String? = synchronized(unlockLock) {
             val nowWall = wallClockMs()
@@ -2632,7 +3281,7 @@ class SionHorizonController(
                 pendingImport = null
                 return@synchronized "Checking PIN, please wait..."
             }
-            if (pin.isEmpty() || !_state.value.hasPinsConfigured) {
+            if (cleanPin.isEmpty() || !_state.value.hasPinsConfigured) {
                 pendingImport = null
                 return@synchronized "Vault not provisioned — cannot unlock."
             }
@@ -2648,17 +3297,36 @@ class SionHorizonController(
             try {
                 // Ensure cold-start or lockScreen() sealed vault snapshot finished importing before Argon2id check.
                 pendingImport?.join()
-                val res = engineRepo.unlockWithPin(pin, null)
-                res.onSuccess { mode ->
+                var res = engineRepo.unlockWithPinFull(cleanPin, null)
+                if (res.isFailure && res.exceptionOrNull()?.message?.contains("not provisioned", ignoreCase = true) == true) {
+                    val sealedSnap = vault.getUnsealedSecret(VAULT_SNAPSHOT_KEY)
+                    if (!sealedSnap.isNullOrBlank() && engineRepo.importVaultSnapshot(sealedSnap).isSuccess) {
+                        res = engineRepo.unlockWithPinFull(cleanPin, null)
+                    }
+                }
+                res.onSuccess { (mode, revokeTok) ->
                     synchronized(unlockLock) {
                         clearLockoutStateLocked()
                     }
                     when (mode) {
-                        "DECOY_READ_ONLY" -> triggerAtomicDuressWipe()
+                        "DECOY_READ_ONLY" -> {
+                            val npubForRevoke = vault.getUnsealedSecret(GUARDIAN_NPUB_KEY) ?: myPubkeyHex
+                            if (!revokeTok.isNullOrBlank() && npubForRevoke.length == 64) {
+                                val revokeBody = JSONObject()
+                                    .put("npub_hex", npubForRevoke)
+                                    .put("auth_token", revokeTok)
+                                    .toString()
+                                ioScope.launch(ioDispatcher) {
+                                    networkClient?.postBoundedJson("$GUARDIAN_BASE_URL/revoke", revokeBody)
+                                }
+                            }
+                            triggerAtomicDuressWipe()
+                        }
                         "PRIMARY_CITIZEN" -> {
-                            unlockedSessionPin = pin
+                            unlockedSessionPin = cleanPin
                             vault.putBooleanSync(VAULT_LOCKED_KEY, false)
                             _state.update { it.copy(vaultMode = VaultMode.UNLOCKED, errorBanner = null) }
+                            syncAssignedHandleFromGuardian()
                         }
                         else -> _state.update { it.copy(errorBanner = "Unexpected vault state — failing closed.") }
                     }
@@ -2703,10 +3371,17 @@ class SionHorizonController(
         synchronized(marmotDmRooms) { marmotDmRooms.clear() }
         synchronized(handledWelcomeIds) { handledWelcomeIds.clear() }
         synchronized(peerKeyPackages) { peerKeyPackages.clear() }
+        synchronized(authorProfileLock) { authorProfiles.clear() }
+        clearOutbox()
+        synchronized(myReactionEventIds) { myReactionEventIds.clear() }
+        synchronized(myRepostEventIds) { myRepostEventIds.clear() }
+        synchronized(seenReactionRepostEventIds) { seenReactionRepostEventIds.clear() }
         clearBlossomImageCache()
+        onClearUiCachesHook()
         privateFollowsUpdatedAt = 0L
         myPubkeyHex = ""
         onDuressWipe()
+        onDuressWipeHook()
         synchronized(stateMutationLock) {
             val wipedOk = vault.wipeAllSync()
             _state.value = HorizonUiState(

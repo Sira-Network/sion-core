@@ -33,6 +33,8 @@ private fun default14EnginesJson(): String =
 private class StubVaultBackend(
     var failSign: Boolean = false,
     var failImport: Boolean = false,
+    var requireImportedOrProvisioned: Boolean = false,
+    var importedPrimaryPin: String? = null,
     var rawPhotoJsonOverride: String? = null,
     var photoAction: String = "CREATED_CANONICAL_ISSUE",
     var matchedIssueId: String? = null,
@@ -42,14 +44,20 @@ private class StubVaultBackend(
 ) : CivicEngineBackend {
     private var primary = ""
     private var duress = ""
+    private var vaultLoaded = false
     var importCount = 0
     override fun provisionCitizenVault(primaryPin: String, duressPin: String): String {
-        primary = primaryPin; duress = duressPin; return "{}"
+        primary = primaryPin; duress = duressPin; vaultLoaded = true; return "{}"
     }
-    override fun unlockWithPin(pin: String, storageDirPath: String?): String = when (pin) {
-        duress -> """{"mode":"DECOY_READ_ONLY"}"""
-        primary -> """{"mode":"PRIMARY_CITIZEN"}"""
-        else -> error("Incorrect PIN")
+    override fun unlockWithPin(pin: String, storageDirPath: String?): String {
+        if (requireImportedOrProvisioned && !vaultLoaded) {
+            error("citizen vault not provisioned yet")
+        }
+        return when (pin) {
+            duress -> """{"mode":"DECOY_READ_ONLY"}"""
+            primary -> """{"mode":"PRIMARY_CITIZEN"}"""
+            else -> error("Incorrect PIN")
+        }
     }
     override fun dispatchJsonRpc(commandJson: String): String {
         recordedRpcCommands.add(commandJson)
@@ -58,12 +66,15 @@ private class StubVaultBackend(
                 val obj = org.json.JSONObject(commandJson)
                 primary = obj.optString("primary_pin", "")
                 duress = obj.optString("duress_pin", "")
+                vaultLoaded = true
                 """{"npub_xonly_hex":"${"a".repeat(64)}","cloud_share":"share","auth_token_sha256":"${"b".repeat(64)}","enroll_sig_hex":"${"c".repeat(128)}","recovery_words_12":"abandon ability able about above absent absorb abstract absurd abuse access accident"}"""
             }
             commandJson.contains("export_vault_snapshot") -> """{"snapshot_json":"{\"ok\":true}"}"""
             commandJson.contains("import_vault_snapshot") -> {
                 importCount += 1
                 if (failImport) error("import boom")
+                vaultLoaded = true
+                importedPrimaryPin?.let { primary = it }
                 """{"ok":true}"""
             }
             commandJson.contains("run_self_diagnostics") -> {
@@ -1063,5 +1074,251 @@ class SionHorizonViewModelTest {
         assertTrue(wrongNpub)
         assertEquals("SION-PASSKEY-REG-START-V1|$npub|1700", helpers.passkeyRegStartPopMessage(npub.uppercase(), 1700L))
         assertEquals("SION-PASSKEY-REG-FINISH-V1|$npub|cid|${"d".repeat(64)}|1700", helpers.passkeyRegFinishPopMessage(npub.uppercase(), "cid", "D".repeat(64), 1700L))
+    }
+
+    @Test
+    fun qrPairingImportsSnapshotIntoEngineAndUnlocksImmediatelyWithPin() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend(requireImportedOrProvisioned = true, importedPrimaryPin = "001100")
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = false),
+            ioScope = testScope(),
+            ioDispatcher = Dispatchers.Unconfined
+        )
+        ctrl.openOnboardingSheet("Sign in")
+        assertTrue(ctrl.state.value.showOnboardingSheet)
+        val payload = org.json.JSONObject()
+            .put("name", "Sira Network")
+            .put("handle", "@siranetwork")
+            .put("pubkeyHex", "a".repeat(64))
+            .put("snapshot", """{"version":1,"vault":"ok"}""")
+        val res = ctrl.applyPairedPayloadJson(payload)
+        assertTrue(res.isSuccess)
+        assertEquals(1, backend.importCount)
+        assertEquals(VaultMode.LOCKED, ctrl.state.value.vaultMode)
+        assertFalse(ctrl.state.value.showOnboardingSheet)
+        assertTrue(ctrl.state.value.hasPinsConfigured)
+
+        ctrl.unlockWithPin("001100")
+        assertEquals(VaultMode.UNLOCKED, ctrl.state.value.vaultMode)
+        assertEquals(null, ctrl.state.value.errorBanner)
+    }
+
+    @Test
+    fun qrPairingFailsClosedOnCorruptSnapshotWithoutLockingOutUser() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend(failImport = true, requireImportedOrProvisioned = true)
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = false),
+            ioScope = testScope(),
+            ioDispatcher = Dispatchers.Unconfined
+        )
+        val payload = org.json.JSONObject()
+            .put("name", "Mallory")
+            .put("handle", "@mallory")
+            .put("pubkeyHex", "b".repeat(64))
+            .put("snapshot", """{"corrupt":true}""")
+        val res = ctrl.applyPairedPayloadJson(payload)
+        assertTrue(res.isFailure)
+        assertEquals(VaultMode.UNLOCKED, ctrl.state.value.vaultMode)
+        assertEquals(null, vault.getUnsealedSecret("rust_vault_snapshot"))
+    }
+
+    @Test
+    fun qrPairingClearsStaleLockoutAndBiometricFromPriorAccount() {
+        val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("biometric_enabled", true)
+        vault.putSealedSecret("biometric_sealed_pin", "stale-wrapped")
+        vault.putBoolean("has_duress_pin", true)
+        // Seed prior failed lockout watermark (5 failed attempts, locked far into future)
+        val nowWall = 2_000_000_000_000L
+        vault.putSealedSecret("pin_lockout_state", "5|${nowWall + 60_000L}|$nowWall")
+        val backend = StubVaultBackend(requireImportedOrProvisioned = true, importedPrimaryPin = "001100")
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = false),
+            ioScope = testScope(),
+            ioDispatcher = Dispatchers.Unconfined,
+            wallClockMs = { nowWall + 1_000L }
+        )
+        val payload = org.json.JSONObject()
+            .put("name", "Sira Network")
+            .put("handle", "@siranetwork")
+            .put("pubkeyHex", "a".repeat(64))
+            .put("snapshot", """{"version":1,"vault":"fresh"}""")
+        assertTrue(ctrl.applyPairedPayloadJson(payload).isSuccess)
+        assertFalse(ctrl.state.value.biometricEnabled)
+        assertFalse(ctrl.state.value.hasDuressPinConfigured)
+        assertEquals(null, vault.getUnsealedSecret("biometric_sealed_pin"))
+        assertEquals(null, vault.getUnsealedSecret("pin_lockout_state"))
+
+        ctrl.unlockWithPin("001100")
+        assertEquals(VaultMode.UNLOCKED, ctrl.state.value.vaultMode)
+        assertEquals(null, ctrl.state.value.errorBanner)
+    }
+
+    @Test
+    fun pinUnlockTrimsWhitespaceMatchingWebPwa() {
+        val vault = InMemoryVaultPreferencesStore()
+        val backend = StubVaultBackend(requireImportedOrProvisioned = true, importedPrimaryPin = "001100")
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = false),
+            ioScope = testScope(),
+            ioDispatcher = Dispatchers.Unconfined
+        )
+        val payload = org.json.JSONObject()
+            .put("name", "Sira Network")
+            .put("handle", "@siranetwork")
+            .put("pubkeyHex", "a".repeat(64))
+            .put("snapshot", """{"version":1,"vault":"ws"}""")
+        assertTrue(ctrl.applyPairedPayloadJson(payload).isSuccess)
+        ctrl.unlockWithPin(" 001100 ")
+        assertEquals(VaultMode.UNLOCKED, ctrl.state.value.vaultMode)
+        assertEquals(null, ctrl.state.value.errorBanner)
+    }
+
+    @Test
+    fun incomingKind0UpdatesExistingPostsAndIgnoresOlderMetadata() {
+        val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
+        val backend = StubVaultBackend()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = false),
+            ioScope = testScope(),
+            ioDispatcher = Dispatchers.Unconfined
+        )
+        val pk = "c".repeat(64)
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "d".repeat(64),
+                pubkey = pk,
+                createdAt = 100L,
+                kind = 1,
+                content = "Hello ward",
+                wardTag = "IN-KA-BLR-W148"
+            )
+        )
+        val initial = ctrl.state.value.posts.first { it.authorPubkey == pk }
+        assertEquals("Member ${pk.take(6)}", initial.author)
+        assertEquals("@${pk.take(8)}", initial.authorHandle)
+
+        // Newer kind:0 updates existing post & cache
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "e".repeat(64),
+                pubkey = pk,
+                createdAt = 200L,
+                kind = 0,
+                content = """{"name":"Sira Network","display_name":"Sira Network","handle":"@siranetwork"}""",
+                wardTag = null
+            )
+        )
+        val updated = ctrl.state.value.posts.first { it.authorPubkey == pk }
+        assertEquals("Sira Network", updated.author)
+        assertEquals("@siranetwork", updated.authorHandle)
+
+        // Older kind:0 is ignored
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "f".repeat(64),
+                pubkey = pk,
+                createdAt = 150L,
+                kind = 0,
+                content = """{"name":"Old Name","display_name":"Old Name","handle":"@oldname"}""",
+                wardTag = null
+            )
+        )
+        val afterStale = ctrl.state.value.posts.first { it.authorPubkey == pk }
+        assertEquals("Sira Network", afterStale.author)
+        assertEquals("@siranetwork", afterStale.authorHandle)
+    }
+
+    @Test
+    fun syncedGuardianHandleUpdatesStatePostsAndPublishesKind0() {
+        val vault = InMemoryVaultPreferencesStore()
+        val pk = "a".repeat(64)
+        vault.putBoolean("onboarding_complete", true)
+        vault.putSealedSecret("guardian_npub_hex", pk)
+        vault.putString("display_name", "Citizen")
+        vault.putString("handle", "@oldhandle")
+        val backend = StubVaultBackend()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = false),
+            ioScope = testScope(),
+            ioDispatcher = Dispatchers.Unconfined
+        )
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "1".repeat(64),
+                pubkey = pk,
+                createdAt = 100L,
+                kind = 1,
+                content = "Self post",
+                wardTag = "IN-KA-BLR-W148"
+            )
+        )
+        assertTrue(ctrl.applySyncedGuardianHandle("siranetwork", publishKind0 = true))
+        assertEquals("@siranetwork", ctrl.state.value.handle)
+        assertEquals("siranetwork", ctrl.state.value.displayName)
+        val selfPost = ctrl.state.value.posts.first { it.authorPubkey == pk }
+        assertEquals("siranetwork", selfPost.author)
+        assertEquals("@siranetwork", selfPost.authorHandle)
+        assertTrue(backend.recordedRpcCommands.any { cmd ->
+            cmd.contains("\"sign_privacy_event\"") && cmd.contains("\"kind\":0") && cmd.contains("@siranetwork")
+        })
+    }
+
+    @Test
+    fun signOutAndDuressWipeClearCachedAuthorProfiles() {
+        val vault = InMemoryVaultPreferencesStore()
+        vault.putBoolean("onboarding_complete", true)
+        val backend = StubVaultBackend()
+        val ctrl = SionHorizonController(
+            spec = minimalSpec(),
+            vault = vault,
+            engineRepo = CivicEngineRepository(backend, enableMicroRelay = false),
+            ioScope = testScope(),
+            ioDispatcher = Dispatchers.Unconfined
+        )
+        val pk = "b".repeat(64)
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "2".repeat(64),
+                pubkey = pk,
+                createdAt = 100L,
+                kind = 0,
+                content = """{"name":"Alice","handle":"@alice"}""",
+                wardTag = null
+            )
+        )
+        assertEquals("Alice" to "@alice", ctrl.getCachedAuthorProfileForTest(pk))
+        ctrl.signOutLocal()
+        assertEquals(null, ctrl.getCachedAuthorProfileForTest(pk))
+
+        vault.putBoolean("onboarding_complete", true)
+        ctrl.onIncomingRelayEvent(
+            org.nostrcivic.mobile.net.RelayPostEvent(
+                id = "3".repeat(64),
+                pubkey = pk,
+                createdAt = 200L,
+                kind = 0,
+                content = """{"name":"Bob","handle":"@bob"}""",
+                wardTag = null
+            )
+        )
+        assertEquals("Bob" to "@bob", ctrl.getCachedAuthorProfileForTest(pk))
+        ctrl.triggerAtomicDuressWipe()
+        assertEquals(null, ctrl.getCachedAuthorProfileForTest(pk))
     }
 }

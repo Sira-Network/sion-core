@@ -347,6 +347,11 @@ fun HorizonApp(
                                         controller.publishPost(txt, ai, att)
                                     }
                                 },
+                                onPublishWithAttachment = { txt, ai, att, photo ->
+                                    if (controller.requireSignedIn("Sign in or create an account to share a post.")) {
+                                        controller.publishPost(txt, ai, att, photo)
+                                    }
+                                },
                                 onLike = { id ->
                                     if (controller.requireSignedIn("Sign in or create an account to react to posts.")) {
                                         controller.toggleLike(id)

@@ -16,11 +16,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 const PRIMARY_AAD: &[u8] = b"CIVICv2-VAULT-PRIMARY-AEAD";
 const DECOY_AAD: &[u8] = b"CIVICv2-VAULT-DECOY-AEAD";
 const KEYSLOT_AAD: &[u8] = b"CIVICv2-PRIMARY-KEYSLOT";
+const DURESS_REVOKE_AAD: &[u8] = b"CIVICv2-DURESS-REVOKE-V1";
 
 const ROUTER_FILENAME: &str = "vault_router.json";
 const KEYSLOT_FILENAME: &str = "primary_keyslot.bin";
 const PRIMARY_BLOB_FILENAME: &str = "primary_citizen.enc";
 const DECOY_BLOB_FILENAME: &str = "decoy_civic_news.enc";
+const DURESS_REVOKE_FILENAME: &str = "duress_revoke.enc";
 
 /// Hard cap for any persisted or imported encrypted vault snapshot / blob (2 MiB).
 pub const MAX_VAULT_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
@@ -35,6 +37,8 @@ pub struct VaultEncryptedSnapshot {
     pub wrapped_primary_keyslot: Option<EncryptedEnvelope>,
     pub primary_envelope: Option<EncryptedEnvelope>,
     pub decoy_envelope: EncryptedEnvelope,
+    #[serde(default)]
+    pub duress_revoke_envelope: Option<EncryptedEnvelope>,
 }
 
 /// Citizen's sensitive local cryptographic secrets stored exclusively inside the
@@ -148,6 +152,8 @@ pub struct DualVaultStore {
     wrapped_primary_keyslot: Option<EncryptedEnvelope>,
     primary_envelope: Option<EncryptedEnvelope>,
     decoy_envelope: EncryptedEnvelope,
+    duress_revoke_envelope: Option<EncryptedEnvelope>,
+    pending_duress_revoke_token: Option<String>,
     primary_cache: Option<PrimaryPlaintextPayload>,
     decoy_cache: Vec<DecoyNewsItem>,
 }
@@ -232,6 +238,8 @@ impl DualVaultStore {
             wrapped_primary_keyslot: Some(wrapped_keyslot),
             primary_envelope: Some(primary_envelope),
             decoy_envelope,
+            duress_revoke_envelope: None,
+            pending_duress_revoke_token: None,
             primary_cache: Some(primary_payload),
             decoy_cache: default_decoy_news,
         })
@@ -287,6 +295,19 @@ impl DualVaultStore {
         let outcome = self.router.evaluate_pin(pin)?;
         match outcome.mode {
             VaultMode::DecoyReadOnly => {
+                // Decrypt the duress-PIN-sealed Guardian revoke token (if present) BEFORE shredding.
+                if let Some(mut rev_env) = self.duress_revoke_envelope.take() {
+                    if let Ok(mut rev_bytes) = rev_env.open(&outcome.derived_vault_key, DURESS_REVOKE_AAD) {
+                        if let Ok(tok) = String::from_utf8(rev_bytes.clone()) {
+                            if !tok.is_empty() {
+                                self.pending_duress_revoke_token = Some(tok);
+                            }
+                        }
+                        rev_bytes.zeroize();
+                    }
+                    rev_env.nonce.zeroize();
+                    rev_env.ciphertext_and_tag.zeroize();
+                }
                 self.execute_emergency_duress_wipe(storage_dir)?;
                 let plain_decoy = self
                     .decoy_envelope
@@ -350,11 +371,16 @@ impl DualVaultStore {
             pe.nonce.zeroize();
             pe.ciphertext_and_tag.zeroize();
         }
+        if let Some(mut re) = self.duress_revoke_envelope.take() {
+            re.nonce.zeroize();
+            re.ciphertext_and_tag.zeroize();
+        }
         self.router.randomize_primary_verifier()?;
 
         if let Some(dir) = storage_dir {
             shred_file_if_exists(&dir.join(KEYSLOT_FILENAME))?;
             shred_file_if_exists(&dir.join(PRIMARY_BLOB_FILENAME))?;
+            shred_file_if_exists(&dir.join(DURESS_REVOKE_FILENAME))?;
             let router_bytes = serde_json::to_vec(&self.router)
                 .map_err(|e| StorageDuressError::SerializationError(e.to_string()))?;
             atomic_write_file(dir, ROUTER_FILENAME, &router_bytes)?;
@@ -388,8 +414,13 @@ impl DualVaultStore {
         }
     }
 
+    /// Takes the one-shot Guardian revoke token unlocked during locked-vault duress entry.
+    pub fn take_duress_revoke_token(&mut self) -> Option<String> {
+        self.pending_duress_revoke_token.take()
+    }
+
     /// Stores (or clears) the Guardian Co-Signer auth token inside the encrypted Primary Vault
-    /// and immediately re-seals `primary_envelope`.
+    /// and immediately re-seals `primary_envelope` (plus `duress_revoke_envelope` when decoy key is active).
     pub fn set_guardian_auth_token(&mut self, token: Option<String>) -> Result<(), StorageDuressError> {
         match self.active_mode {
             Some(VaultMode::PrimaryCitizen) => {}
@@ -405,6 +436,13 @@ impl DualVaultStore {
             .ok_or(StorageDuressError::VaultLocked)?;
         if let Some(mut old) = cache.guardian_auth_token.take() {
             old.zeroize();
+        }
+        if let Some(dk) = self.active_decoy_key {
+            if let Some(ref tok) = token {
+                self.duress_revoke_envelope = Some(EncryptedEnvelope::seal(&dk, DURESS_REVOKE_AAD, tok.as_bytes())?);
+            } else {
+                self.duress_revoke_envelope = None;
+            }
         }
         cache.guardian_auth_token = token;
 
@@ -486,6 +524,13 @@ impl DualVaultStore {
         } else {
             shred_file_if_exists(&dir.join(PRIMARY_BLOB_FILENAME))?;
         }
+        if let Some(re) = &self.duress_revoke_envelope {
+            let re_bytes = serde_json::to_vec(re)
+                .map_err(|e| StorageDuressError::SerializationError(e.to_string()))?;
+            atomic_write_file(dir, DURESS_REVOKE_FILENAME, &re_bytes)?;
+        } else {
+            shred_file_if_exists(&dir.join(DURESS_REVOKE_FILENAME))?;
+        }
         Ok(())
     }
 
@@ -497,6 +542,7 @@ impl DualVaultStore {
             wrapped_primary_keyslot: self.wrapped_primary_keyslot.clone(),
             primary_envelope: self.primary_envelope.clone(),
             decoy_envelope: self.decoy_envelope.clone(),
+            duress_revoke_envelope: self.duress_revoke_envelope.clone(),
         };
         let json = serde_json::to_string(&snap)
             .map_err(|e| StorageDuressError::SerializationError(e.to_string()))?;
@@ -532,6 +578,8 @@ impl DualVaultStore {
             wrapped_primary_keyslot: snap.wrapped_primary_keyslot,
             primary_envelope: snap.primary_envelope,
             decoy_envelope: snap.decoy_envelope,
+            duress_revoke_envelope: snap.duress_revoke_envelope,
+            pending_duress_revoke_token: None,
             primary_cache: None,
             decoy_cache: Vec::new(),
         })
@@ -568,6 +616,16 @@ impl DualVaultStore {
             None
         };
 
+        let duress_revoke_envelope = if dir.join(DURESS_REVOKE_FILENAME).exists() {
+            let raw = read_bounded_file(&dir.join(DURESS_REVOKE_FILENAME))?;
+            Some(
+                serde_json::from_slice(&raw)
+                    .map_err(|e| StorageDuressError::CorruptedEnvelope(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             router,
             active_mode: None,
@@ -576,6 +634,8 @@ impl DualVaultStore {
             wrapped_primary_keyslot,
             primary_envelope,
             decoy_envelope,
+            duress_revoke_envelope,
+            pending_duress_revoke_token: None,
             primary_cache: None,
             decoy_cache: Vec::new(),
         })
@@ -626,18 +686,21 @@ fn fsync_dir(dir: &Path) -> Result<(), StorageDuressError> {
     Ok(())
 }
 
-/// Overwrites `path` in-place with cryptographic random bytes, then zeroes, syncs, and unlinks it.
+/// Overwrites the ENTIRE `path` in-place with streaming 64 KiB chunks of cryptographic random
+/// bytes, then zeroes, truncates, syncs, and unlinks it (O(1) RAM even on files >2 MiB).
 fn shred_file_if_exists(path: &Path) -> Result<(), StorageDuressError> {
     use std::io::{Seek, SeekFrom};
+
+    const SHRED_CHUNK_BYTES: usize = 64 * 1024;
 
     reject_if_symlink(path)?;
     if !path.exists() {
         return Ok(());
     }
-    let len = fs::symlink_metadata(path)
-        .map(|m| m.len() as usize)
+    let file_len = fs::symlink_metadata(path)
+        .map(|m| m.len())
         .unwrap_or(256)
-        .clamp(256, MAX_VAULT_SNAPSHOT_BYTES);
+        .max(256);
 
     let mut opts = OpenOptions::new();
     opts.write(true);
@@ -656,22 +719,36 @@ fn shred_file_if_exists(path: &Path) -> Result<(), StorageDuressError> {
         ));
     }
 
-    let mut buf = vec![0_u8; len];
-    getrandom::fill(&mut buf).map_err(|e| StorageDuressError::IoError(e.to_string()))?;
+    let mut buf = vec![0_u8; SHRED_CHUNK_BYTES];
+    // Pass 1: cryptographic random across the entire file length
     file.seek(SeekFrom::Start(0))
         .map_err(|e| StorageDuressError::IoError(e.to_string()))?;
-    file.write_all(&buf)
-        .map_err(|e| StorageDuressError::IoError(e.to_string()))?;
+    let mut remaining = file_len;
+    while remaining > 0 {
+        let n = remaining.min(SHRED_CHUNK_BYTES as u64) as usize;
+        getrandom::fill(&mut buf[..n]).map_err(|e| StorageDuressError::IoError(e.to_string()))?;
+        file.write_all(&buf[..n])
+            .map_err(|e| StorageDuressError::IoError(e.to_string()))?;
+        remaining -= n as u64;
+    }
     file.sync_data()
         .map_err(|e| StorageDuressError::IoError(e.to_string()))?;
 
+    // Pass 2: zeros across the entire file length, then truncate to 0
     buf.fill(0);
     file.seek(SeekFrom::Start(0))
         .map_err(|e| StorageDuressError::IoError(e.to_string()))?;
-    file.write_all(&buf)
-        .map_err(|e| StorageDuressError::IoError(e.to_string()))?;
+    let mut remaining = file_len;
+    while remaining > 0 {
+        let n = remaining.min(SHRED_CHUNK_BYTES as u64) as usize;
+        file.write_all(&buf[..n])
+            .map_err(|e| StorageDuressError::IoError(e.to_string()))?;
+        remaining -= n as u64;
+    }
     file.sync_data()
         .map_err(|e| StorageDuressError::IoError(e.to_string()))?;
+    let _ = file.set_len(0);
+    let _ = file.sync_data();
     drop(file);
 
     fs::remove_file(path).map_err(|e| StorageDuressError::IoError(e.to_string()))?;
@@ -746,4 +823,24 @@ fn atomic_write_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), Sto
     }
     fsync_dir(dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shred_file_overwrites_and_unlinks_files_larger_than_2mib() {
+        let mut rnd = [0_u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let dir = std::env::temp_dir().join(format!("sion-shred-test-{}", hex::encode(rnd)));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("large-vault.bin");
+        let size = 2 * 1024 * 1024 + 512 * 1024; // 2.5 MiB (> MAX_VAULT_SNAPSHOT_BYTES)
+        fs::write(&target, vec![0xAA_u8; size]).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().len(), size as u64);
+        shred_file_if_exists(&target).expect("streaming shred must succeed for 2.5 MiB file");
+        assert!(!target.exists(), "shredded file must be unlinked");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

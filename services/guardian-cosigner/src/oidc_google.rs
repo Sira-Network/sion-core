@@ -389,12 +389,12 @@ pub async fn fetch_google_jwks_https() -> Result<Vec<GoogleRsaJwk>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ring::rand::SystemRandom;
     use ring::signature::{KeyPair, RsaKeyPair, RSA_PKCS1_SHA256};
 
-    fn make_test_rsa_der() -> (Vec<u8>, GoogleRsaJwk) {
+    pub(crate) fn make_test_rsa_der() -> (Vec<u8>, GoogleRsaJwk) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("sion-oidc-test-{}-{seq}", std::process::id()));
@@ -472,7 +472,7 @@ mod tests {
         )
     }
 
-    fn sign_jwt(pkcs8: &[u8], header: Value, claims: Value) -> String {
+    pub(crate) fn sign_jwt(pkcs8: &[u8], header: Value, claims: Value) -> String {
         let kp = RsaKeyPair::from_pkcs8(pkcs8).unwrap();
         let h_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
         let p_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());

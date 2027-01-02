@@ -230,6 +230,7 @@ pub fn validate_endpoint_url(url: &str, allowed_schemes: &[&str]) -> Result<Stri
 pub struct CivicClientRuntime {
     pub ward_id: String,
     pub default_geohash_7: String,
+    storage_quota_mb: u32,
     pub legal_register: LegalRegister,
 
     /// Ephemeral device key generated on `< 2s` cold-start tap before vault provisioning.
@@ -398,6 +399,7 @@ impl CivicClientRuntime {
         Ok(Self {
             ward_id,
             default_geohash_7,
+            storage_quota_mb: quota,
             legal_register,
             ephemeral_coldstart_sk,
             vault: None,
@@ -500,6 +502,60 @@ impl CivicClientRuntime {
         serde_json::to_string(&snap).map_err(|e| CivicFfiError::invalid_arg(e.to_string()))
     }
 
+    /// Clears all sensitive in-memory session state across wallet, residency, civic logs,
+    /// precedent archive, P2P media store, edge CVM server, governor, MLS rooms, and BLE sessions.
+    fn clear_sensitive_session_state(&mut self) {
+        self.wallet = None;
+        self.enrolled_residency = None;
+        self.enrolled_residency_v3 = None;
+        self.dedup_engine = NineCellDedupEngine::new(DedupConfig::default());
+        self.nullifier_registry = NullifierRegistry::new();
+        self.ad_escrows.clear();
+        self.ward_zap_goals.clear();
+        self.authorized_department_keys.clear();
+        self.issues.clear();
+        self.cosign_ledgers.clear();
+        self.precedent_archive = PrecedentArchive::new();
+        self.relayed_over_lora_ids.clear();
+        self.marmot_rooms.clear();
+        self.marmot_key_packages.clear();
+        self.pending_remote_signs.clear();
+        self.ble_sessions.clear();
+        self.sira_consent = NodeConsentConfig::default();
+        self.fetch_guard = FetchGuard::new(DeviceProfile::Phone, self.sira_consent.clone());
+        self.sira_replica_pool = SiraReplicaPool::new(Vec::<String>::new());
+        self.vault2_mcp = starter_vault2_edge_mcp();
+        self.blossom_store = BlossomChunkedSwarmStore::with_quota_mb(self.storage_quota_mb);
+
+        let gh_prefix = if self.default_geohash_7.len() >= 5 {
+            self.default_geohash_7[..5].to_string()
+        } else {
+            "tdr1v".to_string()
+        };
+        let mut budget = ResourceBudget::default_flagship();
+        budget.storage_quota_mb = self.storage_quota_mb;
+        let eph_pub_hex = hex::encode(self.ephemeral_coldstart_sk.verifying_key().to_bytes());
+        let manifest = MobileNodeManifest {
+            device_id: format!("node-{}-{gh_prefix}", self.ward_id),
+            protocol_version: civic_types::CIVIC_PROTOCOL_VERSION.to_string(),
+            roles: NodeRole::WARD_CACHE,
+            budget,
+            schedule: AvailabilityWindow::always_open(),
+            geohash_shards: vec![gh_prefix],
+            webrtc_signal_relays: vec![self.relay_url.clone()],
+            cashu_mint_url: self.mint_url.clone(),
+            nutzap_p2pk_pubkey: format!("02{eph_pub_hex}"),
+            paused_by_governor: true,
+            updated_at_utc: 1_766_041_200,
+        };
+        if let Ok(gov) = CitizenGovernor::new(manifest.clone()) {
+            self.governor = gov;
+        }
+        if let Ok(cvm_gov) = CitizenGovernor::new(manifest) {
+            self.cvm_server = ContextVmEdgeServer::new(eph_pub_hex, cvm_gov, self.legal_register.clone());
+        }
+    }
+
     /// Restores a previously exported snapshot into a **locked** vault; call
     /// `unlock_vault_with_pin` afterwards to open it.
     pub fn import_vault_snapshot_json(&mut self, snapshot_json: &str) -> Result<(), CivicFfiError> {
@@ -515,25 +571,7 @@ impl CivicClientRuntime {
         self.vault = Some(vault);
         self.frostr_public_pkg = snap.frostr_public_pkg;
         self.frostr_cloud_share_cache = snap.frostr_cloud_share;
-        self.wallet = None;
-        self.enrolled_residency = None;
-        self.enrolled_residency_v3 = None;
-        self.dedup_engine = NineCellDedupEngine::new(DedupConfig::default());
-        self.nullifier_registry = NullifierRegistry::new();
-        self.ad_escrows.clear();
-        self.ward_zap_goals.clear();
-        self.authorized_department_keys.clear();
-        self.issues.clear();
-        self.cosign_ledgers.clear();
-        self.relayed_over_lora_ids.clear();
-        self.marmot_rooms.clear();
-        self.marmot_key_packages.clear();
-        self.pending_remote_signs.clear();
-        self.ble_sessions.clear();
-        self.sira_consent = NodeConsentConfig::default();
-        self.fetch_guard = FetchGuard::new(DeviceProfile::Phone, self.sira_consent.clone());
-        self.sira_replica_pool = SiraReplicaPool::new(Vec::<String>::new());
-        self.vault2_mcp = starter_vault2_edge_mcp();
+        self.clear_sensitive_session_state();
         Ok(())
     }
 
@@ -713,31 +751,18 @@ impl CivicClientRuntime {
                     SigningKey::from_slice(&eph_bytes).map_err(|e| CivicFfiError::FrostrCrypto {
                         message: e.to_string(),
                     })?;
+                let primary_wiped = vault.is_primary_wiped();
+                let decoy_headlines_count = vault.decoy_feed().len() as u32;
+                let revoke_tok = vault.take_duress_revoke_token().or(prior_guardian_token);
                 self.frostr_cloud_share_cache = None;
-                self.wallet = None;
-                self.enrolled_residency = None;
-                self.enrolled_residency_v3 = None;
-                self.dedup_engine = NineCellDedupEngine::new(DedupConfig::default());
-                self.nullifier_registry = NullifierRegistry::new();
-                self.ad_escrows.clear();
-                self.ward_zap_goals.clear();
-                self.authorized_department_keys.clear();
-                self.marmot_rooms.clear();
-                self.marmot_key_packages.clear();
-                self.pending_remote_signs.clear();
-                self.issues.clear();
-                self.cosign_ledgers.clear();
-                self.relayed_over_lora_ids.clear();
-                self.ble_sessions.clear();
-                self.sira_consent = NodeConsentConfig::default();
-                self.sira_replica_pool = SiraReplicaPool::new(Vec::<String>::new());
-                self.vault2_mcp = starter_vault2_edge_mcp();
+                self.frostr_public_pkg = None;
+                self.clear_sensitive_session_state();
                 Ok(UnlockStatusDto {
                     mode: "DECOY_READ_ONLY".to_string(),
-                    primary_wiped: vault.is_primary_wiped(),
-                    decoy_headlines_count: vault.decoy_feed().len() as u32,
+                    primary_wiped,
+                    decoy_headlines_count,
                     active_npub_xonly_hex: None,
-                    guardian_auth_token_for_revoke: prior_guardian_token,
+                    guardian_auth_token_for_revoke: revoke_tok,
                 })
             }
             VaultMode::PrimaryCitizen => {
@@ -3005,7 +3030,7 @@ impl CivicClientRuntime {
         self.sign_event(now_utc, 1, tags, body.to_string())
     }
 
-    /// Signs privacy/E2EE protocol events (`kind: 443`, `444`, `445`, or NIP-51 `30000`).
+    /// Signs profile metadata (`kind: 0`) or privacy/E2EE protocol events (`kind: 443`, `444`, `445`, or NIP-51 `30000`).
     /// Enforces strict bounds and blocks plaintext `"p"` tags on `kind: 30000` private follow lists.
     pub fn sign_privacy_event(
         &self,
@@ -3015,10 +3040,29 @@ impl CivicClientRuntime {
         now_utc: i64,
     ) -> Result<Nip01SignedEvent, CivicFfiError> {
         self.ensure_not_in_decoy_mode()?;
-        if !matches!(kind, 443 | 444 | 445 | 30000) {
+        if !matches!(kind, 0 | 443 | 444 | 445 | 30000) {
             return Err(CivicFfiError::invalid_arg(format!(
                 "sign_privacy_event disallowed kind {kind}"
             )));
+        }
+        if kind == 0 {
+            if !tags.is_empty() {
+                return Err(CivicFfiError::invalid_arg(
+                    "kind:0 profile metadata must have empty tags",
+                ));
+            }
+            if content.len() > 4_096 {
+                return Err(CivicFfiError::invalid_arg(
+                    "kind:0 metadata exceeds 4096 bytes",
+                ));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&content)
+                .map_err(|_| CivicFfiError::invalid_arg("kind:0 metadata must be valid JSON"))?;
+            if !parsed.is_object() {
+                return Err(CivicFfiError::invalid_arg(
+                    "kind:0 metadata must be a JSON object",
+                ));
+            }
         }
         if tags.len() > 16 {
             return Err(CivicFfiError::invalid_arg("tags exceed max count 16"));
@@ -3412,12 +3456,30 @@ mod v41_privacy_e2ee_tests {
         rt.relayed_over_lora_ids.insert("lora-1".to_string());
 
         // Trigger Duress PIN -> wipes sensitive runtime state and rejects mutations
+        assert!(rt.frostr_public_pkg.is_some());
         let status = rt.unlock_vault_with_pin("911000", None).expect("duress unlock");
         assert!(status.primary_wiped);
+        assert!(rt.frostr_public_pkg.is_none(), "duress wipe must clear frostr_public_pkg");
+        assert!(rt.frostr_cloud_share_cache.is_none(), "duress wipe must clear frostr_cloud_share_cache");
         assert!(rt.marmot_key_packages.is_empty());
+        assert!(rt.marmot_rooms.is_empty());
+        assert!(rt.issues.is_empty());
         assert!(rt.relayed_over_lora_ids.is_empty());
         assert!(rt.pending_remote_signs.is_empty());
+        assert!(rt.governor.manifest().paused_by_governor, "duress wipe must pause governor");
         assert!(rt.ensure_not_in_decoy_mode().is_err());
+
+        // Locked-vault duress unlock from freshly imported snapshot MUST still expose revoke token once!
+        let mut r_lock = CivicClientRuntime::new_cold_start("IN-KA-BLR-W148".to_string(), "tdr1v9q".to_string(), 256).unwrap();
+        let (_npub, _cs, _sha, _sig, _words) = r_lock.provision_vault_from_secret(None, "492817", Some("911000"), 2).unwrap();
+        let snap_for_lock = r_lock.export_vault_snapshot_json().unwrap();
+        let mut imported_locked = CivicClientRuntime::new_cold_start("IN-KA-BLR-W148".to_string(), "tdr1v9q".to_string(), 256).unwrap();
+        imported_locked.import_vault_snapshot_json(&snap_for_lock).unwrap();
+        let lock_duress = imported_locked.unlock_vault_with_pin("911000", None).expect("locked duress unlock");
+        assert_eq!(lock_duress.mode, "DECOY_READ_ONLY");
+        assert!(lock_duress.guardian_auth_token_for_revoke.is_some(), "locked-vault duress unlock must return revoke token");
+        let after_duress_snap = imported_locked.export_vault_snapshot_json().unwrap();
+        assert!(!after_duress_snap.contains("\"duress_revoke_envelope\":{\""), "duress_revoke_envelope must be wiped after duress unlock");
 
         // Freshly imported locked vault also fails closed before PIN unlock
         let snap = {
@@ -3428,5 +3490,45 @@ mod v41_privacy_e2ee_tests {
         let mut locked = CivicClientRuntime::new_cold_start("IN-KA-BLR-W148".to_string(), "tdr1v9q".to_string(), 256).unwrap();
         locked.import_vault_snapshot_json(&snap).unwrap();
         assert!(locked.ensure_not_in_decoy_mode().is_err());
+    }
+
+    #[test]
+    fn sign_privacy_event_kind0_enforces_bounds_json_tags_and_lock_state() {
+        let now = 1_767_240_000_i64;
+        let mut rt = CivicClientRuntime::new_cold_start(
+            "IN-KA-BLR-W148".to_string(),
+            "tdr1v9q".to_string(),
+            256,
+        )
+        .expect("cold start");
+        rt.provision_citizen_vault_and_frostr("492817", "911000", 2)
+            .expect("provision");
+        let meta = r#"{"name":"Sira Network","display_name":"Sira Network","handle":"@siranetwork","nip05":"siranetwork@siranetwork.org"}"#;
+        let ev = rt
+            .sign_privacy_event(0, Vec::new(), meta.to_string(), now)
+            .expect("valid kind:0");
+        assert_eq!(ev.kind, 0);
+        assert!(crate::nostr_event::verify_nip01_event(&ev).is_ok());
+
+        // Non-empty tags -> fail
+        assert!(rt
+            .sign_privacy_event(0, vec![vec!["p".into(), "ab".repeat(32)]], meta.to_string(), now)
+            .is_err());
+        // Oversized (>4096 B) -> fail
+        let big = format!(r#"{{"name":"{}"}}"#, "x".repeat(4100));
+        assert!(rt.sign_privacy_event(0, Vec::new(), big, now).is_err());
+        // Non-object / invalid JSON -> fail
+        assert!(rt.sign_privacy_event(0, Vec::new(), "not-json".to_string(), now).is_err());
+        assert!(rt.sign_privacy_event(0, Vec::new(), "[1,2,3]".to_string(), now).is_err());
+
+        // Locked vault -> fail
+        let snap = rt.export_vault_snapshot_json().unwrap();
+        let mut locked = CivicClientRuntime::new_cold_start("IN-KA-BLR-W148".to_string(), "tdr1v9q".to_string(), 256).unwrap();
+        locked.import_vault_snapshot_json(&snap).unwrap();
+        assert!(locked.sign_privacy_event(0, Vec::new(), meta.to_string(), now).is_err());
+
+        // Decoy mode -> fail
+        rt.unlock_vault_with_pin("911000", None).unwrap();
+        assert!(rt.sign_privacy_event(0, Vec::new(), meta.to_string(), now).is_err());
     }
 }

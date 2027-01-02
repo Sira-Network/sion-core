@@ -1,6 +1,7 @@
 package org.nostrcivic.mobile
 
 import android.Manifest
+import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -20,6 +21,12 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
+import org.nostrcivic.mobile.alerts.AlertPreferencesStore
+import org.nostrcivic.mobile.alerts.AlertSyncController
+import org.nostrcivic.mobile.reliability.OemReliabilityWizard
+import org.nostrcivic.mobile.security.AndroidCaptureKeystoreBackend
 import org.nostrcivic.mobile.security.OnboardingV2Helpers
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.CoroutineScope
@@ -43,10 +50,63 @@ import org.nostrcivic.mobile.ui.HorizonApp
 import java.io.ByteArrayOutputStream
 import java.io.File
 
+class SionHorizonHostViewModel(app: Application) : AndroidViewModel(app) {
+    val vmIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val vmMainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val spec = UiSpecLoader.loadFromAssets(app)
+    val vault = HardwareKeystoreVault(app)
+    val rustBackend = UniFfiCivicEngineBackend("IN-KA-BLR-W148", "tdr1v9q", 250)
+    val engineRepo = CivicEngineRepository(rustBackend, BuildConfig.ENABLE_MICRO_RELAY)
+    val irohController = IrohP2pController(
+        flavour = IrohFlavour.fromBuildFlavor(),
+        transport = UniFfiIrohTransport(CivicCoreBridge("IN-KA-BLR-W148", "tdr1v9q", 250u))
+    )
+    lateinit var controller: SionHorizonController
+    val networkClient: SionNetworkClient = SionNetworkClient(
+        eventVerifier = { evJson -> engineRepo.verifyNip01Event(evJson) },
+        onIncomingEvent = { ev ->
+            vmMainScope.launch {
+                if (::controller.isInitialized) controller.onIncomingRelayEvent(ev)
+            }
+        }
+    )
+
+    init {
+        controller = SionHorizonController(
+            spec = spec,
+            vault = vault,
+            engineRepo = engineRepo,
+            networkClient = networkClient,
+            ioDispatcher = Dispatchers.IO,
+            ioScope = vmIoScope
+        )
+        vmMainScope.launch {
+            networkClient.connected.collectLatest { isLive ->
+                controller.setRelayConnected(isLive, networkClient.activeRelayUrl.value)
+            }
+        }
+        val initialRelay = if (BuildConfig.DEBUG) {
+            SionNetworkClient.DEBUG_LOOPBACK_RELAY
+        } else {
+            controller.state.value.customRelays.firstOrNull() ?: SionNetworkClient.DEFAULT_PUBLIC_RELAY
+        }
+        networkClient.connectRelay(initialRelay)
+    }
+
+    override fun onCleared() {
+        irohController.destroyAsync()
+        networkClient.disconnect()
+        vmMainScope.cancel()
+        vmIoScope.cancel()
+        super.onCleared()
+    }
+}
+
 class MainActivity : FragmentActivity() {
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private lateinit var hostVm: SionHorizonHostViewModel
     private lateinit var controller: SionHorizonController
     private lateinit var networkClient: SionNetworkClient
     private lateinit var irohController: IrohP2pController
@@ -329,7 +389,7 @@ class MainActivity : FragmentActivity() {
             ioScope.launch {
                 val bmp = decodeBoundedGalleryBitmap(uri)
                 if (bmp != null) {
-                    val att = buildPhotoAttachment(bmp, "Gallery photo ready")
+                    val att = buildPhotoAttachment(bmp, "Gallery photo ready", recycleSource = true)
                     mainScope.launch { cb(att) }
                 }
             }
@@ -358,42 +418,31 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
-        val spec = UiSpecLoader.loadFromAssets(applicationContext)
-        val vault = HardwareKeystoreVault(applicationContext)
-        val rustBackend = UniFfiCivicEngineBackend("IN-KA-BLR-W148", "tdr1v9q", 250)
-        val engineRepo = CivicEngineRepository(rustBackend, BuildConfig.ENABLE_MICRO_RELAY)
-        irohController = IrohP2pController(
-            flavour = IrohFlavour.fromBuildFlavor(),
-            transport = UniFfiIrohTransport(CivicCoreBridge("IN-KA-BLR-W148", "tdr1v9q", 250u))
-        )
-
-        networkClient = SionNetworkClient(
-            eventVerifier = { evJson -> engineRepo.verifyNip01Event(evJson) },
-            onIncomingEvent = { ev ->
-                mainScope.launch { controller.onIncomingRelayEvent(ev) }
-            }
-        )
-
-        controller = SionHorizonController(
-            spec = spec,
-            vault = vault,
-            engineRepo = engineRepo,
-            networkClient = networkClient,
-            ioDispatcher = Dispatchers.IO,
-            ioScope = ioScope,
-            onDuressWipe = { stopAndDeleteActiveRecorder() }
-        )
-
-        mainScope.launch {
-            networkClient.connected.collectLatest { isLive ->
-                controller.setRelayConnected(isLive, networkClient.activeRelayUrl.value)
-            }
+        hostVm = ViewModelProvider(this)[SionHorizonHostViewModel::class.java]
+        val vault = hostVm.vault
+        irohController = hostVm.irohController
+        networkClient = hostVm.networkClient
+        controller = hostVm.controller
+        val appCtx = applicationContext
+        controller.onDuressWipeHook = {
+            stopAndDeleteActiveRecorder()
+            org.nostrcivic.mobile.ui.screens.BlossomBitmapCache.clear()
+            runCatching { appCtx.stopService(Intent(appCtx, CivicMicroRelayForegroundService::class.java)) }
+            runCatching { irohController.dispatchAppBackgrounded() }
+            AlertSyncController.cancelAll(appCtx)
+            AlertPreferencesStore.wipeSync(appCtx)
+            OemReliabilityWizard.wipeSync(appCtx)
+            AndroidCaptureKeystoreBackend.purgeCaptureKeys()
+            runCatching { File(appCtx.filesDir, "civic_blossom_ring").deleteRecursively() }
+            runCatching { appCtx.cacheDir.listFiles()?.forEach { it.deleteRecursively() } }
         }
-
-        if (BuildConfig.DEBUG) {
-            networkClient.connectRelay(SionNetworkClient.DEBUG_LOOPBACK_RELAY)
-        } else {
-            controller.state.value.customRelays.firstOrNull()?.let { networkClient.connectRelay(it) }
+        controller.onSignOutHook = {
+            org.nostrcivic.mobile.ui.screens.BlossomBitmapCache.clear()
+            AlertPreferencesStore.wipeSync(appCtx)
+            runCatching { appCtx.cacheDir.listFiles()?.forEach { it.deleteRecursively() } }
+        }
+        controller.onClearUiCachesHook = {
+            org.nostrcivic.mobile.ui.screens.BlossomBitmapCache.clear()
         }
 
         val edgeGalleryInstalled = isEdgeGalleryInstalled()
@@ -484,7 +533,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun buildPhotoAttachment(bmp: Bitmap, label: String): PhotoAttachment {
+    private fun buildPhotoAttachment(bmp: Bitmap, label: String, recycleSource: Boolean = false): PhotoAttachment {
         val jpegOut = ByteArrayOutputStream()
         bmp.compress(Bitmap.CompressFormat.JPEG, 75, jpegOut)
         val jpegBytes = jpegOut.toByteArray()
@@ -498,6 +547,8 @@ class MainActivity : FragmentActivity() {
             rgb[i * 3 + 1] = ((c shr 8) and 0xFF).toByte()
             rgb[i * 3 + 2] = (c and 0xFF).toByte()
         }
+        if (scaled !== bmp) scaled.recycle()
+        if (recycleSource) bmp.recycle()
         return PhotoAttachment(
             note = "$label (${jpegBytes.size / 1024} KB)",
             jpegBytes = jpegBytes,
@@ -618,11 +669,12 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
-        if (::irohController.isInitialized) {
-            irohController.destroyAsync()
-        }
         stopAndDeleteActiveRecorder()
-        networkClient.disconnect()
+        if (::controller.isInitialized && !isChangingConfigurations) {
+            controller.onDuressWipeHook = {}
+            controller.onSignOutHook = {}
+            controller.onClearUiCachesHook = {}
+        }
         mainScope.cancel()
         ioScope.cancel()
         super.onDestroy()

@@ -255,21 +255,38 @@ def run_self_test(repo_root: Path, spec_dir: Path) -> None:
         # 1. Planted token drift in generated HorizonTokens.kt
         kt = tmp_repo / "apps/mobile-client/android/app/src/main/java/org/nostrcivic/mobile/generated/HorizonTokens.kt"
         orig_kt = kt.read_text(encoding="utf-8")
-        kt.write_text(orig_kt.replace("0xFF6366F1L", "0xFF000000L"), encoding="utf-8")
+        light_accent = kt_argb(loaded["tokens"]["themes"]["light"]["accent"])
+        replacement = "0xFF000000L" if light_accent != "0xFF000000L" else "0xFFFFFFFFL"
+        mutated_kt = orig_kt.replace(light_accent, replacement, 1)
+        if mutated_kt == orig_kt:
+            raise SystemExit("SELF-TEST FAIL: HorizonTokens.kt mutation was a no-op")
+        kt.write_text(mutated_kt, encoding="utf-8")
         assert_fails("mutated HorizonTokens.kt", lambda: check_outputs(tmp_repo, tmp_spec, check_js_sources=False))
         kt.write_text(orig_kt, encoding="utf-8")
 
         # 2. Planted drift in horizon_spec.js
         hjs = tmp_repo / "apps/web-pwa-nsite/public/horizon_spec.js"
         orig_hjs = hjs.read_text(encoding="utf-8")
-        hjs.write_text(orig_hjs.replace("social_feed", "hacked_feed", 1), encoding="utf-8")
+        first_mod_id = loaded["modules"]["modules"][0]["id"]
+        mutated_hjs = orig_hjs.replace(first_mod_id, f"{first_mod_id}_mutated", 1)
+        if mutated_hjs == orig_hjs:
+            raise SystemExit("SELF-TEST FAIL: horizon_spec.js mutation was a no-op")
+        hjs.write_text(mutated_hjs, encoding="utf-8")
         assert_fails("mutated horizon_spec.js", lambda: check_outputs(tmp_repo, tmp_spec, check_js_sources=False))
         hjs.write_text(orig_hjs, encoding="utf-8")
 
         # 3. Planted drift in Android assets/ui-spec/modules.json
         am = tmp_repo / "apps/mobile-client/android/app/src/main/assets/ui-spec/modules.json"
         orig_am = am.read_text(encoding="utf-8")
-        am.write_text(orig_am.replace("civic_fix", "broken_fix", 1), encoding="utf-8")
+        second_mod_id = (
+            loaded["modules"]["modules"][1]["id"]
+            if len(loaded["modules"]["modules"]) > 1
+            else first_mod_id
+        )
+        mutated_am = orig_am.replace(second_mod_id, f"{second_mod_id}_mutated", 1)
+        if mutated_am == orig_am:
+            raise SystemExit("SELF-TEST FAIL: assets/ui-spec/modules.json mutation was a no-op")
+        am.write_text(mutated_am, encoding="utf-8")
         assert_fails("mutated assets/ui-spec/modules.json", lambda: check_outputs(tmp_repo, tmp_spec, check_js_sources=False))
         am.write_text(orig_am, encoding="utf-8")
 

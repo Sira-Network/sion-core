@@ -320,13 +320,22 @@ impl EmailOtpStore {
 }
 
 async fn read_smtp_reply<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<(u16, String), String> {
+    use tokio::io::AsyncReadExt;
+    const MAX_SMTP_LINE_BYTES: u64 = 4096;
     let mut last_line = String::new();
     let mut code = 0_u16;
     for _ in 0..32 {
         last_line.clear();
-        let n = reader.read_line(&mut last_line).await.map_err(|e| format!("SMTP read: {e}"))?;
+        let mut bounded = reader.take(MAX_SMTP_LINE_BYTES);
+        let n = bounded
+            .read_line(&mut last_line)
+            .await
+            .map_err(|e| format!("SMTP read: {e}"))?;
         if n == 0 {
             return Err("SMTP connection closed unexpectedly".to_string());
+        }
+        if n as u64 >= MAX_SMTP_LINE_BYTES && !last_line.ends_with('\n') {
+            return Err("SMTP reply line exceeded 4096 byte limit".to_string());
         }
         if last_line.len() >= 3 {
             code = last_line[..3].parse::<u16>().unwrap_or(0);

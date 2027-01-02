@@ -306,7 +306,9 @@ impl FailureSyndicatorService {
                  event_id TEXT PRIMARY KEY,
                  received_at INTEGER NOT NULL,
                  raw_event_json TEXT NOT NULL
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_ingested_events_received
+                 ON ingested_events (received_at);",
         )
         .map_err(|e| SyndicatorError::InvalidNostrEvent(format!("syndicator schema: {e}")))?;
 

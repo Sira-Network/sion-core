@@ -146,6 +146,13 @@ object AlertPreferencesStore {
             .clear()
             .apply()
     }
+
+    fun wipeSync(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+    }
 }
 
 object AlertSyncController {
@@ -287,6 +294,13 @@ object AlertSyncController {
             .setPersisted(false)
             .build()
         return scheduler.schedule(info) == JobScheduler.RESULT_SUCCESS
+    }
+
+    fun cancelAll(context: Context) {
+        val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+        runCatching { scheduler.cancel(JOB_ID_PERIODIC_SYNC) }
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        runCatching { nm?.cancelAll() }
     }
 
     fun dispatchParsedTick(

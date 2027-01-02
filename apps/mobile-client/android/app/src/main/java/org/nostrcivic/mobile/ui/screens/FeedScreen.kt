@@ -1,6 +1,7 @@
 package org.nostrcivic.mobile.ui.screens
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
@@ -66,6 +68,15 @@ import org.nostrcivic.mobile.state.PhotoAttachment
 import org.nostrcivic.mobile.state.SocialPost
 import org.nostrcivic.mobile.ui.theme.LocalHorizonColors
 
+internal object BlossomBitmapCache {
+    private const val MAX_BYTES = 16 * 1024 * 1024
+    val lru = object : LruCache<String, ImageBitmap>(MAX_BYTES) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width * value.height * 4).coerceAtLeast(1024)
+    }
+    fun clear() = lru.evictAll()
+}
+
 @Composable
 fun FeedScreen(
     state: HorizonUiState,
@@ -74,6 +85,7 @@ fun FeedScreen(
     onSetFilter: (FeedFilter) -> Unit,
     onSetSort: (FeedSort) -> Unit,
     onPublish: (String, Boolean, String?) -> Unit,
+    onPublishWithAttachment: ((String, Boolean, String?, PhotoAttachment?) -> Unit)? = null,
     onLike: (String) -> Unit,
     onReact: (String, CivicReactionType) -> Unit = { id, r -> if (r == CivicReactionType.SUPPORT) onLike(id) },
     onRepost: (String) -> Unit,
@@ -92,6 +104,7 @@ fun FeedScreen(
     var draft by remember { mutableStateOf("") }
     var aiFlag by remember { mutableStateOf(false) }
     var attachNote by remember { mutableStateOf<String?>(null) }
+    var photoAttachment by remember { mutableStateOf<PhotoAttachment?>(null) }
     var recording by remember { mutableStateOf(false) }
     val replyDrafts = remember { mutableStateMapOf<String, String>() }
     val expandedReplies = remember { mutableStateMapOf<String, Boolean>() }
@@ -296,10 +309,10 @@ fun FeedScreen(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        OutlinedButton(onClick = { onTakeCameraPhoto { att -> attachNote = att.note } }) {
+                        OutlinedButton(onClick = { onTakeCameraPhoto { att -> attachNote = att.note; photoAttachment = att } }) {
                             Text(t("btnCamera", "Camera"))
                         }
-                        OutlinedButton(onClick = { onPickGalleryPhoto { att -> attachNote = att.note } }) {
+                        OutlinedButton(onClick = { onPickGalleryPhoto { att -> attachNote = att.note; photoAttachment = att } }) {
                             Text(t("btnPhoto", "Photo"))
                         }
                         OutlinedButton(onClick = {
@@ -319,10 +332,15 @@ fun FeedScreen(
                 Button(
                     onClick = {
                         if (draft.isNotBlank()) {
-                            onPublish(draft, aiFlag, attachNote)
+                            if (onPublishWithAttachment != null) {
+                                onPublishWithAttachment(draft, aiFlag, attachNote, photoAttachment)
+                            } else {
+                                onPublish(draft, aiFlag, attachNote)
+                            }
                             draft = ""
                             aiFlag = false
                             attachNote = null
+                            photoAttachment = null
                             showCompose = false
                         }
                     },
@@ -439,7 +457,9 @@ private fun PostCard(
                 Column {
                     Text(post.author, style = MaterialTheme.typography.titleMedium, color = hc.text, fontWeight = FontWeight.Bold)
                     Text(
-                        "${post.wardId}${if (post.fromRelay) " · Live" else ""}",
+                        listOf(post.authorHandle, post.wardId, if (post.fromRelay) "Live" else "")
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,
                         color = hc.muted
                     )
@@ -574,9 +594,10 @@ private fun MediaAttachmentCard(
     ) {
         when (att.kind) {
             MediaKind.IMAGE -> {
-                var bitmap by remember(att.url) { mutableStateOf<android.graphics.Bitmap?>(null) }
+                var imgBitmap by remember(att.url) { mutableStateOf<ImageBitmap?>(BlossomBitmapCache.lru.get(att.url)) }
                 var failed by remember(att.url) { mutableStateOf(false) }
                 LaunchedEffect(att.url) {
+                    if (imgBitmap != null) return@LaunchedEffect
                     val bytes = onLoadMediaBytes(att.url)
                     if (bytes != null && bytes.isNotEmpty()) {
                         val decoded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -587,23 +608,24 @@ private fun MediaAttachmentCard(
                                 while (opts.outWidth / sample > 1280 || opts.outHeight / sample > 1280) {
                                     sample *= 2
                                 }
-                                BitmapFactory.decodeByteArray(
+                                val bmp = BitmapFactory.decodeByteArray(
                                     bytes,
                                     0,
                                     bytes.size,
                                     BitmapFactory.Options().apply { inSampleSize = sample }
                                 )
+                                bmp?.asImageBitmap()?.also { BlossomBitmapCache.lru.put(att.url, it) }
                             }.getOrNull()
                         }
-                        if (decoded != null) bitmap = decoded else failed = true
+                        if (decoded != null) imgBitmap = decoded else failed = true
                     } else {
                         failed = true
                     }
                 }
-                val bmp = bitmap
+                val bmp = imgBitmap
                 if (bmp != null) {
                     Image(
-                        bitmap = bmp.asImageBitmap(),
+                        bitmap = bmp,
                         contentDescription = att.alt.ifBlank { att.filename },
                         contentScale = ContentScale.Fit,
                         modifier = Modifier

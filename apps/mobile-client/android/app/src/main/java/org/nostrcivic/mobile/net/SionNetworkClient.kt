@@ -22,7 +22,10 @@ import org.nostrcivic.mobile.security.QuarantinedMediaItem
 import org.nostrcivic.mobile.security.RelayUrlValidator
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class RelayPostEvent(
@@ -35,6 +38,13 @@ data class RelayPostEvent(
     val dTag: String? = null,
     val pTag: String? = null,
     val roomTag: String? = null,
+    val eTag: String? = null,
+    val civicReactionTag: String? = null,
+    val optionTags: List<Pair<String, String>> = emptyList(),
+    val ruleTag: String? = null,
+    val titleTag: String? = null,
+    val slaTag: Int? = null,
+    val gTag: String? = null,
     val rawJson: String = "",
     val mediaAttachments: List<MediaAttachment> = emptyList(),
     val quarantinedMedia: List<QuarantinedMediaItem> = emptyList()
@@ -55,6 +65,8 @@ class SionNetworkClient(
     companion object {
         const val MAX_FRAME_BYTES = 512 * 1024
         const val DEBUG_LOOPBACK_RELAY = "ws://127.0.0.1:7777"
+        const val DEFAULT_PUBLIC_RELAY = "wss://sionhub.com/relay"
+        private val RECONNECT_BACKOFF_MS = longArrayOf(2_000L, 4_000L, 8_000L, 16_000L, 30_000L)
     }
 
     private val publicPinnedDns = object : Dns {
@@ -127,6 +139,12 @@ class SionNetworkClient(
 
     private val socketLock = Any()
     private val generation = AtomicLong(0L)
+    private val reconnectAttempt = AtomicInteger(0)
+    private val reconnectExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "sion-relay-reconnect").apply { isDaemon = true }
+    }
+    private var reconnectTask: ScheduledFuture<*>? = null
+    @Volatile private var manuallyDisconnected = false
 
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
@@ -136,7 +154,22 @@ class SionNetworkClient(
 
     private var socket: WebSocket? = null
 
-    fun connectRelay(url: String): Boolean {
+    private fun scheduleReconnectLocked(myGen: Long, url: String) {
+        if (manuallyDisconnected || generation.get() != myGen) return
+        reconnectTask?.cancel(false)
+        val attempt = reconnectAttempt.getAndIncrement()
+        val delayMs = RECONNECT_BACKOFF_MS[attempt.coerceAtMost(RECONNECT_BACKOFF_MS.lastIndex)]
+        reconnectTask = reconnectExecutor.schedule({
+            val stillTarget = synchronized(socketLock) {
+                !manuallyDisconnected && generation.get() == myGen && _activeRelayUrl.value == url
+            }
+            if (stillTarget) {
+                connectRelay(url, resetBackoff = false)
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    fun connectRelay(url: String, resetBackoff: Boolean = true): Boolean {
         val allowed = if (BuildConfig.DEBUG && isLoopbackDebugUrl(url)) {
             url
         } else {
@@ -145,6 +178,10 @@ class SionNetworkClient(
         val myGen: Long
         val prevSocket: WebSocket?
         synchronized(socketLock) {
+            manuallyDisconnected = false
+            reconnectTask?.cancel(false)
+            reconnectTask = null
+            if (resetBackoff) reconnectAttempt.set(0)
             myGen = generation.incrementAndGet()
             prevSocket = socket
             socket = null
@@ -158,17 +195,36 @@ class SionNetworkClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 synchronized(socketLock) {
                     if (generation.get() != myGen) return
+                    reconnectAttempt.set(0)
                     _connected.value = true
                 }
-                val sub = JSONArray()
+                val subFeed = JSONArray()
                     .put("REQ")
-                    .put("sion-horizon-feed")
+                    .put("sion-feed")
                     .put(
                         JSONObject()
-                            .put("kinds", JSONArray().put(1).put(443).put(444).put(445).put(1059).put(1068).put(30000).put(30405).put(33880))
-                            .put("limit", 40)
+                            .put("kinds", JSONArray().put(1).put(6).put(7).put(1068).put(30405).put(33880))
+                            .put("limit", 60)
                     )
-                webSocket.send(sub.toString())
+                val subMeta = JSONArray()
+                    .put("REQ")
+                    .put("sion-meta")
+                    .put(
+                        JSONObject()
+                            .put("kinds", JSONArray().put(0).put(443).put(30000))
+                            .put("limit", 100)
+                    )
+                val subPriv = JSONArray()
+                    .put("REQ")
+                    .put("sion-priv")
+                    .put(
+                        JSONObject()
+                            .put("kinds", JSONArray().put(445).put(1059))
+                            .put("limit", 60)
+                    )
+                webSocket.send(subFeed.toString())
+                webSocket.send(subMeta.toString())
+                webSocket.send(subPriv.toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -178,13 +234,19 @@ class SionNetworkClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 synchronized(socketLock) {
-                    if (generation.get() == myGen) _connected.value = false
+                    if (generation.get() == myGen) {
+                        _connected.value = false
+                        scheduleReconnectLocked(myGen, allowed)
+                    }
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 synchronized(socketLock) {
-                    if (generation.get() == myGen) _connected.value = false
+                    if (generation.get() == myGen) {
+                        _connected.value = false
+                        scheduleReconnectLocked(myGen, allowed)
+                    }
                 }
             }
         })
@@ -246,6 +308,9 @@ class SionNetworkClient(
     fun disconnect() {
         val prev: WebSocket?
         synchronized(socketLock) {
+            manuallyDisconnected = true
+            reconnectTask?.cancel(false)
+            reconnectTask = null
             generation.incrementAndGet()
             prev = socket
             socket = null
@@ -338,6 +403,13 @@ class SionNetworkClient(
             var dTag: String? = null
             var pTag: String? = null
             var roomTag: String? = null
+            var eTag: String? = null
+            var civicReactionTag: String? = null
+            val optionTags = mutableListOf<Pair<String, String>>()
+            var ruleTag: String? = null
+            var titleTag: String? = null
+            var slaTag: Int? = null
+            var gTag: String? = null
             if (tags != null) {
                 for (i in 0 until tags.length()) {
                     val t = tags.optJSONArray(i) ?: continue
@@ -347,6 +419,13 @@ class SionNetworkClient(
                         "d" -> dTag = t.optString(1)
                         "p" -> if (pTag == null) pTag = t.optString(1)
                         "room" -> roomTag = t.optString(1)
+                        "e" -> if (eTag == null) eTag = t.optString(1)
+                        "civic-reaction" -> civicReactionTag = t.optString(1)
+                        "option" -> if (t.length() >= 3) optionTags.add(t.optString(1) to t.optString(2))
+                        "rule" -> ruleTag = t.optString(1)
+                        "title" -> titleTag = t.optString(1)
+                        "sla" -> slaTag = t.optString(1).toIntOrNull()
+                        "g" -> gTag = t.optString(1)
                     }
                 }
             }
@@ -360,6 +439,13 @@ class SionNetworkClient(
                 dTag = dTag,
                 pTag = pTag,
                 roomTag = roomTag,
+                eTag = eTag,
+                civicReactionTag = civicReactionTag,
+                optionTags = optionTags,
+                ruleTag = ruleTag,
+                titleTag = titleTag,
+                slaTag = slaTag,
+                gTag = gTag,
                 rawJson = ev.toString(),
                 mediaAttachments = MediaImetaParser.parseImetaTags(tags),
                 quarantinedMedia = MediaImetaParser.parseQuarantinedMediaTags(tags)

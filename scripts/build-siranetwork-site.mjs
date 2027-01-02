@@ -94,6 +94,9 @@ function build() {
       heroSub: String(site.heroSub || "").slice(0, 360),
       aboutTitle: String(site.aboutTitle || "").slice(0, 140),
       aboutBody: String(site.aboutBody || "").slice(0, 1200),
+      ...(site.archTitle ? { archTitle: String(site.archTitle).slice(0, 140) } : {}),
+      ...(site.installTitle ? { installTitle: String(site.installTitle).slice(0, 140) } : {}),
+      ...(site.installSub ? { installSub: String(site.installSub).slice(0, 300) } : {}),
       stats: stats.map((s) => ({ label: String(s.label || "").slice(0, 40), value: String(s.value || "").slice(0, 32) })),
     },
     posts,
@@ -103,10 +106,7 @@ function build() {
 
   const sitemapUrls = [
     `${BASE_URL}/`,
-    `${BASE_URL}/#architecture`,
-    `${BASE_URL}/#about`,
-    `${BASE_URL}/#blog`,
-    `${BASE_URL}/#install`,
+    `${BASE_URL}/feed.xml`,
   ];
   const sitemapXml =
     `<?xml version="1.0" encoding="UTF-8"?>\n` +

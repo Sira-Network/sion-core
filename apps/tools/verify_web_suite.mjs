@@ -1085,11 +1085,18 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.equal((pwaHtmlSrc.match(/id="post-spotlight-section"/g) || []).length, 1, "index.html must include exactly one post spotlight section");
   assert.equal((pwaHtmlSrc.match(/id="guest-post-banner"/g) || []).length, 1, "index.html must include exactly one guest post banner");
   assert.equal((pwaHtmlSrc.match(/id="onb-open-store-picker"/g) || []).length, 1, "onboarding dialog must have exactly one link to store picker");
-  assert.ok(pwaHtmlSrc.includes('app.js?v=48'), "index.html must bump app.js?v=48");
-  assert.ok(pwaHtmlSrc.includes('styles.css?v=48'), "index.html must bump styles.css?v=48");
-  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v48";'), "sw.js must bump CACHE_NAME to sion-web-v48");
-  assert.ok(swSrc.includes('"/app.js?v=48"') && swSrc.includes('"/styles.css?v=48"') && !swSrc.includes("?v=47"), "sw.js PRECACHE_ROUTES must use ?v=48");
-  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=48"') && pwaHtmlSrc.includes('href="/styles.css?v=48"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(pwaHtmlSrc.includes('app.js?v=54'), "index.html must bump app.js?v=54");
+  assert.ok(pwaHtmlSrc.includes('styles.css?v=54'), "index.html must bump styles.css?v=54");
+  assert.ok(swSrc.includes('const CACHE_NAME = "sion-web-v54";'), "sw.js must bump CACHE_NAME to sion-web-v54");
+  assert.ok(swSrc.includes('"/app.js?v=54"') && swSrc.includes('"/styles.css?v=54"') && !swSrc.includes("?v=53"), "sw.js PRECACHE_ROUTES must use ?v=54");
+  assert.ok(pwaHtmlSrc.includes('src="/app.js?v=54"') && pwaHtmlSrc.includes('href="/styles.css?v=54"'), "index.html must use root-relative app.js/styles.css paths");
+  assert.ok(appSrc.includes('if (!storedPubSpki)'), "unlockWebBiometric must fail closed when passkey_pub_spki_b64 is missing");
+  assert.ok((appSrc.match(/"passkey_pub_spki_b64"/g) || []).length >= 5, "passkey_pub_spki_b64 must be saved, checked, and wiped in all cleanup paths");
+  const manifestObj = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/manifest.webmanifest"), "utf8"));
+  assert.equal(manifestObj.theme_color, "#0f1115", "manifest.webmanifest theme_color must match obsidian palette");
+  assert.ok(Array.isArray(manifestObj.icons) && manifestObj.icons.length >= 2, "manifest.webmanifest must declare 192 & 512 PNG icons");
+  assert.ok(swSrc.includes('"/icons/icon-192.png"') && swSrc.includes('"/icons/icon-512.png"'), "sw.js must precache manifest icons");
+  assert.ok(appSrc.includes("SION-QR-PAIR-V2|") && !appSrc.includes("decryptQrPairingPayload(j.ciphertext_b64, keyBytes, `SION-QR-PAIR-V1|${pairId}`, true)"), "app.js must enforce V2 AAD without legacy no-AAD fallback");
   // Wave A security & perf regression guards
   assert.ok(!appSrc.includes("sha256Hex(enc.encode(p1))"), "app.js must NOT use unsalted SHA-256 for fallback PIN hashing");
   assert.ok(appSrc.includes("hashFallbackPinPbkdf2") && appSrc.includes("local_sk_vault") && appSrc.includes("persistProfileSafe"), "app.js must encrypt local_sk_vault and use PBKDF2 fallback PIN");
@@ -1307,6 +1314,79 @@ assert.ok(pwaHtmlSrc.includes("earnings-advisor-card") && appSrc.includes("cappe
   assert.ok(appSrc.includes('authRequired.has(nextView) && !isSignedIn()'), "switchView must gate Chat/Civic/Apps behind sign-in");
   assert.ok(appSrc.includes("scheduleRender("), "app.js must coalesce relay feed renders");
   assert.ok(!appSrc.includes('import jsQR from "./vendor/jsqr.js"'), "app.js must lazy-load jsQR");
+  // Regression guard: executePairClaim must validate & import paired snapshot into live WASM engine BEFORE persisting or locking
+  const pairClaimBlock = appSrc.match(/const executePairClaim = async[\s\S]{0,4000}?\n    \};/)?.[0] || "";
+  assert.ok(pairClaimBlock.includes('import_vault_snapshot'), "executePairClaim must call import_vault_snapshot");
+  assert.ok(
+    pairClaimBlock.indexOf("import_vault_snapshot") < pairClaimBlock.indexOf('saveJsonStorage("vault_snapshot"'),
+    "executePairClaim must import snapshot into live WASM engine BEFORE saving vault_snapshot"
+  );
+  assert.ok(pairClaimBlock.includes("await ensureEngineBooted()"), "executePairClaim must await ensureEngineBooted()");
+  assert.equal(appSrc.includes("ensureEngineReady"), false, "app.js must never call undefined ensureEngineReady()");
+  // Exactly 1 signNip01Event(profile.secretKeyHex call allowed (inside signWithGuardianOrLocal step 4)
+  const directProfileSigns = (appSrc.match(/signNip01Event\(profile\.secretKeyHex/g) || []).length;
+  assert.equal(directProfileSigns, 1, `Expected exactly 1 signNip01Event(profile.secretKeyHex (inside signWithGuardianOrLocal), found ${directProfileSigns}`);
+  assert.ok(appSrc.includes("let openQrScannerRef = null;") && appSrc.includes("openQrScannerRef = openQrScanner;"), "app.js must hoist openQrScannerRef for btn-nc-scan-qr");
+  assert.ok(appSrc.includes("verifyWebAuthnAssertionSignature") && appSrc.includes("gotRpHash"), "unlockWebBiometric must verify credential ID, rpIdHash, and signature");
+  // Runtime WASM security checks: bounded kind:0 on cold-start, FROSTR Share #2 isolation, and locked vault fail closed
+  {
+    const wasmMod = await import("../web-pwa-nsite/public/wasm/civic_ffi_core.js");
+    const wasmBytes = fs.readFileSync(path.resolve(__dirname, "../web-pwa-nsite/public/wasm/civic_ffi_core_bg.wasm"));
+    await wasmMod.default({ module_or_path: wasmBytes });
+    const c0 = new wasmMod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+    const k0 = JSON.parse(c0.dispatch(JSON.stringify({
+      op: "sign_privacy_event",
+      kind: 0,
+      tags: [],
+      content: JSON.stringify({ name: "Sira", display_name: "Sira", handle: "@sira" }),
+      now_utc: 1767240000,
+    })));
+    assert.equal(k0.signed_event.kind, 0, "fresh WASM must sign bounded kind:0 metadata on cold-start");
+    assert.throws(() => c0.dispatch(JSON.stringify({
+      op: "sign_privacy_event",
+      kind: 0,
+      tags: [],
+      content: "x".repeat(4097),
+      now_utc: 1767240000,
+    })), "fresh WASM must reject oversized kind:0 content (>4096 B)");
+    assert.throws(() => c0.dispatch(JSON.stringify({
+      op: "sign_privacy_event",
+      kind: 0,
+      tags: [["p", "a".repeat(64)]],
+      content: "{}",
+      now_utc: 1767240000,
+    })), "fresh WASM must reject non-empty tags on kind:0 metadata");
+    const c1 = new wasmMod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+    c1.dispatch(JSON.stringify({ op: "provision_vault_from_secret", primary_pin: "482910" }));
+    assert.throws(() => c1.dispatch(JSON.stringify({
+      op: "sign_privacy_event",
+      kind: 0,
+      tags: [],
+      content: "{}",
+      now_utc: 1767240000,
+    })), /FROSTR cloud share unavailable/i, "FROSTR vault must not keep Share #2 locally");
+    const snap = JSON.parse(c1.dispatch(JSON.stringify({ op: "export_vault_snapshot" }))).snapshot_json;
+    const locked = new wasmMod.WasmCivicClient("IN-KA-BLR-W148", "tdr1v9q", 512);
+    locked.dispatch(JSON.stringify({ op: "import_vault_snapshot", snapshot_json: snap }));
+    assert.throws(() => locked.dispatch(JSON.stringify({
+      op: "sign_privacy_event",
+      kind: 0,
+      tags: [],
+      content: "{}",
+      now_utc: 1767240000,
+    })), /vault is locked/i, "fresh WASM must reject signing while vault is locked");
+  }
+  // Regression guard: reassigned Guardian handle sync & vault/Guardian-backed kind:0 profile publishing
+  assert.ok(appSrc.includes("async function syncAssignedHandleFromGuardian"), "app.js must define syncAssignedHandleFromGuardian");
+  assert.ok(appSrc.includes("/api/guardian/handles/by-pubkey?pubkey="), "app.js must query /api/guardian/handles/by-pubkey");
+  assert.ok(appSrc.includes("async function publishProfileKind0"), "app.js must define publishProfileKind0");
+  const saveProfileBlock = appSrc.match(/\$\("btn-save-profile"\)\?\.addEventListener\("click"[\s\S]{0,800}?\}\);/)?.[0] || "";
+  assert.ok(saveProfileBlock.includes("publishProfileKind0()"), "#btn-save-profile must call publishProfileKind0()");
+  assert.equal(saveProfileBlock.includes("if (profile.secretKeyHex)"), false, "#btn-save-profile must not silently skip kind:0 when secretKeyHex is empty");
+  // Regression guard: Continue with Google surfaced on Sign In tab (#onb-step-1)
+  const step1Block = pwaHtmlSrc.match(/<div id="onb-step-1"[\s\S]*?<\/div>\s*\n\s*<div id="onb-step-2"/)?.[0] || "";
+  assert.ok(step1Block.includes('id="onb-signin-google"'), "#onb-step-1 must include #onb-signin-google button");
+  assert.ok(appSrc.includes('$("onb-signin-google")?.addEventListener("click"'), "app.js must wire #onb-signin-google");
 }
 
 console.log("All Module 10 & SION Horizon assertions passed!");

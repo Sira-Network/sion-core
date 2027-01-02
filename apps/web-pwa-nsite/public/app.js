@@ -4,8 +4,8 @@
  * Zero protocol jargon in visible UI; automatic invisible photo optimization & GPS scrubbing.
  */
 
-import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=48";
-import { fetchAndSolveAltcha } from "./altcha_solver.js?v=48";
+import { LANGUAGES, ensureLanguagePack, getLangMeta, t } from "./i18n_core.js?v=54";
+import { fetchAndSolveAltcha } from "./altcha_solver.js?v=54";
 import { INDIA_LOCATIONS, buildCustomWardRecord, findLocationByWardId } from "./locations.js";
 import {
   SAFE_BLOSSOM_MIMES,
@@ -1593,6 +1593,7 @@ function mountBrowserUi() {
   let qrScannerCallback = null;
   let qrScannerParentId = "";
   let qrScannerFacing = "environment";
+  let openQrScannerRef = null;
   let lastPairUri = "";
   let pendingSignupEmailProof = "";
   window.addEventListener("pagehide", () => { unlockedSessionPin = ""; });
@@ -2593,21 +2594,11 @@ function mountBrowserUi() {
         renderSocialFeed();
         renderExploreFeed();
         if (prevEvId && typeof prevEvId === "string" && /^[0-9a-f]{64}$/i.test(prevEvId)) {
-          const delEv = signNip01Event(profile.secretKeyHex, {
-            kind: 5,
-            created_at: Math.floor(Date.now() / 1000),
-            tags: [["e", prevEvId]],
-            content: "undo reaction",
-          });
+          const delEv = await signWithGuardianOrLocal(5, [["e", prevEvId]], "undo reaction");
           await relay.publish(delEv);
         }
       } else {
-        const ev = signNip01Event(profile.secretKeyHex, {
-          kind: 7,
-          created_at: Math.floor(Date.now() / 1000),
-          tags: [["e", post.id], ["p", post.pubkey], ["civic-reaction", r.code]],
-          content: r.nip25,
-        });
+        const ev = await signWithGuardianOrLocal(7, [["e", post.id], ["p", post.pubkey], ["civic-reaction", r.code]], r.nip25);
         myReactionEventIds[rKey] = ev.id;
         setBoundedMap(seenReactionByActor, `${post.id}:${profile.pubkeyHex}:${r.code}`, ev.id);
         setBoundedMap(reactionEventMeta, ev.id, { type: "reaction", postId: post.id, pubkey: profile.pubkeyHex, code: r.code });
@@ -2740,21 +2731,11 @@ function mountBrowserUi() {
         renderSocialFeed();
         renderExploreFeed();
         if (prevEvId && typeof prevEvId === "string" && /^[0-9a-f]{64}$/i.test(prevEvId)) {
-          const delEv = signNip01Event(profile.secretKeyHex, {
-            kind: 5,
-            created_at: Math.floor(Date.now() / 1000),
-            tags: [["e", prevEvId]],
-            content: "undo repost",
-          });
+          const delEv = await signWithGuardianOrLocal(5, [["e", prevEvId]], "undo repost");
           await relay.publish(delEv);
         }
       } else {
-        const ev = signNip01Event(profile.secretKeyHex, {
-          kind: 6,
-          created_at: Math.floor(Date.now() / 1000),
-          tags: [["e", post.id]],
-          content: "",
-        });
+        const ev = await signWithGuardianOrLocal(6, [["e", post.id]], "");
         repostedIds.add(post.id);
         repostEventIds[post.id] = ev.id;
         setBoundedMap(seenRepostByActor, `${post.id}:${profile.pubkeyHex}`, ev.id);
@@ -3091,12 +3072,7 @@ function mountBrowserUi() {
           issue.meTooCount += 1;
           saveJsonStorage("liked", Array.from(likedIds));
           renderCivicIssues();
-          const ev = signNip01Event(profile.secretKeyHex, {
-            kind: 7,
-            created_at: Math.floor(Date.now() / 1000),
-            tags: [["e", issue.id], ["civic-reaction", "support"]],
-            content: "+",
-          });
+          const ev = await signWithGuardianOrLocal(7, [["e", issue.id], ["civic-reaction", "support"]], "+");
           setBoundedMap(seenMeTooByActor, `${issue.id}:${profile.pubkeyHex}`, ev.id);
           await relay.publish(ev);
           showToast("Co-signed civic issue");
@@ -3979,13 +3955,11 @@ function mountBrowserUi() {
 
     if (ev.kind === 1059) {
       const toPk = parseTagValue(ev.tags, "p");
-      if (toPk === profile.pubkeyHex && engine && profile.secretKeyHex) {
+      if (toPk === profile.pubkeyHex && engine) {
         try {
-          const dec = engineCall({
-            op: "nip17_unwrap_dm",
-            recipient_sk_hex: profile.secretKeyHex,
-            gift_wrap: ev,
-          });
+          const dec = profile.secretKeyHex
+            ? engineCall({ op: "nip17_unwrap_dm", recipient_sk_hex: profile.secretKeyHex, gift_wrap: ev })
+            : engineCall({ op: "nip17_unwrap_dm_self", gift_wrap: ev });
           const senderPk = String(dec.sender_pubkey_hex || "").toLowerCase();
           const rawContent = String(dec.content || "");
           if (rawContent.startsWith("{")) {
@@ -4385,7 +4359,7 @@ function mountBrowserUi() {
         throw new Error(msg);
       }
     }
-    // 3. Guardian 2-of-2 FROSTR co-signing
+    // 3. Guardian 2-of-2 FROSTR co-signing (fail closed for non-privacy kinds — never downgrade to plaintext JS key!)
     if (engine && guardianEnrolled) {
       try {
         const tokInfo = engineCall({ op: "get_guardian_auth_token" });
@@ -4412,9 +4386,22 @@ function mountBrowserUi() {
           local_session_id: begun.local_session_id,
           guardian_partial_sig: r2.partial_signature,
         }).signed_event;
-      } catch {}
+      } catch (gErr) {
+        const msg = "Could not reach Guardian signer — action not downgraded.";
+        showToast(msg);
+        throw gErr;
+      }
     }
-    // 4. Local secret key
+    // 3b. Unlocked Rust vault signing for metadata/privacy events when local secretKeyHex is scrubbed
+    if (engine && loadJsonStorage("vault_snapshot", "") && (kind === 0 || kind === 443 || kind === 444 || kind === 445 || kind === 30000)) {
+      return engineCall({ op: "sign_privacy_event", kind, tags, content, now_utc: nowSec() }).signed_event;
+    }
+    // 4. Local secret key (fail closed if scrubbed/locked)
+    if (!/^[0-9a-f]{64}$/i.test(profile.secretKeyHex || "")) {
+      const msg = "Unlock your account to sign this action.";
+      showToast(msg);
+      throw new Error(msg);
+    }
     return signNip01Event(profile.secretKeyHex, {
       kind,
       created_at: nowSec(),
@@ -4435,13 +4422,12 @@ function mountBrowserUi() {
   async function advertiseChatKeyPackage() {
     if (!relayOnline || !myKeyPackageJson || myKeyPackagePublished) return;
     myKeyPackagePublished = true;
-    const ev = signNip01Event(profile.secretKeyHex, {
-      kind: 30443,
-      created_at: nowSec(),
-      tags: [["d", p2pMyCode], ["author", profile.name], ["code", p2pMyCode]],
-      content: myKeyPackageJson,
-    });
-    await relay.publish(ev);
+    try {
+      const ev = await signWithGuardianOrLocal(30443, [["d", p2pMyCode], ["author", profile.name], ["code", p2pMyCode]], myKeyPackageJson);
+      await relay.publish(ev);
+    } catch {
+      myKeyPackagePublished = false;
+    }
   }
 
   function renderChatPeers() {
@@ -4706,14 +4692,11 @@ function mountBrowserUi() {
     });
   }
 
-  function sendP2pSignal(toCode, payload) {
-    const ev = signNip01Event(profile.secretKeyHex, {
-      kind: 29211,
-      created_at: nowSec(),
-      tags: [["to", toCode], ["from", p2pMyCode]],
-      content: JSON.stringify(payload),
-    });
-    relay.publish(ev);
+  async function sendP2pSignal(toCode, payload) {
+    try {
+      const ev = await signWithGuardianOrLocal(29211, [["to", toCode], ["from", p2pMyCode]], JSON.stringify(payload));
+      relay.publish(ev);
+    } catch {}
   }
 
   function renderOutboxBadge(count) {
@@ -5180,12 +5163,7 @@ function mountBrowserUi() {
     if (dm.audioDataUrl) tags.push(["audio", dm.audioDataUrl]);
     if ($("social-ai-flag")?.checked) tags.push(["sgi", "ai-generated"]);
 
-    const ev = signNip01Event(profile.secretKeyHex, {
-      kind: 1,
-      created_at: Math.floor(Date.now() / 1000),
-      tags,
-      content: text,
-    });
+    const ev = await signWithGuardianOrLocal(1, tags, text);
     ingestNostrEvent(ev);
     $("social-text").value = "";
     if ($("social-ai-flag")) $("social-ai-flag").checked = false;
@@ -5377,12 +5355,7 @@ function mountBrowserUi() {
         }
       }
       if (!ev) {
-        ev = signNip01Event(profile.secretKeyHex, {
-          kind: 1018,
-          created_at: Math.floor(Date.now() / 1000),
-          tags: [["opt", opt]],
-          content: opt,
-        });
+        ev = await signWithGuardianOrLocal(1018, [["opt", opt]], opt);
       }
       await relay.publish(ev);
     });
@@ -5575,8 +5548,8 @@ function mountBrowserUi() {
   });
   $("btn-nc-scan-qr")?.addEventListener("click", () => {
     $("new-chat-dialog")?.close?.();
-    if (typeof openQrScanner === "function") {
-      openQrScanner((parsed) => {
+    if (typeof openQrScannerRef === "function") {
+      openQrScannerRef((parsed) => {
         const raw = typeof parsed === "string" ? parsed : (parsed?.uri || parsed?.raw || "");
         if (raw && $("chat-invite-input")) {
           $("chat-invite-input").value = raw;
@@ -5602,20 +5575,97 @@ function mountBrowserUi() {
   $("btn-close-vault")?.addEventListener("click", () => $("vault-dialog")?.close());
   $("vault-dialog")?.addEventListener("close", () => clearDialogFeedback("vault-feedback"));
   $("advanced-dialog")?.addEventListener("close", () => clearDialogFeedback("adv-feedback"));
+  async function publishProfileKind0() {
+    if (!isSignedIn() || !/^[0-9a-f]{64}$/i.test(profile.pubkeyHex || "")) return;
+    const cleanHandle = String(profile.handle || "").trim().replace(/^@+/, "").toLowerCase();
+    const meta = {
+      name: profile.name,
+      display_name: profile.name,
+      handle: cleanHandle ? `@${cleanHandle}` : (profile.handle || "@neighbor"),
+    };
+    if (/^[a-z0-9][a-z0-9_-]{1,22}[a-z0-9]$/.test(cleanHandle)) {
+      meta.nip05 = `${cleanHandle}@siranetwork.org`;
+    }
+    const createdAt = nowSec();
+    setBoundedAuthorProfile(profile.pubkeyHex, {
+      name: meta.name,
+      handle: meta.handle,
+      createdAt,
+    });
+    let updated = false;
+    for (const p of socialPosts) {
+      if (p.pubkey === profile.pubkeyHex) {
+        p.authorName = meta.name;
+        p.handle = meta.handle;
+        updated = true;
+      }
+    }
+    if (updated) {
+      scheduleRender({ focused: true, social: true, explore: true });
+    }
+    const ev = await signWithGuardianOrLocal(0, [], JSON.stringify(meta));
+    await relay.publish(ev);
+  }
+
+  async function syncAssignedHandleFromGuardian({ publishIfChanged = true } = {}) {
+    if (!isSignedIn() || !/^[0-9a-f]{64}$/i.test(profile.pubkeyHex || "")) return;
+    try {
+      const pk = profile.pubkeyHex.toLowerCase();
+      const resp = await fetch(`/api/guardian/handles/by-pubkey?pubkey=${encodeURIComponent(pk)}`, { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (!data?.found || typeof data.handle !== "string" || !data.handle.trim()) return;
+      const rawHandle = data.handle.trim().toLowerCase();
+      const authHandle = "@" + rawHandle;
+      const oldHandleNoAt = String(profile.handle || "").trim().replace(/^@+/, "").toLowerCase();
+      const handleChanged = String(profile.handle || "").trim().toLowerCase() !== authHandle;
+      if (handleChanged) {
+        profile.handle = authHandle;
+        if (
+          !profile.name ||
+          profile.name === "Neighborhood Member" ||
+          profile.name === "Citizen" ||
+          profile.name.toLowerCase() === oldHandleNoAt
+        ) {
+          profile.name = rawHandle;
+        }
+        persistProfileSafe();
+        updateHeaderAvatar();
+      }
+      setBoundedAuthorProfile(profile.pubkeyHex, {
+        name: profile.name,
+        handle: authHandle,
+        createdAt: nowSec(),
+      });
+      let updated = false;
+      for (const p of socialPosts) {
+        if (p.pubkey === profile.pubkeyHex) {
+          if (p.authorName !== profile.name || p.handle !== authHandle) {
+            p.authorName = profile.name;
+            p.handle = authHandle;
+            updated = true;
+          }
+        }
+      }
+      if (updated) {
+        scheduleRender({ focused: true, social: true, explore: true });
+      }
+      if (handleChanged && publishIfChanged) {
+        publishProfileKind0().catch(() => null);
+      }
+    } catch {}
+  }
+
   $("btn-save-profile")?.addEventListener("click", async () => {
     profile.name = ($("profile-name")?.value.trim() || "Neighborhood Member").slice(0, 40);
     profile.handle = ($("profile-handle")?.value.trim() || "@neighbor").slice(0, 32);
-    saveJsonStorage("profile", profile);
+    persistProfileSafe();
     updateHeaderAvatar();
     setDialogFeedback("vault-feedback", "✓ Profile saved!", "ok");
-    if (profile.secretKeyHex) {
-      const ev = signNip01Event(profile.secretKeyHex, {
-        kind: 0,
-        created_at: Math.floor(Date.now() / 1000),
-        tags: [],
-        content: JSON.stringify({ name: profile.name, display_name: profile.name, handle: profile.handle }),
-      });
-      await relay.publish(ev);
+    try {
+      await publishProfileKind0();
+    } catch (e) {
+      setDialogFeedback("vault-feedback", "Saved locally — could not publish to feed right now.", "warn");
     }
   });
 
@@ -5673,21 +5723,11 @@ function mountBrowserUi() {
       });
       const r = chatRooms.get(activeChatRoom);
       if (r) { r.epoch = inv.epoch; r.blinded_h_tag = inv.blinded_h_tag; r.member_count += 1; }
-      const welcomeEv = signNip01Event(profile.secretKeyHex, {
-        kind: 444,
-        created_at: nowSec(),
-        tags: [["room", activeChatRoom]],
-        content: JSON.stringify(inv.welcome_frame),
-      });
+      const welcomeEv = await signWithGuardianOrLocal(444, [["room", activeChatRoom]], JSON.stringify(inv.welcome_frame));
       await relay.publish(welcomeEv);
       const commitJson = JSON.stringify(inv.commit_frame);
       seenSentFrameSigs.add(commitJson.slice(0, 120));
-      const commitEv = signNip01Event(profile.secretKeyHex, {
-        kind: 445,
-        created_at: nowSec(),
-        tags: [["h", inv.blinded_h_tag]],
-        content: commitJson,
-      });
+      const commitEv = await signWithGuardianOrLocal(445, [["h", inv.blinded_h_tag]], commitJson);
       await relay.publish(commitEv);
       if (p2pChannel && p2pChannel.readyState === "open") {
         p2pChannel.send(JSON.stringify({ type: "event", event: welcomeEv }));
@@ -5711,12 +5751,7 @@ function mountBrowserUi() {
       const content = JSON.stringify(frame);
       seenSentFrameSigs.add(content.slice(0, 120));
       const r = chatRooms.get(activeChatRoom);
-      const ev = signNip01Event(profile.secretKeyHex, {
-        kind: 445,
-        created_at: nowSec(),
-        tags: [["h", r ? r.blinded_h_tag : "group"]],
-        content,
-      });
+      const ev = await signWithGuardianOrLocal(445, [["h", r ? r.blinded_h_tag : "group"]], content);
       pushChatMessage(activeChatRoom, "You", text, true);
       $("chat-msg-input").value = "";
       await relay.publish(ev);
@@ -5800,27 +5835,17 @@ function mountBrowserUi() {
     const ts = Math.max(nowSec(), privateFollowsUpdatedAt + 1);
     privateFollowsUpdatedAt = ts;
     saveJsonStorage("private_follows_updated_at", ts);
-    const ev = signNip01Event(profile.secretKeyHex, {
-      kind: 30000,
-      created_at: ts,
-      tags: [["d", "sion-private-follows"]],
-      content: enc.ciphertext,
-    });
+    const ev = await signWithGuardianOrLocal(30000, [["d", "sion-private-follows"]], enc.ciphertext);
     seenEventIds.add(ev.id);
     await relay.publish(ev);
   }
 
   async function publishOwnMarmotKeyPackage() {
-    if (!engine || !profile?.secretKeyHex || !isSignedIn()) return;
+    if (!engine || !isSignedIn()) return;
     try {
       const kp = engineCall({ op: "create_marmot_key_package", now_utc: nowSec() });
       if (!kp?.key_package_public_json) return;
-      const ev = signNip01Event(profile.secretKeyHex, {
-        kind: 443,
-        created_at: nowSec(),
-        tags: [["d", String(kp.key_package_id || "default")]],
-        content: kp.key_package_public_json,
-      });
+      const ev = await signWithGuardianOrLocal(443, [["d", String(kp.key_package_id || "default")]], kp.key_package_public_json);
       seenEventIds.add(ev.id);
       await relay.publish(ev);
     } catch {}
@@ -5929,12 +5954,7 @@ function mountBrowserUi() {
           plaintext: welcomePayload,
           now_utc: nowSec(),
         });
-        const commitEv = signNip01Event(profile.secretKeyHex, {
-          kind: 445,
-          created_at: nowSec(),
-          tags: [["h", created.blinded_h_tag]],
-          content: JSON.stringify(created.commit_frame),
-        });
+        const commitEv = await signWithGuardianOrLocal(445, [["h", created.blinded_h_tag]], JSON.stringify(created.commit_frame));
         if (wrappedWelcome?.gift_wrap) {
           seenEventIds.add(wrappedWelcome.gift_wrap.id);
           await relay.publish(wrappedWelcome.gift_wrap);
@@ -5951,24 +5971,14 @@ function mountBrowserUi() {
           room_id: dmState.roomId,
           plaintext_utf8: txt,
         });
-        const msgEv = signNip01Event(profile.secretKeyHex, {
-          kind: 445,
-          created_at: nowSec(),
-          tags: [["h", dmState.hTag]],
-          content: JSON.stringify(frame),
-        });
+        const msgEv = await signWithGuardianOrLocal(445, [["h", dmState.hTag]], JSON.stringify(frame));
         seenEventIds.add(msgEv.id);
         await relay.publish(msgEv);
         dmState.sentCount += 1;
         if (dmState.sentCount % 10 === 0) {
           const rot = engineCall({ op: "rotate_marmot_epoch", room_id: dmState.roomId, now_utc: nowSec() });
           dmState.hTag = rot.blinded_h_tag;
-          const rotEv = signNip01Event(profile.secretKeyHex, {
-            kind: 445,
-            created_at: nowSec(),
-            tags: [["h", rot.blinded_h_tag]],
-            content: JSON.stringify(rot.commit_frame),
-          });
+          const rotEv = await signWithGuardianOrLocal(445, [["h", rot.blinded_h_tag]], JSON.stringify(rot.commit_frame));
           seenEventIds.add(rotEv.id);
           await relay.publish(rotEv);
         }
@@ -6175,6 +6185,14 @@ function mountBrowserUi() {
       saveJsonStorage("passkey_cred_id", bytesToBase64(credIdBytes));
       saveJsonStorage("passkey_prf_salt", bytesToBase64(prfSalt));
       saveJsonStorage("passkey_mode", mode);
+      try {
+        const pubBuf = typeof cred.response?.getPublicKey === "function" ? cred.response.getPublicKey() : null;
+        const pubBytes = normalizeBufferSource(pubBuf);
+        if (pubBytes && pubBytes.byteLength > 0) {
+          saveJsonStorage("passkey_pub_spki_b64", bytesToBase64(pubBytes));
+          saveJsonStorage("passkey_pub_alg", Number(cred.response?.getPublicKeyAlgorithm?.() ?? -7));
+        }
+      } catch {}
       saveJsonStorage("passkey_wrapped_vault", { iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(ct)) });
       saveJsonStorage("backup_words_confirmed", true);
 
@@ -6252,6 +6270,57 @@ function mountBrowserUi() {
     }
   }
 
+  function derEcdsaToP1363(der, coordLen = 32) {
+    if (!(der instanceof Uint8Array) || der.length < 8 || der[0] !== 0x30) return null;
+    let off = 2;
+    if (der[1] & 0x80) {
+      const lenBytes = der[1] & 0x7f;
+      if (lenBytes < 1 || lenBytes > 2 || der.length < 2 + lenBytes) return null;
+      off = 2 + lenBytes;
+    }
+    if (off + 2 > der.length || der[off] !== 0x02) return null;
+    const rLen = der[off + 1];
+    if (rLen < 1 || off + 2 + rLen > der.length) return null;
+    let r = der.slice(off + 2, off + 2 + rLen);
+    off = off + 2 + rLen;
+    if (off + 2 > der.length || der[off] !== 0x02) return null;
+    const sLen = der[off + 1];
+    if (sLen < 1 || off + 2 + sLen > der.length) return null;
+    let s = der.slice(off + 2, off + 2 + sLen);
+    while (r.length > coordLen && r[0] === 0) r = r.slice(1);
+    while (s.length > coordLen && s[0] === 0) s = s.slice(1);
+    if (r.length > coordLen || s.length > coordLen) return null;
+    const out = new Uint8Array(coordLen * 2);
+    out.set(r, coordLen - r.length);
+    out.set(s, coordLen * 2 - s.length);
+    return out;
+  }
+
+  async function verifyWebAuthnAssertionSignature(pubSpkiB64, alg, authDataBytes, clientDataBytes, sigBytes) {
+    if (!pubSpkiB64 || !window.crypto?.subtle) return false;
+    const spkiBytes = Uint8Array.from(atob(pubSpkiB64), (c) => c.charCodeAt(0));
+    const cdHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientDataBytes));
+    const signedData = new Uint8Array(authDataBytes.length + cdHash.length);
+    signedData.set(authDataBytes, 0);
+    signedData.set(cdHash, authDataBytes.length);
+    const numAlg = Number(alg);
+    if (numAlg === -7) {
+      const key = await crypto.subtle.importKey("spki", spkiBytes, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+      const p1363 = derEcdsaToP1363(sigBytes, 32);
+      if (!p1363) return false;
+      return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, p1363, signedData);
+    }
+    if (numAlg === -257) {
+      const key = await crypto.subtle.importKey("spki", spkiBytes, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+      return crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, key, sigBytes, signedData);
+    }
+    if (numAlg === -8) {
+      const key = await crypto.subtle.importKey("spki", spkiBytes, { name: "Ed25519" }, false, ["verify"]);
+      return crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, signedData);
+    }
+    return false;
+  }
+
   async function unlockWebBiometric({ immediate = false } = {}) {
     const showErr = (msg) => {
       if ($("decoy-error")) $("decoy-error").hidden = false;
@@ -6308,6 +6377,32 @@ function mountBrowserUi() {
       // Require User Present (0x01) — allows password managers like 1Password that handle UV internally
       if ((authFlags & 0x01) !== 0x01) {
         showErr("Passkey did not confirm user presence — enter your PIN.");
+        return;
+      }
+      // Bind credential ID strictly to stored passkey_cred_id
+      const gotRawId = normalizeBufferSource(assertion.rawId);
+      if (!gotRawId || gotRawId.byteLength !== raw.byteLength || !gotRawId.every((b, i) => b === raw[i])) {
+        showErr("Passkey does not match this device's saved credential — enter your PIN.");
+        return;
+      }
+      // Verify rpIdHash matches SHA-256(location.hostname)
+      const expectedRpHash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(location.hostname)));
+      const gotRpHash = authDataBytes.slice(0, 32);
+      if (!gotRpHash.every((b, i) => b === expectedRpHash[i])) {
+        showErr("Passkey domain verification failed — enter your PIN.");
+        return;
+      }
+      // Verify assertion signature strictly against stored SPKI public key (fail closed if missing!)
+      const storedPubSpki = loadJsonStorage("passkey_pub_spki_b64", "");
+      if (!storedPubSpki) {
+        showErr("Passkey needs to be re-enabled — enter your PIN and turn Fingerprint Unlock back on.");
+        return;
+      }
+      const sigBytes = normalizeBufferSource(assertion.response.signature);
+      const storedAlg = loadJsonStorage("passkey_pub_alg", -7);
+      const sigOk = sigBytes && await verifyWebAuthnAssertionSignature(storedPubSpki, storedAlg, authDataBytes, clientDataBytes, sigBytes);
+      if (!sigOk) {
+        showErr("Passkey signature verification failed — enter your PIN.");
         return;
       }
       let aesKey = null;
@@ -6494,6 +6589,9 @@ function mountBrowserUi() {
   });
 
   async function performPinUnlock(entered) {
+    if (loadJsonStorage("vault_snapshot", "") && !engine) {
+      await ensureEngineBooted();
+    }
     if (engine && loadJsonStorage("vault_snapshot", "")) {
       try {
         const st = engineCall({ op: "unlock_vault", pin: entered });
@@ -6537,6 +6635,7 @@ function mountBrowserUi() {
         if ($("unlock-pin-input")) $("unlock-pin-input").value = "";
         if ($("normal-unlock-pin")) $("normal-unlock-pin").value = "";
         if (!relay.ws && !relay.wiped) relay.connect();
+        syncAssignedHandleFromGuardian().catch(() => null);
         resumeDeepLinkAfterUnlock();
         return "PRIMARY";
       } catch {
@@ -6591,6 +6690,7 @@ function mountBrowserUi() {
         if ($("decoy-error")) $("decoy-error").hidden = true;
         if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
         if (!relay.ws && !relay.wiped) relay.connect();
+        syncAssignedHandleFromGuardian().catch(() => null);
         resumeDeepLinkAfterUnlock();
         return "PRIMARY";
       }
@@ -6614,6 +6714,7 @@ function mountBrowserUi() {
         if ($("decoy-error")) $("decoy-error").hidden = true;
         if ($("normal-lock-error")) $("normal-lock-error").hidden = true;
         if (!relay.ws && !relay.wiped) relay.connect();
+        syncAssignedHandleFromGuardian().catch(() => null);
         resumeDeepLinkAfterUnlock();
         return "PRIMARY";
       }
@@ -6931,16 +7032,13 @@ function mountBrowserUi() {
     if ($("btn-audio-mute")) $("btn-audio-mute").textContent = "Mute Mic";
   }
 
-  function sendAudioSignal(roomId, payload) {
-    if (!profile.secretKeyHex || !AUDIO_ROOM_ID_RE.test(roomId)) return;
-    const ev = signNip01Event(profile.secretKeyHex, {
-      kind: 29211,
-      created_at: nowSec(),
-      tags: [["room", roomId], ["from", p2pMyCode]],
-      content: JSON.stringify(payload),
-    });
-    // Ephemeral signaling only — never persist stale SDP/ICE offers in offline outbox.
-    relay.sendEventNow(ev).catch(() => null);
+  async function sendAudioSignal(roomId, payload) {
+    if (!isSignedIn() || !AUDIO_ROOM_ID_RE.test(roomId)) return;
+    try {
+      const ev = await signWithGuardianOrLocal(29211, [["room", roomId], ["from", p2pMyCode]], JSON.stringify(payload));
+      // Ephemeral signaling only — never persist stale SDP/ICE offers in offline outbox.
+      relay.sendEventNow(ev).catch(() => null);
+    } catch {}
   }
 
   async function handleIncomingAudioSignal(ev, roomId) {
@@ -7176,12 +7274,7 @@ function mountBrowserUi() {
     if (localStorage.getItem("sion_age_tier_v1") === "adult18_plus") {
       for (const u of relay.customRelays) tags.push(["r", u]);
     }
-    const ev = signNip01Event(profile.secretKeyHex, {
-      kind: 10002,
-      created_at: nowSec(),
-      tags,
-      content: "",
-    });
+    const ev = await signWithGuardianOrLocal(10002, tags, "");
     const out = await relay.publish(ev);
     if (st) st.textContent = out.ok ? "Relay list saved to network." : "Relay list queued for sync when online.";
   });
@@ -7396,6 +7489,7 @@ function mountBrowserUi() {
     for (const k of [
       "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
       "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault", "passkey_mode",
+      "passkey_pub_spki_b64", "passkey_pub_alg",
       "guardian_npub", "guardian_enrolled", "vault_snapshot",
       "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07", "handled_welcomes",
       "private_follows_updated_at", "beta_opt_in", "local_sk_vault",
@@ -7457,6 +7551,16 @@ function mountBrowserUi() {
     if ($("compute-task-status")) $("compute-task-status").textContent = "";
     if ($("wake-lock-status")) $("wake-lock-status").textContent = "";
     if ($("toggle-wake-lock")) $("toggle-wake-lock").checked = false;
+    for (const domId of ["feed-list", "social-feed", "civic-list", "issues-list", "dm-msg-list", "chat-messages-list", "dm-list", "pending-chat-invites"]) {
+      const el = $(domId);
+      if (el) el.textContent = "";
+    }
+    engine = null;
+    engineBootPromise = null;
+    if (typeof caches !== "undefined" && caches?.keys) {
+      caches.keys().then((keys) => Promise.all(keys.map((k) => (k.startsWith("sion-alert-prefs") ? caches.delete(k) : Promise.resolve())))).catch(() => null);
+    }
+    if (typeof scheduleRender === "function") scheduleRender();
   }
   window.addEventListener("message", (ev) => {
     if (!activeMiniAppFrame || ev.source !== activeMiniAppFrame.contentWindow) return;
@@ -7782,6 +7886,7 @@ function mountBrowserUi() {
     for (const k of [
       "profile", "following", "replies", "pins", "dedup_index", "custom_relays",
       "passkey_cred_id", "passkey_prf_salt", "passkey_wrapped_vault", "passkey_mode",
+      "passkey_pub_spki_b64", "passkey_pub_alg",
       "guardian_npub", "guardian_enrolled", "vault_snapshot", "local_sk_vault",
       "onboarding_v2_done", "nip46_bunker", "nip46_client_sk", "use_nip07",
       "backup_words_confirmed", "has_duress_pin",
@@ -7821,6 +7926,20 @@ function mountBrowserUi() {
     marmotDmRooms.clear();
     recentSignedEvents.length = 0;
     if (typeof opfsStore?.wipeAll === "function") opfsStore.wipeAll().catch(() => null);
+    if (cameraStream) { try { for (const t of cameraStream.getTracks()) t.stop(); } catch {} cameraStream = null; }
+    if (typeof leaveAudioRoom === "function") leaveAudioRoom();
+    if (typeof closeMiniApp === "function") closeMiniApp();
+    if (typeof caches !== "undefined" && caches?.keys) {
+      caches.keys().then((keys) => Promise.all(keys.map((k) => (k.startsWith("sion-alert-prefs") ? caches.delete(k) : Promise.resolve())))).catch(() => null);
+    }
+    engine = null;
+    engineBootPromise = null;
+    if (relay) {
+      clearTimeout(relay.reconnectTimer);
+      if (relay.ws) { try { relay.ws.close(); } catch {} relay.ws = null; }
+      relay.outbox = [];
+      renderOutboxBadge(0);
+    }
     if ($("toggle-beta-optin")) $("toggle-beta-optin").checked = false;
     if ($("dm-msg-list")) $("dm-msg-list").textContent = "";
     if ($("chat-messages-list")) $("chat-messages-list").textContent = "";
@@ -7844,6 +7963,10 @@ function mountBrowserUi() {
     refreshVaultStatusPills();
     updateGuardianBadge();
     if (typeof scheduleRender === "function") scheduleRender();
+    ensureEngineBooted().catch(() => null);
+    if (relay && typeof relay.connect === "function" && !relay.wiped) {
+      try { relay.connect(); } catch {}
+    }
     $("signout-dialog")?.close?.();
     if (openSignIn) {
       requireSignedIn("Signed out safely. Sign in or create another account.");
@@ -8050,6 +8173,7 @@ function mountBrowserUi() {
       $("qr-scanner-dialog")?.showModal?.();
       await startQrCameraStream();
     };
+    openQrScannerRef = openQrScanner;
 
     $("btn-qr-flip-cam")?.addEventListener("click", async () => {
       qrScannerFacing = qrScannerFacing === "environment" ? "user" : "environment";
@@ -8113,13 +8237,44 @@ function mountBrowserUi() {
         const j = await resp.json();
         if (!resp.ok) throw new Error(j.error || "Code expired or invalid");
         const keyBytes = Uint8Array.from(keyHex.match(/.{2}/g).map((h) => parseInt(h, 16)));
-        const decoded = await decryptQrPairingPayload(j.ciphertext_b64, keyBytes, `SION-QR-PAIR-V1|${pairId}`, true);
+        const claimShaHex = sha256Hex(new TextEncoder().encode(claimToken));
+        const decoded = await decryptQrPairingPayload(j.ciphertext_b64, keyBytes, `SION-QR-PAIR-V2|${claimShaHex}`, false);
         if (!decoded || typeof decoded !== "object") {
           throw new Error("Invalid pairing payload");
         }
-        if (typeof decoded.snapshot === "string" && decoded.snapshot.trim()) {
-          JSON.parse(decoded.snapshot); // fail closed on corrupt snapshot JSON
-          saveJsonStorage("vault_snapshot", decoded.snapshot);
+        const hasSnap = typeof decoded.snapshot === "string" && decoded.snapshot.trim().length > 0;
+        if (hasSnap) {
+          const snapStr = decoded.snapshot.trim();
+          JSON.parse(snapStr); // fail closed on corrupt snapshot JSON
+          await ensureEngineBooted();
+          if (!engine) {
+            throw new Error("Security engine still loading — please retry in a moment.");
+          }
+          engineCall({ op: "import_vault_snapshot", snapshot_json: snapStr });
+          saveJsonStorage("vault_snapshot", snapStr);
+          try {
+            const parsedSnap = JSON.parse(snapStr);
+            if (parsedSnap?.frostr_public_pkg) {
+              guardianEnrolled = true;
+              saveJsonStorage("guardian_enrolled", true);
+              if (typeof decoded.pubkeyHex === "string" && /^[0-9a-f]{64}$/i.test(decoded.pubkeyHex)) {
+                saveJsonStorage("guardian_npub", decoded.pubkeyHex.toLowerCase());
+              }
+              updateGuardianBadge();
+            }
+          } catch {}
+          for (const staleKey of [
+            "passkey_cred_id",
+            "passkey_pub_spki_b64",
+            "passkey_pub_alg",
+            "local_sk_vault",
+            "pins",
+            "has_duress_pin",
+            "biometric_vault",
+          ]) {
+            localStorage.removeItem(STORAGE_PREFIX + staleKey);
+          }
+          unlockedSessionPin = "";
         }
         if (typeof decoded.name === "string" && decoded.name.trim()) profile.name = decoded.name.trim().slice(0, 40);
         if (typeof decoded.handle === "string" && decoded.handle.trim()) profile.handle = decoded.handle.trim().slice(0, 32);
@@ -8132,7 +8287,7 @@ function mountBrowserUi() {
         saveJsonStorage("onboarding_v2_done", true);
         updateHeaderAvatar();
         dlg.close();
-        if (typeof decoded.snapshot === "string" && decoded.snapshot.trim()) {
+        if (hasSnap) {
           $("btn-lock-app")?.click();
           showToast("✓ Device linked! Enter your Account PIN to unlock.");
         } else {
@@ -8227,6 +8382,7 @@ function mountBrowserUi() {
       updateHeaderAvatar();
       refreshVaultStatusPills();
       if (!relay.ws && !relay.wiped) relay.connect();
+      syncAssignedHandleFromGuardian().catch(() => null);
       resumeDeepLinkAfterUnlock();
     };
 
@@ -8455,10 +8611,10 @@ function mountBrowserUi() {
           if (st) st.textContent = j.error || `Could not send code (HTTP ${resp.status}).`;
           return;
         }
-        if (j.fallback_mode === "altcha_passkey" && j.verified) {
+        if ((j.fallback_mode === "altcha_pow_only" || j.fallback_mode === "altcha_passkey") && j.signup_proof_token) {
           pendingSignupEmailProof = j.signup_proof_token || "";
           if ($("onb-email-code-row")) $("onb-email-code-row").hidden = true;
-          if (st) st.textContent = j.message || "✓ Device verified! Continue setting up your Passkey or PIN.";
+          if (st) st.textContent = j.message || "✓ Device verified (email unavailable). Continue setting up your Passkey or PIN.";
           return;
         }
         if ($("onb-email-code-row")) $("onb-email-code-row").hidden = false;
@@ -8590,13 +8746,24 @@ function mountBrowserUi() {
           return;
         }
         pendingSignupEmailProof = vj.signup_proof_token;
+        const onSignInTab = Boolean($("onb-step-1") && !$("onb-step-1").hidden);
         if (vj.returning_user) {
-          setMsg("✓ Welcome back! To restore your existing chats & username on this device, use Sign In → Scan QR or 12-Word Backup — or continue below to start a new handle.");
+          if (onSignInTab) {
+            setDialogFeedback(
+              "onb-feedback",
+              "✓ Welcome back! Tap Passkey, Scan QR, or 12-Word Backup below to restore your existing account (or switch to Create Account for a new handle).",
+              "ok"
+            );
+          } else {
+            setMsg("✓ Welcome back! To restore your existing chats & username on this device, use Sign In → Scan QR or 12-Word Backup — or continue below to start a new handle.");
+          }
         } else {
-          setMsg(vj.message || "✓ Verified with Google! Your Gmail address is NOT stored.");
-        }
-        if (typeof showOnboardingStep === "function" && $("onb-step-1") && !$("onb-step-1").hidden) {
-          showOnboardingStep("onb-step-2");
+          const okMsg = vj.message || "✓ Verified with Google! Your Gmail address is NOT stored.";
+          setMsg(okMsg);
+          if (onSignInTab && typeof showOnboardingStep === "function") {
+            showOnboardingStep("onb-step-2");
+            if ($("onb-email-status")) $("onb-email-status").textContent = okMsg;
+          }
         }
       } catch (e) {
         setMsg(errText(e) || "Google sign-in failed.");
@@ -8604,6 +8771,9 @@ function mountBrowserUi() {
         googleOidcBusy = false;
       }
     }
+    $("onb-signin-google")?.addEventListener("click", () => {
+      startPrivateGoogleSignIn($("onb-feedback"));
+    });
     $("onb-opt-google")?.addEventListener("click", () => {
       startPrivateGoogleSignIn($("onb-email-status"));
     });
@@ -8863,7 +9033,8 @@ function mountBrowserUi() {
           name: profile.name,
           pubkeyHex: profile.pubkeyHex,
           snapshot: loadJsonStorage("vault_snapshot", ""),
-        }, keyBytes);
+          guardianEnrolled: Boolean(guardianEnrolled),
+        }, keyBytes, `SION-QR-PAIR-V2|${claimSha}`);
         const resp = await fetch("/api/guardian/pair/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -9090,6 +9261,9 @@ function mountBrowserUi() {
   setInterval(() => { if (!document.hidden) refreshRemoteFlags().catch(() => null); }, 60000);
 
   if (!hasLockVault) relay.connect();
+  if (isSignedIn()) {
+    syncAssignedHandleFromGuardian().catch(() => null);
+  }
   if (hasLockVault || isSignedIn()) {
     ensureEngineBooted();
   } else if (typeof requestIdleCallback === "function") {

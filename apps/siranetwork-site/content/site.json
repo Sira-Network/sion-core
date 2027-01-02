@@ -3,6 +3,9 @@
   "heroSub": "SiON Core is an open, privacy-first platform where everyday phones form a resilient neighborhood mesh — with zero ad tracking and instant encrypted chat.",
   "aboutTitle": "Open civic software owned by its community.",
   "aboutBody": "Sira Network stewards the open-source SiON Core platform — publishing transparent apps, relay specifications, and plain-English guides so cities, campus groups, and local journalists can communicate without algorithmic manipulation or surveillance.",
+  "archTitle": "Three layers. Built to bend, never break.",
+  "installTitle": "Install on Android or open right in your browser.",
+  "installSub": "Official channels only — every release is signed with verifiable SHA-256 checksums.",
   "stats": [
     { "label": "Open Source", "value": "100% Core" },
     { "label": "Local Search", "value": "0.25 ms" },

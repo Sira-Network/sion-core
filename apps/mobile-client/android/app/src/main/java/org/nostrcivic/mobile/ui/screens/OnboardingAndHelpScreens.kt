@@ -25,6 +25,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -119,6 +120,12 @@ fun OnboardingWizardScreen(
     var showPowerUser by remember { mutableStateOf(false) }
     var wordsInput by remember { mutableStateOf("") }
 
+    LaunchedEffect(state.emailVerified, state.googleReturningUser) {
+        if (step == 1 && state.emailVerified && !state.googleReturningUser) {
+            step = 2
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -203,12 +210,24 @@ fun OnboardingWizardScreen(
                         }
                     }
 
+                    if (state.emailOtpStatus.isNotBlank()) {
+                        Text(
+                            state.emailOtpStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (state.emailVerified) hc.green else hc.muted
+                        )
+                    }
+
                     Button(
                         onClick = onOpenQrScanner,
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                         shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)
                     ) { Text("Link from Other Phone (Scan QR)", color = Color.White) }
+
+                    OutlinedButton(onClick = onPrivateGoogleClick, modifier = Modifier.fillMaxWidth()) {
+                        Text("Continue with Google (Private · Zero Email Stored)")
+                    }
 
                     OutlinedButton(onClick = { step = 5 }, modifier = Modifier.fillMaxWidth()) {
                         Text("Restore with Backup Word Card (12 Words)")

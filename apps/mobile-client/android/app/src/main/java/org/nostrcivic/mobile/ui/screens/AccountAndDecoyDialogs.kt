@@ -289,7 +289,7 @@ fun PinLockScreen(
                 Text(errorBanner, color = hc.danger, style = MaterialTheme.typography.bodySmall)
             }
             Button(
-                onClick = { onUnlock(pin); pin = "" },
+                onClick = { onUnlock(pin.trim()); pin = "" },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = hc.accent2),
                 shape = RoundedCornerShape(HorizonShapeTokens.buttonDp.dp)

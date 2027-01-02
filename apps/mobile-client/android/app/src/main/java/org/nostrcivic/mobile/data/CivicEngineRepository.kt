@@ -56,6 +56,7 @@ class UniFfiCivicEngineBackend(
         return JSONObject()
             .put("mode", status.mode)
             .put("primary_wiped", status.primaryWiped)
+            .put("guardian_auth_token_for_revoke", status.guardianAuthTokenForRevoke ?: JSONObject.NULL)
             .toString()
     }
 
@@ -258,6 +259,21 @@ class CivicEngineRepository(
                 error("Unexpected unlock mode: $mode")
             }
             mode
+        }
+
+    fun unlockWithPinFull(pin: String, storageDirPath: String?): Result<Pair<String, String?>> =
+        runCatching {
+            val raw = JSONObject(backend.unlockWithPin(pin, storageDirPath))
+            val mode = raw.optString("mode", "")
+            if (mode != "PRIMARY_CITIZEN" && mode != "DECOY_READ_ONLY") {
+                error("Unexpected unlock mode: $mode")
+            }
+            val revokeTok = if (raw.isNull("guardian_auth_token_for_revoke")) {
+                null
+            } else {
+                raw.optString("guardian_auth_token_for_revoke", "").takeIf { it.isNotBlank() }
+            }
+            mode to revokeTok
         }
 
     fun exportVaultSnapshot(): Result<String> = runCatching {
@@ -492,6 +508,46 @@ class CivicEngineRepository(
             .put("now_utc", nowUtc)
             .toString()
         JSONObject(backend.dispatchJsonRpc(cmd)).getJSONObject("gift_wrap")
+    }
+
+    fun getGuardianAuthToken(): Result<JSONObject> = runCatching {
+        JSONObject(backend.dispatchJsonRpc(JSONObject().put("op", "get_guardian_auth_token").toString()))
+    }
+
+    fun frostrRemoteSignBegin(
+        createdAt: Long,
+        kind: Int,
+        tags: List<List<String>>,
+        content: String,
+        guardianCommitment: org.json.JSONObject
+    ): Result<JSONObject> = runCatching {
+        val tagsArr = org.json.JSONArray()
+        tags.forEach { t ->
+            val inner = org.json.JSONArray()
+            t.forEach { inner.put(it) }
+            tagsArr.put(inner)
+        }
+        val cmd = JSONObject()
+            .put("op", "frostr_remote_sign_begin")
+            .put("created_at", createdAt)
+            .put("kind", kind)
+            .put("tags", tagsArr)
+            .put("content", content)
+            .put("guardian_commitment", guardianCommitment)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd))
+    }
+
+    fun frostrRemoteSignFinish(
+        localSessionId: String,
+        guardianPartialSig: org.json.JSONObject
+    ): Result<JSONObject> = runCatching {
+        val cmd = JSONObject()
+            .put("op", "frostr_remote_sign_finish")
+            .put("local_session_id", localSessionId)
+            .put("guardian_partial_sig", guardianPartialSig)
+            .toString()
+        JSONObject(backend.dispatchJsonRpc(cmd)).getJSONObject("signed_event")
     }
 
     fun searchGazette(query: String): Result<List<String>> = runCatching {
