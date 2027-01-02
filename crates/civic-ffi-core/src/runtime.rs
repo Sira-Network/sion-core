@@ -267,6 +267,7 @@ pub struct CivicClientRuntime {
     relayed_over_lora_ids: HashSet<String>,
     marmot_rooms: BTreeMap<String, MarmotWhistleblowerRoom>,
     marmot_key_packages: BTreeMap<String, MarmotKeyPackagePrivate>,
+    next_marmot_kp_slot: u32,
     pending_remote_signs: BTreeMap<String, PendingRemoteSignSession>,
 
     /// Wave 2 SIRA safety fence, trusted replica pool, offline Vault 2 Edge MCP, and BLE sessions.
@@ -274,6 +275,7 @@ pub struct CivicClientRuntime {
     sira_replica_pool: SiraReplicaPool,
     vault2_mcp: Vault2EdgeMcp,
     ble_sessions: HashMap<String, BleNoiseSession>,
+    fetch_guard: FetchGuard,
 
     /// Citizen-configurable endpoints (validated; never hardcoded production domains).
     relay_url: String,
@@ -420,11 +422,13 @@ impl CivicClientRuntime {
             relayed_over_lora_ids: HashSet::new(),
             marmot_rooms: BTreeMap::new(),
             marmot_key_packages: BTreeMap::new(),
+            next_marmot_kp_slot: 100,
             pending_remote_signs: BTreeMap::new(),
             sira_consent: NodeConsentConfig::default(),
             sira_replica_pool: SiraReplicaPool::new(Vec::<String>::new()),
             vault2_mcp: starter_vault2_edge_mcp(),
             ble_sessions: HashMap::new(),
+            fetch_guard: FetchGuard::new(DeviceProfile::Phone, NodeConsentConfig::default()),
             relay_url: DEFAULT_RELAY_URL.to_string(),
             mint_url: DEFAULT_MINT_URL.to_string(),
         })
@@ -512,11 +516,22 @@ impl CivicClientRuntime {
         self.frostr_public_pkg = snap.frostr_public_pkg;
         self.frostr_cloud_share_cache = snap.frostr_cloud_share;
         self.wallet = None;
+        self.enrolled_residency = None;
+        self.enrolled_residency_v3 = None;
+        self.dedup_engine = NineCellDedupEngine::new(DedupConfig::default());
+        self.nullifier_registry = NullifierRegistry::new();
+        self.ad_escrows.clear();
+        self.ward_zap_goals.clear();
+        self.authorized_department_keys.clear();
         self.issues.clear();
         self.cosign_ledgers.clear();
+        self.relayed_over_lora_ids.clear();
         self.marmot_rooms.clear();
+        self.marmot_key_packages.clear();
+        self.pending_remote_signs.clear();
         self.ble_sessions.clear();
         self.sira_consent = NodeConsentConfig::default();
+        self.fetch_guard = FetchGuard::new(DeviceProfile::Phone, self.sira_consent.clone());
         self.sira_replica_pool = SiraReplicaPool::new(Vec::<String>::new());
         self.vault2_mcp = starter_vault2_edge_mcp();
         Ok(())
@@ -700,11 +715,19 @@ impl CivicClientRuntime {
                     })?;
                 self.frostr_cloud_share_cache = None;
                 self.wallet = None;
+                self.enrolled_residency = None;
+                self.enrolled_residency_v3 = None;
+                self.dedup_engine = NineCellDedupEngine::new(DedupConfig::default());
+                self.nullifier_registry = NullifierRegistry::new();
+                self.ad_escrows.clear();
+                self.ward_zap_goals.clear();
+                self.authorized_department_keys.clear();
                 self.marmot_rooms.clear();
                 self.marmot_key_packages.clear();
                 self.pending_remote_signs.clear();
                 self.issues.clear();
                 self.cosign_ledgers.clear();
+                self.relayed_over_lora_ids.clear();
                 self.ble_sessions.clear();
                 self.sira_consent = NodeConsentConfig::default();
                 self.sira_replica_pool = SiraReplicaPool::new(Vec::<String>::new());
@@ -1342,7 +1365,8 @@ impl CivicClientRuntime {
             Some(v) => v.primary_secrets()?.marmot_mls_seed,
             None => self.coldstart_domain_seed(b"CIVICv2-COLDSTART-MARMOT-SEED|"),
         };
-        let slot = (self.marmot_key_packages.len() as u32) + (self.marmot_rooms.len() as u32) + 100;
+        let slot = self.next_marmot_kp_slot;
+        self.next_marmot_kp_slot = self.next_marmot_kp_slot.wrapping_add(1);
         let (kp_pub, kp_priv) = MarmotKeyPackagePublic::derive_from_raw_seed(
             &seed,
             &self.ephemeral_coldstart_sk,
@@ -2197,9 +2221,13 @@ impl CivicClientRuntime {
 
     fn ensure_not_in_decoy_mode(&self) -> Result<(), CivicFfiError> {
         if let Some(v) = &self.vault {
-            if v.active_mode() == Some(VaultMode::DecoyReadOnly) {
-                return Err(CivicFfiError::VaultReadOnlyDecoy);
-            }
+            return match v.active_mode() {
+                Some(VaultMode::PrimaryCitizen) => Ok(()),
+                Some(VaultMode::DecoyReadOnly) => Err(CivicFfiError::VaultReadOnlyDecoy),
+                None => Err(CivicFfiError::StorageDuress {
+                    message: "vault is locked; unlock with Primary PIN first".to_string(),
+                }),
+            };
         }
         Ok(())
     }
@@ -2677,6 +2705,7 @@ impl CivicClientRuntime {
     pub fn set_sira_consent(&mut self, config: NodeConsentConfig) -> Result<NodeConsentConfig, CivicFfiError> {
         self.ensure_not_in_decoy_mode()?;
         self.sira_consent = config;
+        self.fetch_guard = FetchGuard::new(DeviceProfile::Phone, self.sira_consent.clone());
         Ok(self.sira_consent.clone())
     }
 
@@ -2684,10 +2713,10 @@ impl CivicClientRuntime {
     /// post-DNS IP fence, device class, and byte caps (`UC-25`, `UC-28`).
     #[allow(clippy::too_many_arguments)]
     pub fn validate_sira_fetch_request(
-        &self,
+        &mut self,
         url: &str,
         resolved_ips: &[String],
-        device_profile: DeviceProfile,
+        _device_profile: DeviceProfile,
         node_class: NodeClass,
         estimated_bytes: usize,
         lease_id: &str,
@@ -2702,8 +2731,7 @@ impl CivicClientRuntime {
                 .map_err(|_| CivicFfiError::invalid_arg(format!("invalid IP address: {raw}")))?;
             parsed_ips.push(ip);
         }
-        let mut guard = FetchGuard::new(device_profile, self.sira_consent.clone());
-        guard
+        self.fetch_guard
             .authorize_fetch(url, &parsed_ips, node_class, estimated_bytes, lease_id, now_ms)
             .map_err(|e| CivicFfiError::invalid_arg(e.to_string()))
     }
@@ -3365,5 +3393,40 @@ mod v41_privacy_e2ee_tests {
         let (sender_pk, unwrapped, _ts) = bob.nip17_unwrap_dm_self(&wrap).unwrap();
         assert_eq!(unwrapped, payload);
         assert_eq!(sender_pk.len(), 64);
+    }
+
+    #[test]
+    fn wave_b_duress_wipe_and_distinct_marmot_slots() {
+        let now = 1_767_240_000_i64;
+        let mut rt = CivicClientRuntime::new_cold_start(
+            "IN-KA-BLR-W148".to_string(),
+            "tdr1v9q".to_string(),
+            256,
+        )
+        .expect("cold start");
+        rt.provision_citizen_vault_and_frostr("492817", "911000", 2)
+            .expect("provision");
+        let (kp1_id, _) = rt.create_marmot_key_package(now).expect("kp1");
+        let (kp2_id, _) = rt.create_marmot_key_package(now + 1).expect("kp2");
+        assert_ne!(kp1_id, kp2_id, "consecutive marmot key packages must use distinct HKDF slots");
+        rt.relayed_over_lora_ids.insert("lora-1".to_string());
+
+        // Trigger Duress PIN -> wipes sensitive runtime state and rejects mutations
+        let status = rt.unlock_vault_with_pin("911000", None).expect("duress unlock");
+        assert!(status.primary_wiped);
+        assert!(rt.marmot_key_packages.is_empty());
+        assert!(rt.relayed_over_lora_ids.is_empty());
+        assert!(rt.pending_remote_signs.is_empty());
+        assert!(rt.ensure_not_in_decoy_mode().is_err());
+
+        // Freshly imported locked vault also fails closed before PIN unlock
+        let snap = {
+            let mut r2 = CivicClientRuntime::new_cold_start("IN-KA-BLR-W148".to_string(), "tdr1v9q".to_string(), 256).unwrap();
+            r2.provision_citizen_vault_and_frostr("492817", "911000", 2).unwrap();
+            r2.export_vault_snapshot_json().unwrap()
+        };
+        let mut locked = CivicClientRuntime::new_cold_start("IN-KA-BLR-W148".to_string(), "tdr1v9q".to_string(), 256).unwrap();
+        locked.import_vault_snapshot_json(&snap).unwrap();
+        assert!(locked.ensure_not_in_decoy_mode().is_err());
     }
 }

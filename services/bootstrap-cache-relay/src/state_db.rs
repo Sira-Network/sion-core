@@ -29,7 +29,17 @@ impl PolicyStateDb {
                     .map_err(|e| format!("policy db mkdir failed: {e}"))?;
             }
         }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err("policy db path must not be a symlink".to_string());
+            }
+        }
         let conn = Connection::open(path).map_err(|e| format!("policy db open failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -67,6 +77,7 @@ impl PolicyStateDb {
                  nonce TEXT PRIMARY KEY,
                  expires_at INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS idx_kind3883_nonces_exp ON kind3883_nonces(expires_at);
              CREATE TABLE IF NOT EXISTS kind3883_monotonic (
                  target_id TEXT NOT NULL,
                  jurisdiction TEXT NOT NULL,
@@ -286,6 +297,77 @@ impl PolicyStateDb {
             )
             .map_err(|e| format!("policy db insert_nullifier error: {e}"))?;
         Ok(changed > 0)
+    }
+
+    /// Atomically checks/inserts the reporter ZK nullifier, persists initial `issue_states_v2`,
+    /// and protects `event_id` in a single `BEGIN IMMEDIATE` transaction so duplicate nullifiers
+    /// or write errors never leave orphan state or burned nullifiers.
+    pub fn commit_initial_issue_atomic(
+        &self,
+        issue_id: &str,
+        event_id: &str,
+        scope_id: &str,
+        nullifier_hex: &str,
+        state: PersistedIssueState,
+    ) -> Result<bool, String> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("policy db begin failed: {e}"))?;
+        let tx_res: Result<bool, String> = (|| {
+            let changed = self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO spent_nullifiers (scope_id, nullifier_hex) VALUES (?1, ?2)",
+                    params![scope_id, nullifier_hex],
+                )
+                .map_err(|e| format!("policy db insert_nullifier error: {e}"))?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            self.conn
+                .execute(
+                    "INSERT INTO issue_states_v2 (issue_id, last_created_at, last_stage, silent_on_breach, sla_deadline_utc, timely_official_response_seen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(issue_id) DO UPDATE
+                     SET last_created_at = excluded.last_created_at,
+                         last_stage = excluded.last_stage,
+                         silent_on_breach = MAX(issue_states_v2.silent_on_breach, excluded.silent_on_breach),
+                         sla_deadline_utc = COALESCE(issue_states_v2.sla_deadline_utc, excluded.sla_deadline_utc),
+                         timely_official_response_seen = MAX(issue_states_v2.timely_official_response_seen, excluded.timely_official_response_seen)",
+                    params![
+                        issue_id,
+                        state.last_created_at,
+                        state.last_stage.as_str(),
+                        i64::from(state.silent_on_breach),
+                        state.sla_deadline_utc,
+                        i64::from(state.timely_official_response_seen),
+                    ],
+                )
+                .map_err(|e| format!("policy db put_issue_state error: {e}"))?;
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO protected_events (event_id) VALUES (?1)",
+                    params![event_id],
+                )
+                .map_err(|e| format!("policy db insert_protected error: {e}"))?;
+            Ok(true)
+        })();
+        match tx_res {
+            Ok(true) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| format!("policy db commit failed: {e}"))?;
+                Ok(true)
+            }
+            Ok(false) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// Atomically prunes expired `kind:3883` nonces, rejects duplicate nonces or non-monotonic

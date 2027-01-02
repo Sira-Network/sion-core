@@ -285,6 +285,16 @@ impl WardZapGoalPool {
                 "Nutzap currency unit does not match Zap Goal unit".to_string(),
             ));
         }
+        if nutzap.proofs.is_empty() {
+            return Err(CashuAdsError::InvalidNutzap(
+                "bounty Nutzap contains zero proofs".to_string(),
+            ));
+        }
+        for p in &nutzap.proofs {
+            if p.witness.is_some() {
+                verify_nut11_p2pk_proof(p, 0)?;
+            }
+        }
         if self
             .contributor_nutzap_ids
             .contains(&nutzap.nutzap_event_id_hex)

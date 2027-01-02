@@ -1,20 +1,51 @@
 use civic_async_http::{
-    serve_async_http, AsyncHttpResponse, AsyncHttpServerConfig, ParsedRequest,
+    serve_async_http_gated, AsyncHttpResponse, AsyncHttpServerConfig, ParsedRequest,
 };
 use civic_ffi_core::nostr_event::Nip01SignedEvent;
 use rss_activitypub_failure_syndicator::ws_client::subscribe_nostr_relay;
 use rss_activitypub_failure_syndicator::FailureSyndicatorService;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::env;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
 const MAX_BODY_BYTES: usize = 65_536;
 const MAX_ACTIVE_CONNS: usize = 128;
+const MAX_RATE_BUCKETS: usize = 4_096;
+const MAX_REQS_PER_MIN: u32 = 60;
+
+#[derive(Default)]
+struct PerIpRateLimiter {
+    buckets: HashMap<IpAddr, (Instant, u32)>,
+}
+
+impl PerIpRateLimiter {
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if self.buckets.len() >= MAX_RATE_BUCKETS && !self.buckets.contains_key(&ip) {
+            self.buckets
+                .retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+            if self.buckets.len() >= MAX_RATE_BUCKETS {
+                return false;
+            }
+        }
+        let entry = self.buckets.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(60) {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= MAX_REQS_PER_MIN {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+}
 
 fn now_unix() -> i64 {
     SystemTime::now()
@@ -175,10 +206,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         body_timeout: Duration::from_secs(5),
         ..Default::default()
     };
+    let limiter = Arc::new(Mutex::new(PerIpRateLimiter::default()));
+    let lim_gate = Arc::clone(&limiter);
     let svc_h = Arc::clone(&shared);
-    serve_async_http(
+    serve_async_http_gated(
         listener,
         server_cfg,
+        move |peer_ip, _method, _route, headers, _now_utc| {
+            let trust_proxy = peer_ip.is_loopback()
+                || matches!(peer_ip, IpAddr::V4(v4) if v4.is_private());
+            let client_ip = if trust_proxy {
+                headers
+                    .get("x-real-ip")
+                    .and_then(|v| v.trim().parse::<IpAddr>().ok())
+                    .unwrap_or(peer_ip)
+            } else {
+                peer_ip
+            };
+            let allowed = lim_gate
+                .lock()
+                .map(|mut l| l.allow(client_ip, Instant::now()))
+                .unwrap_or(false);
+            if !allowed {
+                Some(AsyncHttpResponse::err(429, "rate limit exceeded"))
+            } else {
+                None
+            }
+        },
         |_m, _p| MAX_BODY_BYTES,
         move |req: ParsedRequest| {
             let route_path = req.path.split('?').next().unwrap_or(&req.path);

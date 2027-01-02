@@ -387,6 +387,11 @@ impl FailureSyndicatorService {
     ) -> Result<CivicFailureBrief, SyndicatorError> {
         verify_nip01_event(event)
             .map_err(|e| SyndicatorError::InvalidNostrEvent(e.to_string()))?;
+        if event.created_at > now_utc.saturating_add(900) {
+            return Err(SyndicatorError::InvalidNostrEvent(
+                "event created_at exceeds 15-minute future skew cap".to_string(),
+            ));
+        }
         if event.kind != CivicEventKind::GroundIssueLifecycle.as_u16() {
             return Err(SyndicatorError::InvalidNostrEvent(format!(
                 "expected kind 30880, got {}",

@@ -796,6 +796,12 @@ pub fn cast_neighbor_verification_vote(
     {
         return Err(AccountabilityError::InvalidResolutionMediaHash);
     }
+    if vote
+        .voter_nullifier_hex
+        .eq_ignore_ascii_case(&issue.reporter_zk_proof.issue_nullifier_hex)
+    {
+        return Err(AccountabilityError::SelfWitnessForbidden);
+    }
     if issue
         .verification_votes
         .iter()

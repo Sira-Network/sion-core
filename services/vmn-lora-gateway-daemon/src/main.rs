@@ -244,6 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|s| s.trim().as_bytes().to_vec())
         .filter(|s| !s.is_empty());
+    let write_token = env::var("VMN_WRITE_TOKEN").ok().filter(|s| !s.trim().is_empty());
     let relay_url = env::var("VMN_RELAY_URL").ok().filter(|s| !s.trim().is_empty());
 
     let mut sk_bytes = [0_u8; 32];
@@ -252,6 +253,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     gateway.set_lora_region(region);
     gateway.set_uart_path(uart_path.clone());
     gateway.set_sms_hmac_secret(sms_secret);
+    gateway.set_write_token(write_token);
 
     if let Some(v3_path) = env::var("VMN_RESIDENCY_V3_FILE")
         .ok()

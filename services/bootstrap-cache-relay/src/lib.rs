@@ -79,6 +79,8 @@ impl StrfryPluginOutput {
     }
 }
 
+const MAX_POLICY_CACHE_ENTRIES: usize = 65_536;
+
 /// Stateful `strfry` accountability policy engine (in-memory or SQLite-persistent).
 #[derive(Debug, Default)]
 pub struct CivicStrfryPolicyEngine {
@@ -323,6 +325,13 @@ impl CivicStrfryPolicyEngine {
         if let Some(ref d) = self.db {
             d.put_poll_ward(&pid, ward_id)?;
         }
+        if self.poll_wards.len() >= MAX_POLICY_CACHE_ENTRIES && !self.poll_wards.contains_key(&pid) {
+            if self.db.is_some() {
+                self.poll_wards.clear();
+            } else {
+                return Err("in-memory poll_wards cache capacity reached".to_string());
+            }
+        }
         self.poll_wards.insert(pid, ward_id.to_string());
         Ok(())
     }
@@ -423,6 +432,15 @@ impl CivicStrfryPolicyEngine {
         if let Some(ref d) = self.db {
             d.insert_protected(event_id)?;
         }
+        if self.protected_event_ids.len() >= MAX_POLICY_CACHE_ENTRIES
+            && !self.protected_event_ids.contains(event_id)
+        {
+            if self.db.is_some() {
+                self.protected_event_ids.clear();
+            } else {
+                return Err("in-memory protected_event_ids cache capacity reached".to_string());
+            }
+        }
         self.protected_event_ids.insert(event_id.to_string());
         Ok(())
     }
@@ -438,7 +456,13 @@ impl CivicStrfryPolicyEngine {
     }
 
     fn put_issue_state(&mut self, state: PersistedIssueState, issue_id: &str) -> Result<(), String> {
-        let prev = self.issue_state_index.get(issue_id).copied();
+        let prev = match self.issue_state_index.get(issue_id).copied() {
+            Some(st) => Some(st),
+            None => match &self.db {
+                Some(d) => d.get_issue_state(issue_id)?,
+                None => None,
+            },
+        };
         let merged = PersistedIssueState {
             last_created_at: state.last_created_at,
             last_stage: state.last_stage,
@@ -459,6 +483,15 @@ impl CivicStrfryPolicyEngine {
                 merged.timely_official_response_seen,
             )?;
         }
+        if self.issue_state_index.len() >= MAX_POLICY_CACHE_ENTRIES
+            && !self.issue_state_index.contains_key(issue_id)
+        {
+            if self.db.is_some() {
+                self.issue_state_index.clear();
+            } else {
+                return Err("in-memory issue_state_index cache capacity reached".to_string());
+            }
+        }
         self.issue_state_index.insert(issue_id.to_string(), merged);
         Ok(())
     }
@@ -469,18 +502,28 @@ impl CivicStrfryPolicyEngine {
         if let Some(ref d) = self.db {
             let inserted = d.insert_nullifier(&scope, &nul)?;
             if inserted {
-                self.spent_nullifiers
-                    .entry(scope)
-                    .or_default()
-                    .insert(nul);
+                if self.spent_nullifiers.len() >= MAX_POLICY_CACHE_ENTRIES
+                    && !self.spent_nullifiers.contains_key(&scope)
+                {
+                    self.spent_nullifiers.clear();
+                }
+                let set = self.spent_nullifiers.entry(scope).or_default();
+                if set.len() < MAX_POLICY_CACHE_ENTRIES {
+                    set.insert(nul);
+                }
             }
             Ok(inserted)
         } else {
-            Ok(self
-                .spent_nullifiers
-                .entry(scope)
-                .or_default()
-                .insert(nul))
+            if self.spent_nullifiers.len() >= MAX_POLICY_CACHE_ENTRIES
+                && !self.spent_nullifiers.contains_key(&scope)
+            {
+                return Err("in-memory spent_nullifiers cache capacity reached".to_string());
+            }
+            let set = self.spent_nullifiers.entry(scope).or_default();
+            if set.len() >= MAX_POLICY_CACHE_ENTRIES && !set.contains(&nul) {
+                return Err("in-memory spent_nullifiers scope capacity reached".to_string());
+            }
+            Ok(set.insert(nul))
         }
     }
 
@@ -1091,6 +1134,7 @@ impl CivicStrfryPolicyEngine {
             }
 
             let mut next_silent = record.official_silent_on_breach;
+            let mut is_initial_create = false;
             if let Some(prev) = prev_state {
                 if ev.created_at <= prev.last_created_at {
                     return StrfryPluginOutput::reject(
@@ -1124,24 +1168,7 @@ impl CivicStrfryPolicyEngine {
                         "initial kind:30880 event must enter in REPORTED stage",
                     );
                 }
-                match self.record_nullifier_once(
-                    &format!("create:{}", record.issue_id),
-                    &record.reporter_zk_proof.issue_nullifier_hex,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return StrfryPluginOutput::reject(
-                            ev.id.clone(),
-                            "duplicate reporter ZK nullifier for issue creation",
-                        );
-                    }
-                    Err(_) => {
-                        return StrfryPluginOutput::reject(
-                            ev.id.clone(),
-                            "policy state store error recording issue nullifier",
-                        );
-                    }
-                }
+                is_initial_create = true;
             }
 
             let next_state = PersistedIssueState {
@@ -1151,7 +1178,66 @@ impl CivicStrfryPolicyEngine {
                 sla_deadline_utc: effective_deadline,
                 timely_official_response_seen: timely_seen,
             };
-            if self.put_issue_state(next_state, &record.issue_id).is_err()
+            if is_initial_create {
+                let scope = format!("create:{}", record.issue_id).to_ascii_lowercase();
+                let nul = record.reporter_zk_proof.issue_nullifier_hex.to_ascii_lowercase();
+                if let Some(ref d) = self.db {
+                    match d.commit_initial_issue_atomic(&record.issue_id, &ev.id, &scope, &nul, next_state) {
+                        Ok(true) => {
+                            if self.issue_state_index.len() >= MAX_POLICY_CACHE_ENTRIES {
+                                self.issue_state_index.clear();
+                            }
+                            self.issue_state_index.insert(record.issue_id.clone(), next_state);
+                            if self.protected_event_ids.len() >= MAX_POLICY_CACHE_ENTRIES {
+                                self.protected_event_ids.clear();
+                            }
+                            self.protected_event_ids.insert(ev.id.clone());
+                            if self.spent_nullifiers.len() >= MAX_POLICY_CACHE_ENTRIES
+                                && !self.spent_nullifiers.contains_key(&scope)
+                            {
+                                self.spent_nullifiers.clear();
+                            }
+                            let set = self.spent_nullifiers.entry(scope).or_default();
+                            if set.len() < MAX_POLICY_CACHE_ENTRIES {
+                                set.insert(nul);
+                            }
+                        }
+                        Ok(false) => {
+                            return StrfryPluginOutput::reject(
+                                ev.id.clone(),
+                                "duplicate reporter ZK nullifier for issue creation",
+                            );
+                        }
+                        Err(_) => {
+                            return StrfryPluginOutput::reject(
+                                ev.id.clone(),
+                                "policy state store error committing initial issue",
+                            );
+                        }
+                    }
+                } else {
+                    if self.spent_nullifiers.get(&scope).is_some_and(|s| s.contains(&nul)) {
+                        return StrfryPluginOutput::reject(
+                            ev.id.clone(),
+                            "duplicate reporter ZK nullifier for issue creation",
+                        );
+                    }
+                    if self.put_issue_state(next_state, &record.issue_id).is_err()
+                        || self.mark_protected(&ev.id).is_err()
+                    {
+                        return StrfryPluginOutput::reject(
+                            ev.id.clone(),
+                            "policy state store error persisting issue state",
+                        );
+                    }
+                    if self.record_nullifier_once(&scope, &nul).is_err() {
+                        return StrfryPluginOutput::reject(
+                            ev.id.clone(),
+                            "policy state store error recording issue nullifier",
+                        );
+                    }
+                }
+            } else if self.put_issue_state(next_state, &record.issue_id).is_err()
                 || self.mark_protected(&ev.id).is_err()
             {
                 return StrfryPluginOutput::reject(

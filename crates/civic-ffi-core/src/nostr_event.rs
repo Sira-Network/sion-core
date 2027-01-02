@@ -36,8 +36,10 @@ pub fn xonly_pubkey_hex_from_secret(sk_bytes: &[u8; 32]) -> Result<String, Civic
 pub fn sign_bip340_digest_hex(sk_bytes: &[u8; 32], msg32: &[u8; 32]) -> Result<String, CivicFfiError> {
     let sk = SigningKey::from_bytes(sk_bytes.into())
         .map_err(|_| CivicFfiError::invalid_arg("invalid secp256k1 secret key"))?;
+    let mut aux = [0_u8; 32];
+    let _ = getrandom::fill(&mut aux);
     let sig: Signature = sk
-        .sign_raw(msg32, &[0_u8; 32])
+        .sign_raw(msg32, &aux)
         .map_err(|_| CivicFfiError::invalid_arg("BIP-340 signing failed"))?;
     Ok(hex::encode(sig.to_bytes()))
 }
@@ -74,8 +76,10 @@ pub fn sign_ephemeral_nip01_event(
     let pk_bytes: [u8; 32] = ephemeral_sk.verifying_key().to_bytes().into();
     let pubkey = hex::encode(pk_bytes);
     let id_bytes = compute_nip01_event_id(&pubkey, created_at, kind, &tags, &content)?;
+    let mut aux = [0_u8; 32];
+    let _ = getrandom::fill(&mut aux);
     let sig: Signature = ephemeral_sk
-        .sign_raw(&id_bytes, &[0x29; 32])
+        .sign_raw(&id_bytes, &aux)
         .map_err(|e| CivicFfiError::FrostrCrypto {
             message: e.to_string(),
         })?;

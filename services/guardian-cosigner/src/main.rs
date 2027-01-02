@@ -315,7 +315,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         |_m, _p| MAX_HTTP_BODY_BYTES,
         move |req: ParsedRequest| {
-            let btree_headers: BTreeMap<String, String> = req.headers.into_iter().collect();
+            let mut btree_headers: BTreeMap<String, String> = req.headers.into_iter().collect();
+            if !is_trusted_proxy_ip(req.peer_ip, &trusted_proxies) {
+                btree_headers.insert("x-real-ip".to_string(), req.peer_ip.to_string());
+            }
             if req.method == "POST" && req.path.split('?').next() == Some("/auth/email-otp/request") {
                 let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&req.body);
                 let (email_raw, purpose_raw, altcha_raw) = match parsed {

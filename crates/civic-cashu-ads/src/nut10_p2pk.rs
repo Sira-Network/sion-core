@@ -216,6 +216,26 @@ impl Nut10SecretData {
         Ok(out)
     }
 
+    pub fn n_sigs(&self) -> Result<usize, CashuAdsError> {
+        for tag in &self.tags {
+            if tag.first().map(String::as_str) == Some("n_sigs") {
+                let raw = tag.get(1).ok_or_else(|| {
+                    CashuAdsError::MalformedNut10Secret("missing n_sigs value".to_string())
+                })?;
+                let n: usize = raw.parse().map_err(|_| {
+                    CashuAdsError::MalformedNut10Secret("invalid n_sigs integer".to_string())
+                })?;
+                if n == 0 {
+                    return Err(CashuAdsError::MalformedNut10Secret(
+                        "n_sigs must be >= 1".to_string(),
+                    ));
+                }
+                return Ok(n);
+            }
+        }
+        Ok(1)
+    }
+
     pub fn allowed_refund_xonly_pubkeys(&self) -> Result<Vec<[u8; 32]>, CashuAdsError> {
         let mut out = Vec::new();
         for tag in &self.tags {
@@ -306,7 +326,9 @@ pub fn sign_nut11_p2pk_proof(
     let sk = SigningKey::from_slice(unlock_secret_32)
         .map_err(|e| CashuAdsError::InvalidP2pkWitness(e.to_string()))?;
     let digest: [u8; 32] = Sha256::digest(proof.secret.as_bytes()).into();
-    let sig: Signature = sk.sign_raw(&digest, &[0x42; 32])
+    let mut aux = [0_u8; 32];
+    let _ = getrandom::fill(&mut aux);
+    let sig: Signature = sk.sign_raw(&digest, &aux)
         .map_err(|e| CashuAdsError::InvalidP2pkWitness(e.to_string()))?;
 
     let mut sigs = match &proof.witness {
@@ -359,34 +381,43 @@ pub fn verify_nut11_p2pk_proof(proof: &CashuProof, now_utc: i64) -> Result<(), C
         ));
     }
 
-    let mut candidate_xkeys = parsed.allowed_primary_xonly_pubkeys()?;
-    if locktime_expired {
-        for rx in refund_xkeys {
-            if !candidate_xkeys.contains(&rx) {
-                candidate_xkeys.push(rx);
-            }
-        }
-    }
-
+    let primary_xkeys = parsed.allowed_primary_xonly_pubkeys()?;
+    let required_sigs = parsed.n_sigs()?;
     let digest: [u8; 32] = Sha256::digest(proof.secret.as_bytes()).into();
+    let mut matched_primary: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+    let mut matched_refund: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
     for sig_hex in &witness.signatures {
         let sig_bytes =
             hex::decode(sig_hex).map_err(|e| CashuAdsError::InvalidP2pkWitness(e.to_string()))?;
         let Ok(sig) = Signature::try_from(sig_bytes.as_slice()) else {
             continue;
         };
-        for xk in &candidate_xkeys {
+        for xk in &primary_xkeys {
             if let Ok(vk) = VerifyingKey::from_slice(xk) {
                 if vk.verify_raw(&digest, &sig).is_ok() {
-                    return Ok(());
+                    matched_primary.insert(*xk);
+                }
+            }
+        }
+        if locktime_expired {
+            for rx in &refund_xkeys {
+                if let Ok(vk) = VerifyingKey::from_slice(rx) {
+                    if vk.verify_raw(&digest, &sig).is_ok() {
+                        matched_refund.insert(*rx);
+                    }
                 }
             }
         }
     }
+    if matched_primary.len() >= required_sigs || (locktime_expired && !matched_refund.is_empty()) {
+        return Ok(());
+    }
 
-    Err(CashuAdsError::InvalidP2pkWitness(
-        "no signature matched authorized P2PK or matured refund public keys".to_string(),
-    ))
+    Err(CashuAdsError::InvalidP2pkWitness(format!(
+        "insufficient distinct P2PK signatures (got {} primary, need {})",
+        matched_primary.len(),
+        required_sigs
+    )))
 }
 
 fn parse_witness_str_or_obj(raw: &str) -> Result<P2pkWitness, CashuAdsError> {
@@ -453,8 +484,10 @@ pub fn sign_nut11_sig_all_swap(
     let digest = build_sig_all_swap_digest(inputs, outputs_amount_and_b_hex)?;
     let sk = SigningKey::from_slice(unlock_secret_32)
         .map_err(|e| CashuAdsError::InvalidP2pkWitness(e.to_string()))?;
+    let mut aux = [0_u8; 32];
+    let _ = getrandom::fill(&mut aux);
     let sig: Signature = sk
-        .sign_raw(&digest, &[0x53; 32])
+        .sign_raw(&digest, &aux)
         .map_err(|e| CashuAdsError::InvalidP2pkWitness(e.to_string()))?;
 
     let witness_json = serde_json::to_string(&P2pkWitness {
@@ -465,14 +498,22 @@ pub fn sign_nut11_sig_all_swap(
     Ok(())
 }
 
-/// Verifies a `NUT-11` `SIG_ALL` swap transaction across all `inputs` and `outputs`.
-pub fn verify_nut11_sig_all_swap(
+/// Verifies a `NUT-11` `SIG_ALL` swap transaction across all `inputs` and `outputs`,
+/// enforcing `n_sigs`, `locktime`, and `refund` keys at `now_utc`.
+pub fn verify_nut11_sig_all_swap_at(
     inputs: &[CashuProof],
     outputs_amount_and_b_hex: &[(u64, String)],
+    now_utc: i64,
 ) -> Result<(), CashuAdsError> {
     let digest = build_sig_all_swap_digest(inputs, outputs_amount_and_b_hex)?;
     let parsed = Nut10SecretData::from_unescaped_secret_string(&inputs[0].secret)?;
-    let allowed_xkeys = parsed.allowed_primary_xonly_pubkeys()?;
+    let locktime_expired = parsed.locktime_utc().is_some_and(|lt| now_utc >= lt);
+    let refund_xkeys = parsed.allowed_refund_xonly_pubkeys()?;
+    if locktime_expired && refund_xkeys.is_empty() {
+        return Ok(());
+    }
+    let primary_xkeys = parsed.allowed_primary_xonly_pubkeys()?;
+    let required_sigs = parsed.n_sigs()?;
 
     let witness_str = inputs[0]
         .witness
@@ -480,21 +521,43 @@ pub fn verify_nut11_sig_all_swap(
         .ok_or_else(|| CashuAdsError::InvalidP2pkWitness("missing SIG_ALL witness".to_string()))?;
     let witness = parse_witness_str_or_obj(witness_str)?;
 
+    let mut matched_primary: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+    let mut matched_refund: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
     for sig_hex in &witness.signatures {
         let sig_bytes =
             hex::decode(sig_hex).map_err(|e| CashuAdsError::InvalidP2pkWitness(e.to_string()))?;
         let Ok(sig) = Signature::try_from(sig_bytes.as_slice()) else {
             continue;
         };
-        for xk in &allowed_xkeys {
+        for xk in &primary_xkeys {
             if let Ok(vk) = VerifyingKey::from_slice(xk) {
                 if vk.verify_raw(&digest, &sig).is_ok() {
-                    return Ok(());
+                    matched_primary.insert(*xk);
+                }
+            }
+        }
+        if locktime_expired {
+            for rx in &refund_xkeys {
+                if let Ok(vk) = VerifyingKey::from_slice(rx) {
+                    if vk.verify_raw(&digest, &sig).is_ok() {
+                        matched_refund.insert(*rx);
+                    }
                 }
             }
         }
     }
+    if matched_primary.len() >= required_sigs || (locktime_expired && !matched_refund.is_empty()) {
+        return Ok(());
+    }
     Err(CashuAdsError::InvalidP2pkWitness(
         "SIG_ALL swap signature did not verify".to_string(),
     ))
+}
+
+/// Verifies a `NUT-11` `SIG_ALL` swap transaction across all `inputs` and `outputs`.
+pub fn verify_nut11_sig_all_swap(
+    inputs: &[CashuProof],
+    outputs_amount_and_b_hex: &[(u64, String)],
+) -> Result<(), CashuAdsError> {
+    verify_nut11_sig_all_swap_at(inputs, outputs_amount_and_b_hex, 0)
 }

@@ -157,6 +157,28 @@ impl BodyBudgetGuard {
             }
         }
     }
+
+    fn try_grow(&mut self, additional: usize, limit: usize) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(additional) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    self.reserved = self.reserved.saturating_add(additional);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 impl Drop for BodyBudgetGuard {
@@ -223,8 +245,8 @@ fn build_hyper_response(resp: AsyncHttpResponse, force_close: bool) -> Response<
         })
 }
 
-fn extract_headers(
-    req: &Request<Incoming>,
+fn extract_headers<B>(
+    req: &Request<B>,
     cfg: &AsyncHttpServerConfig,
 ) -> Result<HashMap<String, String>, AsyncHttpResponse> {
     if req.headers().len() > cfg.max_header_count {
@@ -243,11 +265,12 @@ fn extract_headers(
         if SINGLETON_HEADERS.contains(&low.as_str()) && out.contains_key(&low) {
             return Err(AsyncHttpResponse::err(400, "duplicate singleton header"));
         }
-        // For non-singleton headers (e.g. multi-hop x-forwarded-for), comma-join per RFC 9110.
+        // Per RFC 9110 / RFC 6265, repeated Cookie headers join with "; "; others join with ",".
+        let sep = if low == "cookie" { "; " } else { "," };
         out.entry(low)
             .and_modify(|existing: &mut String| {
                 if !existing.is_empty() {
-                    existing.push(',');
+                    existing.push_str(sep);
                 }
                 existing.push_str(val_str.trim());
             })
@@ -512,16 +535,15 @@ where
         max_body.min(1024 * 1024)
     };
 
-    let Some(budget_guard) =
-        BodyBudgetGuard::try_reserve(Arc::clone(&in_flight_bytes), reserve_hint, cfg.max_in_flight_body_bytes)
-    else {
-        return AsyncHttpResponse::err(503, "body memory budget saturated");
-    };
+    let mut budget_guard =
+        match BodyBudgetGuard::try_reserve(Arc::clone(&in_flight_bytes), reserve_hint, cfg.max_in_flight_body_bytes) {
+            Some(g) => g,
+            None => return AsyncHttpResponse::err(503, "body memory budget saturated"),
+        };
 
     // Stream frames directly into Zeroizing<Vec<u8>> enforcing max_body on every frame.
     let mut body_stream = req.into_body();
     let mut buf = Zeroizing::new(Vec::with_capacity(reserve_hint.min(64 * 1024)));
-    let mut extra_budget: Vec<BodyBudgetGuard> = Vec::new();
     let read_res = timeout(cfg.body_timeout, async {
         while let Some(frame_res) = body_stream.frame().await {
             let frame = frame_res.map_err(|_| (400_u16, "truncated or invalid request body"))?;
@@ -533,18 +555,10 @@ where
                 if next_len > max_body {
                     return Err((413_u16, "payload too large"));
                 }
-                if next_len > reserve_hint {
-                    let already_extra: usize = extra_budget.iter().map(|g| g.reserved).sum();
-                    let need = next_len - reserve_hint - already_extra;
-                    if need > 0 {
-                        let Some(g) = BodyBudgetGuard::try_reserve(
-                            Arc::clone(&in_flight_bytes),
-                            need,
-                            cfg.max_in_flight_body_bytes,
-                        ) else {
-                            return Err((503_u16, "body memory budget saturated"));
-                        };
-                        extra_budget.push(g);
+                if next_len > budget_guard.reserved {
+                    let need = next_len - budget_guard.reserved;
+                    if !budget_guard.try_grow(need, cfg.max_in_flight_body_bytes) {
+                        return Err((503_u16, "body memory budget saturated"));
                     }
                 }
                 buf.extend_from_slice(&data);
@@ -573,7 +587,6 @@ where
     match tokio::task::spawn_blocking(move || {
         let _req_permit = req_permit;
         let _budget_guard = budget_guard;
-        let _extra_budget = extra_budget;
         handler(parsed)
     })
     .await
@@ -600,5 +613,38 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = term => {},
+    }
+}
+
+#[cfg(test)]
+mod wave_b_tests {
+    use super::*;
+
+    #[test]
+    fn body_budget_guard_grows_within_limit_and_releases_on_drop() {
+        let used = Arc::new(AtomicUsize::new(0));
+        {
+            let mut g = BodyBudgetGuard::try_reserve(Arc::clone(&used), 10, 25).expect("reserve 10");
+            assert_eq!(used.load(Ordering::Acquire), 10);
+            assert!(g.try_grow(10, 25));
+            assert_eq!(used.load(Ordering::Acquire), 20);
+            assert!(!g.try_grow(6, 25), "must reject growth exceeding limit");
+            assert_eq!(used.load(Ordering::Acquire), 20);
+        }
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn repeated_cookie_headers_join_with_semicolon_space() {
+        let cfg = AsyncHttpServerConfig::default();
+        let req = Request::builder()
+            .method("GET")
+            .uri("/test")
+            .header("cookie", "a=1")
+            .header("cookie", "b=2")
+            .body(())
+            .unwrap();
+        let hdrs = extract_headers(&req, &cfg).expect("cookie join");
+        assert_eq!(hdrs.get("cookie").map(String::as_str), Some("a=1; b=2"));
     }
 }

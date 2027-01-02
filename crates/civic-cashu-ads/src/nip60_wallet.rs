@@ -167,6 +167,9 @@ pub struct Nip60WalletState {
     /// Active unspent token buckets keyed by `token_event_id -> (mint, unit, proofs)`.
     #[zeroize(skip)]
     unspent_buckets: BTreeMap<String, (String, CurrencyUnit, Vec<CashuProof>)>,
+    /// Bounded SHA-256 registry of redeemed Nutzap proof secrets (prevents double-redeem).
+    #[zeroize(skip)]
+    spent_nutzap_secrets: std::collections::BTreeSet<String>,
 }
 
 impl fmt::Debug for Nip60WalletState {
@@ -208,6 +211,7 @@ impl Nip60WalletState {
             nutzap_p2pk_compressed_hex,
             trusted_mints,
             unspent_buckets: BTreeMap::new(),
+            spent_nutzap_secrets: std::collections::BTreeSet::new(),
         })
     }
 
@@ -350,15 +354,33 @@ impl Nip60WalletState {
             .map(|(k, _)| k.clone())
             .collect();
 
+        let mut plan_buckets = Vec::new();
+        let mut plan_acc = 0_u64;
+        for bid in &matching_ids {
+            if plan_acc >= spend_amount {
+                break;
+            }
+            if let Some((_, _, proofs)) = self.unspent_buckets.get(bid) {
+                plan_buckets.push(bid.clone());
+                for p in proofs {
+                    if plan_acc < spend_amount {
+                        plan_acc = plan_acc.saturating_add(p.amount);
+                    }
+                }
+            }
+        }
+        if plan_acc > spend_amount {
+            return Err(CashuAdsError::WalletCryptoError(
+                "exact proof denomination split required from mint before spend".to_string(),
+            ));
+        }
+
         let mut destroyed_ids = Vec::new();
         let mut selected_proofs = Vec::new();
         let mut change_proofs = Vec::new();
         let mut accumulated = 0_u64;
 
-        for bid in matching_ids {
-            if accumulated >= spend_amount {
-                break;
-            }
+        for bid in plan_buckets {
             if let Some((_, _, proofs)) = self.unspent_buckets.remove(&bid) {
                 destroyed_ids.push(bid);
                 for p in proofs {
@@ -370,12 +392,6 @@ impl Nip60WalletState {
                     }
                 }
             }
-        }
-
-        if accumulated > spend_amount {
-            return Err(CashuAdsError::WalletCryptoError(
-                "exact proof denomination split required from mint before spend".to_string(),
-            ));
         }
 
         let mut markers: Vec<(String, String)> = destroyed_ids
@@ -428,10 +444,26 @@ impl Nip60WalletState {
             ));
         }
 
+        let mut secret_hashes = Vec::with_capacity(nutzap.proofs.len());
+        for p in &nutzap.proofs {
+            let sh = p.secret_sha256_hex();
+            if self.spent_nutzap_secrets.contains(&sh) {
+                return Err(CashuAdsError::DuplicateSpendOrImpression(sh));
+            }
+            secret_hashes.push(sh);
+        }
         let mut unlocked_proofs = nutzap.proofs.clone();
         for p in &mut unlocked_proofs {
             sign_nut11_p2pk_proof(p, &self.nutzap_p2pk_secret)?;
             verify_nut11_p2pk_proof(p, now_utc)?;
+        }
+        for sh in secret_hashes {
+            if self.spent_nutzap_secrets.len() >= 65_536 {
+                if let Some(oldest) = self.spent_nutzap_secrets.iter().next().cloned() {
+                    self.spent_nutzap_secrets.remove(&oldest);
+                }
+            }
+            self.spent_nutzap_secrets.insert(sh);
         }
 
         let amount = nutzap.total_amount();

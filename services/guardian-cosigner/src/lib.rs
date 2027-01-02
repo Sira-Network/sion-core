@@ -271,6 +271,8 @@ struct RecoverySignReq {
     session_id: Option<String>,
     #[serde(default)]
     signing_package: Option<SigningPackage>,
+    #[serde(default)]
+    oidc_id_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -667,6 +669,11 @@ impl GuardianCosignerService {
         pt.zeroize();
         let env_bytes = serde_json::to_vec(&SealedEnvelope { nonce, ct })
             .map_err(|e| GuardianError::Format(e.to_string()))?;
+        if env_bytes.len() > MAX_STORE_BYTES {
+            return Err(GuardianError::Rejected(
+                "guardian share store exceeds MAX_STORE_BYTES".to_string(),
+            ));
+        }
         atomic_write_file(dir, SHARES_FILE, &env_bytes)
     }
 
@@ -1087,6 +1094,9 @@ impl GuardianCosignerService {
             Ok(r) => r.npub_hex.clone(),
             Err(resp) => return resp,
         };
+        if self.state.suspended_npubs.contains(&key) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
         let delta_bytes = match hex::decode(req.delta_scalar_hex.trim()) {
             Ok(b) if b.len() == 32 => b,
             _ => return HttpResponse::err(400, "Bad Request", "delta_scalar_hex must be 32-byte hex"),
@@ -1194,6 +1204,41 @@ impl GuardianCosignerService {
         if self.state.revoked_npubs.contains(&npub_key) {
             return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
         }
+        if self.state.suspended_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
+        let issuer = req.trusted_provider.issuer.trim();
+        let issuer_ok = !issuer.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            && url::Url::parse(issuer).ok().is_some_and(|u| {
+                u.scheme() == "https"
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && match u.host() {
+                        Some(url::Host::Domain(d)) => {
+                            let dl = d.to_ascii_lowercase();
+                            !dl.is_empty() && dl != "localhost" && !dl.ends_with(".local")
+                        }
+                        _ => false,
+                    }
+            });
+        if !issuer_ok {
+            return HttpResponse::err(
+                400,
+                "Bad Request",
+                "trusted_provider.issuer must be a public https:// origin",
+            );
+        }
+        if let Some(client_id) = self.oidc_google_client_id.as_deref() {
+            if req.trusted_provider.issuer != self.oidc_google_issuer
+                || req.trusted_provider.client_audience != client_id
+            {
+                return HttpResponse::err(
+                    400,
+                    "Bad Request",
+                    "trusted_provider must match configured server OIDC issuer and audience",
+                );
+            }
+        }
         let slot_key = format!("{npub_key}:{g_idx}");
         if self.state.recovery.contains_key(&slot_key) {
             return HttpResponse::err(409, "Conflict", "guardian recovery slot already enrolled");
@@ -1242,6 +1287,9 @@ impl GuardianCosignerService {
         if self.state.revoked_npubs.contains(&npub_key) {
             return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
         }
+        if self.state.suspended_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
         let eph_bytes = match hex::decode(req.expected_ephemeral_pubkey_hex.trim()) {
             Ok(b) if b.len() == 32 => b,
             _ => {
@@ -1265,6 +1313,34 @@ impl GuardianCosignerService {
             rec.trusted_provider.issuer.clone(),
             rec.trusted_provider.clone(),
         );
+        if let Some(client_id) = self.oidc_google_client_id.as_deref() {
+            let Some(id_token) = req.oidc_id_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return HttpResponse::err(
+                    401,
+                    "Unauthorized",
+                    "oidc_id_token is required for /recovery-sign when OIDC is configured",
+                );
+            };
+            if self.oidc_google_jwks.is_empty() {
+                return HttpResponse::err(
+                    503,
+                    "Service Unavailable",
+                    "Google signing keys unavailable — retry shortly",
+                );
+            }
+            let expected_nonce = hex::encode(req.zk_login_proof.public_inputs.expected_oidc_nonce_hash);
+            if let Err((code, msg)) = oidc_google::verify_google_rs256_id_token(
+                id_token,
+                client_id,
+                &self.oidc_google_issuer,
+                &expected_nonce,
+                &self.oidc_google_jwks,
+                now_utc,
+            ) {
+                let reason = if code == 503 { "Service Unavailable" } else { "Unauthorized" };
+                return HttpResponse::err(code, reason, msg);
+            }
+        }
         if let Err(e) = verify_zklogin_proof(
             &req.zk_login_proof,
             &rec.zk_identity_commitment,
@@ -1476,6 +1552,9 @@ impl GuardianCosignerService {
                 "TURN credentials require an enrolled guardian identity",
             );
         }
+        if self.state.suspended_npubs.contains(&pubkey_hex) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
         let Ok(ts) = ts_str.parse::<i64>() else {
             return HttpResponse::err(401, "Unauthorized", "missing or invalid X-Sion-Timestamp");
         };
@@ -1509,6 +1588,9 @@ impl GuardianCosignerService {
             Ok(r) => r.npub_hex.clone(),
             Err(resp) => return resp,
         };
+        if self.state.suspended_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
         let mut next = self.state.clone();
         next.revoked_npubs.insert(npub_key.clone());
         next.enrolled.remove(&npub_key);
@@ -2386,6 +2468,12 @@ impl GuardianCosignerService {
             Ok(k) => k,
             Err(e) => return HttpResponse::err(400, "Bad Request", e),
         };
+        if self.state.revoked_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "identity has been permanently revoked");
+        }
+        if self.state.suspended_npubs.contains(&npub_key) {
+            return HttpResponse::err(403, "Forbidden", "account is temporarily suspended by operator");
+        }
         if (now_utc - req.ts_utc).abs() > HANDLE_CLAIM_SKEW_SECS {
             return HttpResponse::err(401, "Unauthorized", "handle claim timestamp expired");
         }
@@ -3022,19 +3110,22 @@ impl GuardianCosignerService {
             Ok(r) => r,
             Err(msg) => return HttpResponse::err(401, "Unauthorized", msg),
         };
-        let mut next = self.state.clone();
-        if let Some(entry) = next.passkeys.get_mut(&cred_id_b64url) {
-            if auth_res.needs_update() {
+        let needs_persist = auth_res.needs_update();
+        if needs_persist {
+            let mut next = self.state.clone();
+            if let Some(entry) = next.passkeys.get_mut(&cred_id_b64url) {
                 entry.credential.counter = auth_res.counter();
                 entry.credential.backup_eligible = auth_res.backup_eligible();
                 entry.credential.backup_state = auth_res.backup_state();
+                entry.last_used_at_utc = now_utc;
             }
+            if let Err(e) = self.persist_state(&next) {
+                return HttpResponse::err(500, "Internal Server Error", e.to_string());
+            }
+            self.state = next;
+        } else if let Some(entry) = self.state.passkeys.get_mut(&cred_id_b64url) {
             entry.last_used_at_utc = now_utc;
         }
-        if let Err(e) = self.persist_state(&next) {
-            return HttpResponse::err(500, "Internal Server Error", e.to_string());
-        }
-        self.state = next;
         let canonical_handle = self
             .state
             .npub_to_handle
@@ -3738,5 +3829,116 @@ mod wave1_onboarding_tests {
         }
         assert_eq!(svc.handle_http_request_with_headers("POST", "/auth/passkey/login/start", b"{}", &ip_a, now).status_code, 429);
         assert_eq!(svc.handle_http_request_with_headers("POST", "/auth/passkey/login/start", b"{}", &ip_b, now).status_code, 200);
+    }
+
+    #[test]
+    fn wave_b_suspension_issuer_and_oidc_recovery_guards() {
+        let mut svc = GuardianCosignerService::new_in_memory().unwrap();
+        let now = 1_767_240_000_i64;
+        let sk = SigningKey::from_bytes(&[0x51_u8; 32].into()).unwrap();
+        let pk_bytes: [u8; 32] = sk.verifying_key().to_bytes().into();
+        let npub_hex = hex::encode(pk_bytes);
+
+        // Suspend user and verify /handles/claim rejects 403
+        svc.state.suspended_npubs.insert(npub_hex.clone());
+        let ch = svc.altcha_store.create_challenge(now).unwrap();
+        let claim_dig: [u8; 32] = {
+            let mut h = Sha256::new();
+            h.update(b"SION-HANDLE-CLAIM-V1|wbtst|");
+            h.update(npub_hex.as_bytes());
+            h.update(b"|");
+            h.update(now.to_be_bytes());
+            h.finalize().into()
+        };
+        let claim_body = serde_json::to_vec(&serde_json::json!({
+            "handle": "wbtst",
+            "npub_hex": npub_hex,
+            "ts_utc": now,
+            "sig_hex": hex::encode(sk.sign_raw(&claim_dig, &[0x12; 32]).unwrap().to_bytes()),
+            "altcha": altcha::solve_for_test(&ch),
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/handles/claim", &claim_body, now).status_code, 403);
+
+        // /recovery-enroll rejects non-HTTPS or localhost issuer
+        let bad_iss_share = KeySharePackage {
+            participant: ParticipantId::CitizenGuardian(1),
+            secret_share_bytes: [0x22; 32],
+            group_xonly_pubkey: pk_bytes,
+        };
+        let id_hex = "ab".repeat(32);
+        let enroll_msg = recovery_enroll_pop_digest(
+            &npub_hex,
+            &bad_iss_share.participant.canonical_label(),
+            &id_hex,
+        );
+        let enroll_sig = hex::encode(sk.sign_raw(&enroll_msg, &[0x13; 32]).unwrap().to_bytes());
+        svc.state.suspended_npubs.remove(&npub_hex);
+        for bad_issuer in [
+            "http://accounts.google.com",
+            "https://localhost/idp",
+            "https://127.0.0.1/idp",
+            "https://[::1]/idp",
+            "https://accounts.google.com@evil.com",
+        ] {
+            let req = serde_json::to_vec(&serde_json::json!({
+                "npub_hex": npub_hex,
+                "guardian_share": bad_iss_share,
+                "zk_identity_commitment_hex": id_hex,
+                "trusted_provider": { "issuer": bad_issuer, "client_audience": "aud-1" },
+                "pinned_jwk": {
+                    "issuer": bad_issuer,
+                    "kid": "k1",
+                    "jwk_modulus_sha256": vec![0_u8; 32],
+                    "expires_at_utc": now + 3600
+                },
+                "enroll_sig_hex": enroll_sig,
+            })).unwrap();
+            assert_eq!(
+                svc.handle_http_request("POST", "/recovery-enroll", &req, now).status_code,
+                400,
+                "bad issuer should be rejected: {bad_issuer}"
+            );
+        }
+
+        // Configured OIDC requires oidc_id_token on /recovery-sign
+        svc.oidc_google_client_id = Some("test-client-id.apps.googleusercontent.com".to_string());
+        svc.oidc_google_issuer = "https://accounts.google.com".to_string();
+        let good_enroll = serde_json::to_vec(&serde_json::json!({
+            "npub_hex": npub_hex,
+            "guardian_share": bad_iss_share,
+            "zk_identity_commitment_hex": id_hex,
+            "trusted_provider": { "issuer": "https://accounts.google.com", "client_audience": "test-client-id.apps.googleusercontent.com" },
+            "pinned_jwk": {
+                "issuer": "https://accounts.google.com",
+                "kid": "k1",
+                "jwk_modulus_sha256": vec![0_u8; 32],
+                "expires_at_utc": now + 3600
+            },
+            "enroll_sig_hex": enroll_sig,
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/recovery-enroll", &good_enroll, now).status_code, 200);
+        let rs_missing_tok = serde_json::to_vec(&serde_json::json!({
+            "step": "round1",
+            "npub_hex": npub_hex,
+            "guardian_index": 1,
+            "zk_login_proof": {
+                "public_inputs": {
+                    "circuit_id": "zk_login_oidc_v2",
+                    "issuer": "https://accounts.google.com",
+                    "kid": "k1",
+                    "jwk_modulus_sha256": vec![0_u8; 32],
+                    "ephemeral_session_pubkey": vec![1_u8; 32],
+                    "max_epoch_utc": now + 600,
+                    "expected_oidc_nonce_hash": vec![2_u8; 32],
+                    "zk_identity_commitment": vec![0xab_u8; 32]
+                },
+                "randomness_commitment": vec![3_u8; 32],
+                "audience_commitment": vec![4_u8; 32],
+                "ultraplonk_proof_bytes": vec![5_u8; 64]
+            },
+            "expected_ephemeral_pubkey_hex": "01".repeat(32),
+            "ephemeral_sig_hex": "00".repeat(64)
+        })).unwrap();
+        assert_eq!(svc.handle_http_request("POST", "/recovery-sign", &rs_missing_tok, now).status_code, 401);
     }
 }

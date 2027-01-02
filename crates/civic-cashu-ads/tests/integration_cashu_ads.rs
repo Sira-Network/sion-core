@@ -204,3 +204,84 @@ fn test_nip60_wallet_rollover_3way_ad_escrow_nip61_redemption_and_merchant_refun
     assert_eq!(refund_proof.amount, 50);
     assert_eq!(escrow.remaining_escrow_units(), 0);
 }
+
+#[test]
+fn wave_b_nut11_distinct_nsigs_rollover_atomic_and_nutzap_replay() {
+    let sk1 = [0x41_u8; 32];
+    let sk2 = [0x42_u8; 32];
+    let pk1 = secret_to_compressed_sec1_hex(&sk1).expect("pk1");
+    let pk2 = secret_to_compressed_sec1_hex(&sk2).expect("pk2");
+    let now = 1_767_240_000_i64;
+
+    // 1. n_sigs=2 MUST reject duplicate signature from same pubkey
+    let secret = Nut10SecretData::from_unescaped_secret_string(&format!(
+        r#"["P2PK",{{"nonce":"ns2","data":"{pk1}","tags":[["pubkeys","{pk2}"],["n_sigs","2"]]}}]"#
+    ))
+    .expect("nut10 n_sigs=2");
+    let mut proof = CashuProof {
+        id: "00ad268c4d1f5826".to_string(),
+        amount: 32,
+        secret: secret.to_unescaped_secret_string().expect("ser"),
+        c_point_sec1_hex: pk1.clone(),
+        witness: None,
+    };
+    sign_nut11_p2pk_proof(&mut proof, &sk1).expect("sign1");
+    let sig1 = serde_json::from_str::<serde_json::Value>(proof.witness.as_ref().unwrap())
+        .unwrap()["signatures"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    proof.witness = Some(serde_json::json!({ "signatures": [sig1, sig1] }).to_string());
+    assert!(
+        verify_nut11_p2pk_proof(&proof, now).is_err(),
+        "duplicate signature from same key must NOT satisfy n_sigs=2"
+    );
+
+    // 2. Failed exact-split spend MUST preserve unspent buckets (no token loss)
+    let mint = "https://mint.example".to_string();
+    let mut w = Nip60WalletState::from_duress_bundle(&wallet_bundle(0x88), vec![mint.clone()]).expect("w");
+    w.record_minted_proofs(
+        "tok-keep".to_string(),
+        mint.clone(),
+        CurrencyUnit::Sat,
+        vec![CashuProof {
+            id: "00ad268c4d1f5826".to_string(),
+            amount: 100,
+            secret: "sec-keep-100".to_string(),
+            c_point_sec1_hex: pk1.clone(),
+            witness: None,
+        }],
+        vec![],
+    )
+    .expect("record minted");
+    assert!(w.spend_with_rollover(&mint, CurrencyUnit::Sat, 40, "roll".to_string()).is_err());
+    assert_eq!(w.balance(&mint, CurrencyUnit::Sat), 100, "bucket must remain intact after split error");
+
+    // 3. Replaying same Nutzap secret MUST fail closed
+    let nz_secret = Nut10SecretData::new_p2pk(
+        "nz-replay-1".to_string(),
+        w.nutzap_p2pk_pubkey_hex().to_string(),
+        Nut11SigFlag::SigInputs,
+        None,
+        None,
+    )
+    .expect("nz secret");
+    let nz_proof = CashuProof {
+        id: "00ad268c4d1f5826".to_string(),
+        amount: 10,
+        secret: nz_secret.to_unescaped_secret_string().expect("ser"),
+        c_point_sec1_hex: pk1,
+        witness: None,
+    };
+    let ev = Nip61NutzapEvent {
+        nutzap_event_id_hex: "cc".repeat(32),
+        mint_url: mint.clone(),
+        unit: CurrencyUnit::Sat,
+        recipient_nostr_pubkey_hex: "aa".repeat(32),
+        target_event_id_hex: None,
+        comment: "hi".to_string(),
+        proofs: vec![nz_proof],
+    };
+    w.redeem_incoming_nutzap(&ev, "nz-tok-1".to_string(), now).expect("first redeem");
+    assert!(w.redeem_incoming_nutzap(&ev, "nz-tok-2".to_string(), now + 1).is_err(), "replay must reject");
+}

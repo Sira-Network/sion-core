@@ -298,6 +298,8 @@ pub struct VmnGatewayRuntime {
     negentropy_vec: NegentropyStorageVector,
     sms_hmac_secret: Option<Vec<u8>>,
     seen_sms_sigs: BTreeMap<String, i64>,
+    write_token: Option<String>,
+    write_window: (i64, u32),
     enrolled_residency: Option<(civic_crypto_frostr::voter_qr_residency::ResidencyPrivateWitness, [u8; 32])>,
     enrolled_residency_v3: Option<(
         civic_crypto_frostr::zk_unlinkable_v3::ResidentCredentialV3,
@@ -348,6 +350,8 @@ impl VmnGatewayRuntime {
             negentropy_vec: NegentropyStorageVector::new(),
             sms_hmac_secret: None,
             seen_sms_sigs: BTreeMap::new(),
+            write_token: None,
+            write_window: (0, 0),
             enrolled_residency: None,
             enrolled_residency_v3: None,
         })
@@ -382,6 +386,46 @@ impl VmnGatewayRuntime {
 
     pub fn set_sms_hmac_secret(&mut self, secret: Option<Vec<u8>>) {
         self.sms_hmac_secret = secret.filter(|s| !s.is_empty());
+    }
+
+    pub fn set_write_token(&mut self, token: Option<String>) {
+        self.write_token = token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+
+    fn check_write_auth_and_rate(
+        &mut self,
+        headers: &BTreeMap<String, String>,
+        now_utc: i64,
+    ) -> Result<(), SimpleHttpResponse> {
+        if let Some(ref expected) = self.write_token {
+            let supplied = headers
+                .get("x-vmn-write-token")
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let eh = Sha256::digest(expected.as_bytes());
+            let sh = Sha256::digest(supplied.as_bytes());
+            if !bool::from(sh.as_slice().ct_eq(eh.as_slice())) {
+                return Err(Self::json_err(
+                    401,
+                    "Unauthorized",
+                    "missing or invalid X-Vmn-Write-Token",
+                ));
+            }
+        }
+        let win = now_utc.div_euclid(60);
+        if self.write_window.0 != win {
+            self.write_window = (win, 1);
+            return Ok(());
+        }
+        if self.write_window.1 >= 20 {
+            return Err(Self::json_err(
+                429,
+                "Too Many Requests",
+                "gateway write rate limit exceeded (20/min)",
+            ));
+        }
+        self.write_window.1 += 1;
+        Ok(())
     }
 
     pub fn pending_backhaul_events(&self) -> Vec<Nip01SignedEvent> {
@@ -606,7 +650,11 @@ impl VmnGatewayRuntime {
             }
             // 4. Feature-Phone Captive Ticket Submission (`POST /api/v1/lora-ticket`)
             ("POST", "/api/v1/lora-ticket") => {
+                if let Err(resp) = self.check_write_auth_and_rate(headers, now_utc) {
+                    return resp;
+                }
                 let parsed: Result<CaptiveTicketRequest, _> = serde_json::from_slice(body);
+                let enqueue_lora = self.lora_region == LoRaRegionProfile::In865;
                 match parsed {
                     Ok(req) => match self.spool_ticket_internal(
                         &self.ward_id.clone(),
@@ -614,7 +662,7 @@ impl VmnGatewayRuntime {
                         &req.geohash_7,
                         &req.summary_utf8,
                         now_utc,
-                        true,
+                        enqueue_lora,
                     ) {
                         Ok(ev) => SimpleHttpResponse {
                             status_code: 201,
@@ -636,6 +684,9 @@ impl VmnGatewayRuntime {
             }
             // 5. Feature-Phone `[#]` 1-Key Co-Sign (`POST /api/v1/cosign`)
             ("POST", "/api/v1/cosign") => {
+                if let Err(resp) = self.check_write_auth_and_rate(headers, now_utc) {
+                    return resp;
+                }
                 let parsed: Result<CaptiveCosignRequest, _> = serde_json::from_slice(body);
                 match parsed {
                     Ok(req) => {
@@ -655,12 +706,19 @@ impl VmnGatewayRuntime {
                             return Self::json_err(429, "Too Many Requests", "per-issue co-sign cap reached");
                         }
                         let issue_digest: [u8; 32] = Sha256::digest(req.issue_id.as_bytes()).into();
+                        // Deterministic per-(issue, geohash_7, day) nullifier prevents 1/sec spam amplification.
+                        let day_bucket = now_utc.div_euclid(86_400);
                         let nul_hash: [u8; 32] = Sha256::digest(
-                            format!("{}:{now_utc}", req.issue_id).as_bytes(),
+                            format!("vmn-cosign:{}:{}:{day_bucket}", req.issue_id, req.geohash_7.trim().to_ascii_lowercase()).as_bytes(),
                         )
                         .into();
                         let mut nul_20 = [0_u8; 20];
                         nul_20.copy_from_slice(&nul_hash[..20]);
+                        if self.spooled_cosigns.get(&req.issue_id).is_some_and(|list| {
+                            list.iter().any(|w| w.len() >= 52 && w[32..52] == nul_20)
+                        }) {
+                            return Self::json_err(409, "Conflict", "duplicate co-sign for this issue and cell today");
+                        }
 
                         match CompactCosignWire::sign_new(
                             &self.gateway_sk,
